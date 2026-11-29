@@ -6512,10 +6512,8 @@ impl RawWakerVTable {
     }
 }
 
-static VTABLE: RawWakerVTable = RawWakerVTable::new(
-    wake_by_val,
-    wake_by_ref,
-);
+static VTABLE: RawWakerVTable =
+    RawWakerVTable::new(wake_by_val, wake_by_ref);
 
 pub fn wake_by_val() {}
 pub fn wake_by_ref() {}

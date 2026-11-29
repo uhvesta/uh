@@ -522,9 +522,10 @@ fn extract_top_level_binding_tables<'dag>(
             }
 
             depth = depth.saturating_add(delimiter_delta(slice));
-            let trimmed = slice.trim_end();
+            let trimmed = slice.trim();
             cur = cur.saturating_add(1);
             if depth <= 0_i32
+                && !trimmed.is_empty()
                 && (trimmed.ends_with(';')
                     || (!trimmed.ends_with(',')
                         && !trimmed.ends_with('=')

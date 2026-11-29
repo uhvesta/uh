@@ -10966,17 +10966,22 @@
             }
             const delta = curTop - lastTop;
             lastTop = curTop;
+            const maxScroll = Math.max(
+              0,
+              (scroller.scrollHeight || 0) - (scroller.clientHeight || 0),
+            );
+            const nearBottom = maxScroll > 0 && curTop >= maxScroll - 24;
             if (delta > 0) {
               upAccum = 0;
               downAccum += delta;
-              if (curTop > 48 && downAccum >= 36) {
+              if (curTop > 56 && downAccum >= 48) {
                 setTopBarCollapsed(true);
                 downAccum = 0;
               }
-            } else if (delta < 0) {
+            } else if (delta < 0 && !nearBottom) {
               downAccum = 0;
               upAccum += -delta;
-              if (upAccum >= 24) {
+              if (upAccum >= 72) {
                 setTopBarCollapsed(false);
                 upAccum = 0;
               }

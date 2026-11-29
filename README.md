@@ -1,4 +1,4 @@
-# uhdiff
+# uh
 
 [![CI](https://github.com/uhvesta/uh/actions/workflows/ci.yml/badge.svg)](https://github.com/uhvesta/uh/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -14,7 +14,7 @@ A code review tool that shows a diff in the order the code runs, instead of in f
 
 ## Why
 
-Reviewing a big PR as a list of files means rebuilding the call stack in your head. `uhdiff` parses base and head, resolves calls and types in both, and lays the changed code out along the call graph from entrypoints down to leaves.
+Reviewing a big PR as a list of files means rebuilding the call stack in your head. `uh` parses base and head, resolves calls and types in both, and lays the changed code out along the call graph from entrypoints down to leaves.
 
 It takes a git range, the working tree, a patch file, a GitHub PR URL or a GitHub commit URL.
 
@@ -149,7 +149,7 @@ Bazel is the primary build, test, lint, format and release system, with hermetic
 
 ```bash
 # build & test (Clippy + rustfmt + buildifier run automatically; pass --config=nolint to skip)
-bazel build -c opt //:uhdiff
+bazel build -c opt //:uh
 bazel test //...
 
 # format or check formatting across all languages (Rust, Starlark, JS/CSS/JSON, Python, Shell, YAML)
@@ -161,12 +161,12 @@ bazel test //crates/uhdiff:ui_ux_snapshots_test
 bazel run //crates/uhdiff:ui_ux_snapshots_update
 
 # cross-compile release binaries from Linux or macOS
-bazel build -c opt --config=darwin_arm64 //:uhdiff
-bazel build -c opt --config=darwin_amd64 //:uhdiff
-bazel build -c opt --config=linux_amd64 //:uhdiff
-bazel build -c opt --config=linux_arm64 //:uhdiff
-bazel build -c opt --config=linux_amd64_musl //:uhdiff
-bazel build -c opt --config=linux_arm64_musl //:uhdiff
+bazel build -c opt --config=darwin_arm64 //:uh
+bazel build -c opt --config=darwin_amd64 //:uh
+bazel build -c opt --config=linux_amd64 //:uh
+bazel build -c opt --config=linux_arm64 //:uh
+bazel build -c opt --config=linux_amd64_musl //:uh
+bazel build -c opt --config=linux_arm64_musl //:uh
 ```
 
 Cargo (`cargo build --release`, `cargo test --workspace`) is kept working alongside Bazel for IDE / rust-analyzer ergonomics.

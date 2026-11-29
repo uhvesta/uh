@@ -4260,7 +4260,7 @@
     }
 
     if (isHome) {
-      titleEl.textContent = "uhdiff";
+      titleEl.textContent = "uh";
       subEl.textContent = "Review Queue";
     } else if (explore) {
       titleEl.textContent = src.repo || "Codebase";
@@ -8304,7 +8304,7 @@
 
     const prRows =
       prs.length === 0
-        ? `<div class="home-empty">No pull requests queued.<br />Paste a PR or commit URL above, or run <code>uhdiff queue add &lt;pr-url&gt;</code></div>`
+        ? `<div class="home-empty">No pull requests queued.<br />Paste a PR or commit URL above, or run <code>uh queue add &lt;pr-url&gt;</code></div>`
         : prs
             .map((pr) => {
               const conflictCount = (pr.conflicts || []).length;
@@ -8336,7 +8336,7 @@
 
     const localRows =
       locals.length === 0
-        ? `<div class="home-empty">No local diffs or draft branches queued.<br />Add a repo above, or run <code>uhdiff queue add . --target main</code></div>`
+        ? `<div class="home-empty">No local diffs or draft branches queued.<br />Add a repo above, or run <code>uh queue add . --target main</code></div>`
         : locals
             .map((item) => {
               const conflictCount = (item.conflicts || []).length;

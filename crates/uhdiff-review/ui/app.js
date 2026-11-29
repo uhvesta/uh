@@ -2674,6 +2674,7 @@
     symbolId,
     symbolName,
     depth = 0,
+    isInlinePeek = false,
   ) {
     ensureRemoteRefs(symbolId);
     const entry = state.remoteRefsById.get(symbolId);
@@ -2737,11 +2738,14 @@
       }
       bodyHtml = `<div class="refs-list">${rows.join("")}</div>`;
     }
+    const closeAttr = isInlinePeek
+      ? `data-close-peek="${escapeHtml(panelKey)}"`
+      : `data-close-refs="${escapeHtml(panelKey)}"`;
     return `
-      <div class="inline-refs-panel${depth > 0 ? " is-nested-refs" : ""}" data-refs-panel="${escapeHtml(panelKey)}">
+      <div class="inline-refs-panel${depth > 0 ? " is-nested-refs" : ""}" data-refs-panel="${escapeHtml(panelKey)}"${isInlinePeek ? ` data-peek-card="${escapeHtml(panelKey)}"` : ""}>
         <div class="inline-refs-header">
           <span class="inline-refs-title">References to <strong>${escapeHtml(symbolName)}</strong>${countText ? ` <span class="inline-refs-count">${escapeHtml(countText)}</span>` : ""}</span>
-          <button type="button" class="icon-btn" data-close-refs="${escapeHtml(panelKey)}" aria-label="Close references">✕</button>
+          <button type="button" class="icon-btn" ${closeAttr} aria-label="Close references">✕</button>
         </div>
         ${bodyHtml}
       </div>
@@ -3074,6 +3078,58 @@
         }
       }
     }
+
+    // Add clickable declaration-site tokens so clicking a function/method/type name where it is
+    // defined opens an inline Peek References drawer directly underneath that line.
+    const collectDecls = (dag, targetLens) => {
+      if (!dag || !dag.nodes || !filePath) return;
+      for (let ni = 0; ni < dag.nodes.length; ni++) {
+        const n = dag.nodes[ni];
+        if (
+          !n ||
+          n.file !== filePath ||
+          n.status === "removed" ||
+          !n.start_line ||
+          !n.name
+        )
+          continue;
+        const shortName = n.name.includes(".")
+          ? n.name.split(".").pop()
+          : n.name;
+        if (!shortName || shortName.length < 2) continue;
+        const maxSigLine = Math.min(
+          n.end_line || n.start_line,
+          n.start_line + 3,
+        );
+        const declTarget = {
+          nodeId: n.id,
+          lens: targetLens,
+          label: displayQualName(n),
+          file: n.file,
+          status: n.status || "unchanged",
+          changed: Boolean(n.changed),
+          transitivelyChanged: false,
+          bridge: false,
+          possible: false,
+          reason: null,
+          dispatch: "decl_refs",
+          isRemote: false,
+          isDeclRefs: true,
+        };
+        for (let ln = n.start_line; ln <= maxSigLine; ln++) {
+          let tm = byLine.get(ln);
+          if (!tm) {
+            tm = new Map();
+            byLine.set(ln, tm);
+          }
+          if (!tm.has(shortName)) {
+            tm.set(shortName, [declTarget]);
+          }
+        }
+      }
+    };
+    collectDecls(flowDag, "flow");
+    collectDecls(structDag, "structure");
 
     const res = {
       byLine,
@@ -3508,6 +3564,8 @@
       emitInlaysUpTo(sp.start, true);
       if (sp.start > pos) parts.push(renderGap(pos, sp.start));
       const targets = sp.targets;
+      const isDeclRefsLink =
+        targets.length === 1 && Boolean(targets[0].isDeclRefs);
       let allRemote = true;
       let allRemoved = true;
       let anyAdded = false;
@@ -3528,21 +3586,29 @@
       const anyRemoved = !allRemote && allRemoved;
       const anyPossible = !allRemote && allPossible;
       let kindCls = "is-repo-link";
-      if (!allRemote) {
+      if (isDeclRefsLink) {
+        kindCls = "link-decl-refs";
+      } else if (!allRemote) {
         if (anyRemoved) kindCls = "link-removed";
         else if (anyModified) kindCls = "link-changed";
         else if (anyAdded) kindCls = "link-added";
         else if (anyTransitive) kindCls = "link-transitive";
       }
-      const cls = anyPossible
-        ? `jump-link code-jump-link ${kindCls} link-possible`
-        : `jump-link code-jump-link ${kindCls}`;
+      const cls = isDeclRefsLink
+        ? "decl-refs-link code-jump-link link-decl-refs"
+        : anyPossible
+          ? `jump-link code-jump-link ${kindCls} link-possible`
+          : `jump-link code-jump-link ${kindCls}`;
       const jumpIdx = _jumpTargetTable.push(targets) - 1;
-      const hint = allRemote
-        ? "Click to peek"
-        : "Click to peek, ⌘+Click to follow";
+      const hint = isDeclRefsLink
+        ? "Click to peek references"
+        : allRemote
+          ? "Click to peek"
+          : "Click to peek, ⌘+Click to follow";
       const fmtTarget = (t) =>
-        `${t.label}${t.transitivelyChanged ? " (transitively modified)" : ""}${t.possible ? " (possible)" : ""}`;
+        isDeclRefsLink
+          ? `References to ${t.label}`
+          : `${t.label}${t.transitivelyChanged ? " (transitively modified)" : ""}${t.possible ? " (possible)" : ""}`;
       const title =
         (targets.length === 1
           ? fmtTarget(targets[0])
@@ -3636,6 +3702,15 @@
 
   function renderInlinePeekCard(peekKey, peek, depth = 0, parentNodeId = null) {
     if (depth > 32) return "";
+    if (peek && peek.mode === "refs") {
+      return renderReferencesPanelHtml(
+        peekKey,
+        peek.targetId,
+        peek.label || peek.targetId.split("::").pop() || peek.targetId,
+        depth,
+        true,
+      );
+    }
     const dag = dagForLens(peek.targetLens);
     let node = buildNodeMap(dag).get(peek.targetId);
     if (!node) {
@@ -10737,7 +10812,7 @@
       return;
     }
 
-    const jumpLink = target.closest(".jump-link");
+    const jumpLink = target.closest(".jump-link, .decl-refs-link");
     if (jumpLink) {
       try {
         const idx =
@@ -10751,7 +10826,31 @@
         const lineKey = jumpLink.dataset.peekLineKey || "";
         if (targets.length === 1) {
           const t = targets[0];
-          if ((ev.metaKey || ev.ctrlKey) && !t.isRemote) {
+          if (t.isDeclRefs) {
+            const pk = `${lineKey}::refs::${t.nodeId}`;
+            const anchor = lineKey
+              ? captureScrollAnchor(
+                  jumpLink,
+                  `[data-peek-line-key="${cssEscapeAttr(lineKey)}"]`,
+                )
+              : null;
+            if (state.openPeeks.has(pk)) {
+              state.openPeeks.delete(pk);
+              for (const rk of Array.from(state.openRefPeeks.keys())) {
+                if (rk.startsWith(`${pk}::`)) state.openRefPeeks.delete(rk);
+              }
+            } else {
+              state.openPeeks.set(pk, {
+                lineKey,
+                targetId: t.nodeId,
+                targetLens: t.lens,
+                mode: "refs",
+                label: t.label,
+              });
+              ensureRemoteRefs(t.nodeId);
+            }
+            renderReaderOnly(true, anchor);
+          } else if ((ev.metaKey || ev.ctrlKey) && !t.isRemote) {
             navigateToNode(t.lens, t.nodeId);
           } else {
             const pk = `${lineKey}::${t.nodeId}`;

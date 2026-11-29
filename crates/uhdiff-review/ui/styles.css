@@ -852,6 +852,17 @@ button {
   color: var(--orange);
 }
 
+.code-jump-link.link-decl-refs {
+  text-decoration: underline dotted rgba(148, 163, 184, 0.45);
+  text-underline-offset: 3px;
+}
+
+.code-jump-link.link-decl-refs:hover {
+  text-decoration: underline solid var(--accent);
+  background: var(--bg-hover);
+  border-radius: 2px;
+}
+
 /* ===== Inline Peek References Panel ===== */
 .inline-refs-panel {
   margin: 8px 12px 10px;

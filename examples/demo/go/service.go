@@ -29,6 +29,13 @@ type BatchTransferSummary struct {
 	Receipts  []*TransferReceipt
 }
 
+type TransferQuote struct {
+	AmountCents  int64
+	FeeCents     int64
+	SettledCents int64
+	Currency     string
+}
+
 type TransferService struct {
 	backend    LedgerBackend
 	feeBps     int64
@@ -54,12 +61,37 @@ func (s *TransferService) ValidateAccount(accountID string) error {
 	return nil
 }
 
+func (s *TransferService) ValidateCurrency(currency string) error {
+	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "USD", "EUR", "GBP", "JPY":
+		return nil
+	default:
+		return errors.New("unsupported settlement currency")
+	}
+}
+
+// ComputeTransferFee applies half-up rounding on basis-point fees.
 func (s *TransferService) ComputeTransferFee(amountCents int64) int64 {
 	if amountCents <= 0 {
 		return 0
 	}
-	// Truncates sub-cent remainder; fixed in happy-path rounding commit.
-	return (amountCents * s.feeBps) / 10000
+	return (amountCents*s.feeBps + 5000) / 10000
+}
+
+func (s *TransferService) EstimateNetTransfer(amountCents int64, currency string) (TransferQuote, error) {
+	if amountCents <= 0 {
+		return TransferQuote{}, errors.New("transfer amount must be positive")
+	}
+	if err := s.ValidateCurrency(currency); err != nil {
+		return TransferQuote{}, err
+	}
+	fee := s.ComputeTransferFee(amountCents)
+	return TransferQuote{
+		AmountCents:  amountCents,
+		FeeCents:     fee,
+		SettledCents: amountCents - fee,
+		Currency:     strings.ToUpper(strings.TrimSpace(currency)),
+	}, nil
 }
 
 func (s *TransferService) ExecuteTransfer(req TransferRequest) (*TransferReceipt, error) {
@@ -68,6 +100,9 @@ func (s *TransferService) ExecuteTransfer(req TransferRequest) (*TransferReceipt
 	}
 	if req.FromAccount == req.ToAccount {
 		return nil, errors.New("source and destination accounts must differ")
+	}
+	if err := s.ValidateCurrency(req.Currency); err != nil {
+		return nil, err
 	}
 	if err := s.ValidateAccount(req.FromAccount); err != nil {
 		return nil, err
@@ -107,6 +142,9 @@ func (s *TransferService) ExecuteBatchTransfers(reqs []TransferRequest) (*BatchT
 	for _, req := range reqs {
 		if req.FromAccount == req.ToAccount {
 			return nil, errors.New("batch contains self-transfer")
+		}
+		if err := s.ValidateCurrency(req.Currency); err != nil {
+			return nil, err
 		}
 		if err := s.ValidateAccount(req.FromAccount); err != nil {
 			return nil, err

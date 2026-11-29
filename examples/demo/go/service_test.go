@@ -41,6 +41,40 @@ func TestExecuteTransfer(t *testing.T) {
 	}
 }
 
+func TestComputeTransferFeeRounding(t *testing.T) {
+	svc := NewTransferService(NewMemoryLedger())
+	cases := []struct {
+		amount int64
+		want   int64
+	}{
+		{amount: 0, want: 0},
+		{amount: 99, want: 0},
+		{amount: 100, want: 1},
+		{amount: 299, want: 1},
+		{amount: 300, want: 2},
+		{amount: 10000, want: 50},
+	}
+	for _, tc := range cases {
+		if got := svc.ComputeTransferFee(tc.amount); got != tc.want {
+			t.Fatalf("ComputeTransferFee(%d) = %d, want %d", tc.amount, got, tc.want)
+		}
+	}
+}
+
+func TestEstimateNetTransferAndCurrencyValidation(t *testing.T) {
+	svc := NewTransferService(NewMemoryLedger())
+	quote, err := svc.EstimateNetTransfer(300, "eur")
+	if err != nil {
+		t.Fatalf("unexpected quote error: %v", err)
+	}
+	if quote.FeeCents != 2 || quote.SettledCents != 298 || quote.Currency != "EUR" {
+		t.Fatalf("unexpected quote: %+v", quote)
+	}
+	if _, err := svc.EstimateNetTransfer(300, "XYZ"); err == nil {
+		t.Fatalf("expected unsupported currency error")
+	}
+}
+
 func TestRejectSelfTransfer(t *testing.T) {
 	svc := NewTransferService(NewMemoryLedger())
 	_, err := svc.ExecuteTransfer(TransferRequest{

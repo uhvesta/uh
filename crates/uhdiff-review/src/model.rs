@@ -231,6 +231,10 @@ pub(crate) struct LayerDag {
 
 /// One node in [`LayerDag`].
 #[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "serialized JSON view model for independent UI node flags"
+)]
 pub(crate) struct ReviewDagNode {
     /// Stable node identifier.
     pub id: String,
@@ -268,6 +272,10 @@ pub(crate) struct ReviewDagNode {
     pub is_generated: bool,
     /// Whether this symbol changed in the active diff.
     pub changed: bool,
+    /// Whether this symbol genuinely moved (cross-file move or same-file reorder relative to
+    /// siblings), as opposed to merely shifting line numbers due to edits earlier in the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     /// `"added"`, `"modified"`, `"removed"`, `"moved"`, or `"unchanged"`.
     pub status: String,
     /// SCC members (non-empty for `"recursive_group"`).

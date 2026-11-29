@@ -2712,7 +2712,7 @@ impl Lowerer<'_> {
             || (None, Vec::new(), Arity::default()),
             |list| self.params(list, has_receiver),
         );
-        let decl_span = node.span();
+        let decl_span = decorated.map_or_else(|| node.span(), AstNode::span);
         let mut return_types = self.return_types(
             parts.return_type,
             &short_name,

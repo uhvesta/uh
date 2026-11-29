@@ -259,13 +259,9 @@
   function hasNodeMoved(node) {
     if (!node) return false;
     if (node.status === "moved") return true;
+    if (node.moved) return true;
     if (node.old_file && node.old_file !== node.file) return true;
-    return Boolean(
-      node.status === "modified" &&
-        node.old_start_line &&
-        node.start_line &&
-        node.old_start_line !== node.start_line,
-    );
+    return false;
   }
 
   function renderNodeStatusTags(node, explore) {
@@ -2156,7 +2152,7 @@
         !member &&
         node.status === "modified" &&
         hasOldSpan &&
-        (isCrossFileMove || node.old_start_line !== spanStart);
+        hasNodeMoved(node);
       let moveMeta = null;
       if (isMovedModified) {
         const baseLines = getBaseLinesForNode(file, node);

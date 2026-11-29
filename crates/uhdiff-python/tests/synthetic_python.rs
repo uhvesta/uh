@@ -578,8 +578,8 @@ fn python_property_getter_setter() {
             "class Headers:\n    def __init__(self, enc: str):\n        self._encoding = enc\n\n    @property\n    def encoding(self) -> str:\n        return self._encoding\n\n    @encoding.setter\n    def encoding(self, val: str):\n        self._encoding = val\n\n    def __getitem__(self, key: str):\n        return key.lower().encode(self.encoding)\n",
         )],
     );
-    assert_edge(&dag, "Headers.__getitem__", "Headers.encoding#6");
-    assert_no_certain_edge(&dag, "Headers.__getitem__", "Headers.encoding#10");
+    assert_edge(&dag, "Headers.__getitem__", "Headers.encoding#5");
+    assert_no_certain_edge(&dag, "Headers.__getitem__", "Headers.encoding#9");
 }
 
 /// Synthetic model-binding edge cases: inherited methods, constructor calls, and stdlib/external boundaries.
@@ -833,8 +833,8 @@ fn python_exclude_property_setter_reference() {
             "class Item:\n    @property\n    def value(self):\n        return 42\n    @value.setter\n    def value(self, v):\n        pass\n    def run(self):\n        fn = self.value\n        fn()\n",
         )],
     );
-    assert_edge(&dag, "model.py::Item.run", "model.py::Item.value#3");
-    assert_no_certain_edge(&dag, "model.py::Item.run", "model.py::Item.value#6");
+    assert_edge(&dag, "model.py::Item.run", "model.py::Item.value#2");
+    assert_no_certain_edge(&dag, "model.py::Item.run", "model.py::Item.value#5");
 }
 
 /// Codifies python type `cast()`, Path joins, `type(x)`, and `object.*` stdlib calls behavior.

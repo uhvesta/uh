@@ -861,23 +861,18 @@ fn diff_dags(base_dag: Option<&Dag>, head_dag: &Dag, ctx: &DiffContext<'_>) -> L
         .map(|ext| (ext.id.as_str(), ext))
         .collect();
 
-    let (all_diff_edges, mut incident_changed) =
+    let all_diff_edges =
         diff_direct_edges(base, head_dag, &alignment, &base_ext_map, &head_ext_map);
-    mark_external_edge_changes(
-        base,
-        head_dag,
-        &alignment,
-        &base_ext_map,
-        &head_ext_map,
-        &mut incident_changed,
-    );
+
+    let reordered_head_ids =
+        compute_reordered_head_ids(head_dag, &alignment, &base_node_by_id, ctx);
 
     // Classify every head node and removed base node.
     let (status_by_id, changed_ids, changed_order) = classify_diff_nodes(
         head_dag,
         &alignment,
         &base_node_by_id,
-        &incident_changed,
+        &reordered_head_ids,
         ctx,
     );
 
@@ -923,6 +918,7 @@ fn diff_dags(base_dag: Option<&Dag>, head_dag: &Dag, ctx: &DiffContext<'_>) -> L
         &head_indices,
         &base_indices,
         &status_by_id,
+        &reordered_head_ids,
         &changed_ids,
         &keep_ids,
         &diff_edges_by_from,
@@ -947,18 +943,136 @@ fn diff_dags(base_dag: Option<&Dag>, head_dag: &Dag, ctx: &DiffContext<'_>) -> L
     }
 }
 
+/// Computes the set of matched same-file head node IDs whose relative order within their
+/// declaring file changed between Base and Head (as opposed to merely shifting line numbers due
+/// to insertions or deletions earlier in the file).
+fn compute_reordered_head_ids(
+    head_dag: &Dag,
+    alignment: &NodeAlignment,
+    base_node_by_id: &HashMap<&str, &DagNode>,
+    ctx: &DiffContext<'_>,
+) -> HashSet<String> {
+    let mut by_file: HashMap<&str, Vec<(&DagNode, &DagNode)>> = HashMap::new();
+    for head_node in &head_dag.nodes {
+        let Some(base_id) = alignment.head_to_base.get(&head_node.id) else {
+            continue;
+        };
+        let Some(&base_node) = base_node_by_id.get(base_id.as_str()) else {
+            continue;
+        };
+        if head_node.file == base_node.file {
+            by_file
+                .entry(head_node.file.as_str())
+                .or_default()
+                .push((head_node, base_node));
+        }
+    }
+
+    let mut reordered = HashSet::new();
+    for mut pairs in by_file.into_values() {
+        if pairs.len() < 2 {
+            continue;
+        }
+        pairs.sort_by_key(|(head, _)| (head.start_line, head.end_line));
+        let in_lnds = longest_non_decreasing_indices(&pairs);
+        for (idx, &(head_node, base_node)) in pairs.iter().enumerate() {
+            if !in_lnds.get(idx).copied().unwrap_or(false) {
+                let _: bool = reordered.insert(head_node.id.clone());
+                continue;
+            }
+            // For mutual swaps where both siblings were hunk-touched with identical bodies,
+            // mark the in-LNDS partner as reordered too.
+            let hunk_touched =
+                head_node.changed || is_base_node_hunk_touched(base_node, ctx.del_lines_by_base);
+            if !hunk_touched {
+                continue;
+            }
+            let inverted =
+                pairs
+                    .iter()
+                    .enumerate()
+                    .any(|(other_idx, &(other_head, other_base))| {
+                        other_idx != idx
+                            && other_head.start_line != head_node.start_line
+                            && ((other_idx < idx && other_base.start_line > base_node.start_line)
+                                || (other_idx > idx
+                                    && other_base.start_line < base_node.start_line))
+                    });
+            if inverted
+                && ctx
+                    .base_lines_by_path
+                    .get(&base_node.file)
+                    .zip(ctx.head_lines_by_path.get(head_node.file.as_str()))
+                    .is_some_and(|(bl, hl)| {
+                        slices_body_identical(
+                            bl,
+                            base_node.start_line,
+                            base_node.end_line,
+                            hl,
+                            head_node.start_line,
+                            head_node.end_line,
+                        )
+                    })
+            {
+                let _: bool = reordered.insert(head_node.id.clone());
+            }
+        }
+    }
+    reordered
+}
+
+/// Returns a boolean mask marking one Longest Non-Decreasing Subsequence of `base.start_line`
+/// across `pairs` (already sorted by head position).
+fn longest_non_decreasing_indices(pairs: &[(&DagNode, &DagNode)]) -> Vec<bool> {
+    let n = pairs.len();
+    let mut tails: Vec<usize> = Vec::with_capacity(n);
+    let mut prev: Vec<Option<usize>> = vec![None; n];
+
+    for (idx, &(_, base_node)) in pairs.iter().enumerate() {
+        let key = base_node.start_line;
+        // First position in `tails` whose base start_line is strictly greater than `key`
+        // (upper_bound for non-decreasing order).
+        let pos = tails.partition_point(|&tail_idx| {
+            pairs
+                .get(tail_idx)
+                .is_some_and(|&(_, tb)| tb.start_line <= key)
+        });
+        if pos > 0
+            && let Some(slot) = prev.get_mut(idx)
+        {
+            *slot = tails.get(pos.saturating_sub(1)).copied();
+        }
+        if let Some(tail_slot) = tails.get_mut(pos) {
+            *tail_slot = idx;
+        } else {
+            tails.push(idx);
+        }
+    }
+
+    let mut mask = vec![false; n];
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        if let Some(slot) = mask.get_mut(idx) {
+            *slot = true;
+        }
+        cur = prev.get(idx).copied().flatten();
+    }
+    mask
+}
+
 /// Classifies all head nodes and removed base nodes as `added`, `modified`, `removed`, `moved`,
 /// or `unchanged`.
 ///
 /// Purely reordered / moved symbols (body-identical between Base and Head, or order-independent
 /// type member reorderings) are classified as `"moved"` and intentionally excluded from
 /// `changed_ids` so they do not pollute changed counts or trigger transitive modification on
-/// callers.
+/// callers. Symbols whose source text did not change at all remain `"unchanged"` even when an
+/// outgoing call/type edge rebound to a newly added or removed target.
 fn classify_diff_nodes(
     head_dag: &Dag,
     alignment: &NodeAlignment,
     base_node_by_id: &HashMap<&str, &DagNode>,
-    incident_changed: &HashSet<String>,
+    reordered_head_ids: &HashSet<String>,
     ctx: &DiffContext<'_>,
 ) -> (HashMap<String, String>, HashSet<String>, Vec<String>) {
     let total = head_dag
@@ -975,13 +1089,12 @@ fn classify_diff_nodes(
             let base_node = base_node_by_id.get(base_id.as_str()).copied();
             let base_touched =
                 base_node.is_some_and(|bn| is_base_node_hunk_touched(bn, ctx.del_lines_by_base));
-            let edge_changed = incident_changed.contains(&head_node.id);
-            if head_node.changed || base_touched || edge_changed {
+            if head_node.changed || base_touched {
                 let classified = base_node.map_or("modified", |bn| {
                     classify_matched_hunk_touched_node(
                         head_node,
                         bn,
-                        edge_changed,
+                        reordered_head_ids.contains(&head_node.id),
                         &mut file_meta,
                         ctx,
                     )
@@ -1016,22 +1129,17 @@ fn classify_diff_nodes(
 fn classify_matched_hunk_touched_node(
     head_node: &DagNode,
     base_node: &DagNode,
-    edge_changed: bool,
+    is_reordered: bool,
     file_meta: &mut FileMetaCache<'_>,
     ctx: &DiffContext<'_>,
 ) -> &'static str {
-    if edge_changed {
-        return "modified";
-    }
+    let cross_file = head_node.file != base_node.file;
     let Some(base_lines) = ctx.base_lines_by_path.get(&base_node.file) else {
         return "modified";
     };
     let Some(&head_lines) = ctx.head_lines_by_path.get(head_node.file.as_str()) else {
         return "modified";
     };
-    let span_moved = head_node.start_line != base_node.start_line
-        || head_node.end_line != base_node.end_line
-        || head_node.file != base_node.file;
 
     if slices_body_identical(
         base_lines,
@@ -1041,7 +1149,11 @@ fn classify_matched_hunk_touched_node(
         head_node.start_line,
         head_node.end_line,
     ) {
-        return if span_moved { "moved" } else { "unchanged" };
+        return if cross_file || is_reordered {
+            "moved"
+        } else {
+            "unchanged"
+        };
     }
 
     if ctx.is_types {
@@ -1176,6 +1288,7 @@ fn build_diff_nodes(
     head_indices: &DagNodeIndices<'_>,
     base_indices: &DagNodeIndices<'_>,
     status_by_id: &HashMap<String, String>,
+    reordered_head_ids: &HashSet<String>,
     changed_ids: &HashSet<String>,
     keep_ids: &HashSet<String>,
     diff_edges_by_from: &HashMap<&str, Vec<&ReviewDagEdge>>,
@@ -1200,6 +1313,9 @@ fn build_diff_nodes(
         let old_file = base_node
             .filter(|bn| bn.file != head_node.file)
             .map(|bn| bn.file.clone());
+        let is_moved = status == "moved"
+            || (status == "modified"
+                && (old_file.is_some() || reordered_head_ids.contains(&head_node.id)));
         let mut converted = build_single_diff_node(
             &head_node.id,
             head_node,
@@ -1218,6 +1334,7 @@ fn build_diff_nodes(
             ctx,
         );
         converted.changed = is_changed;
+        converted.moved = is_moved;
         nodes.push(converted);
     }
 
@@ -1850,15 +1967,14 @@ fn canonical_base_id<'aln>(
     None
 }
 
-/// Diffs all non-external edges between `base` and `head`, returning the combined edge list
-/// and the set of canonical node IDs whose incident edges changed.
+/// Diffs all non-external edges between `base` and `head`, returning the combined edge list.
 fn diff_direct_edges(
     base: &Dag,
     head: &Dag,
     alignment: &NodeAlignment,
     base_ext_map: &HashMap<&str, &ExternalBoundary>,
     head_ext_map: &HashMap<&str, &ExternalBoundary>,
-) -> (Vec<ReviewDagEdge>, HashSet<String>) {
+) -> Vec<ReviewDagEdge> {
     let mut head_edges: HashMap<(&str, &str, &'static str), &DagEdge> =
         HashMap::with_capacity(head.edges.len());
     let mut head_order: Vec<(&str, &str, &'static str)> = Vec::with_capacity(head.edges.len());
@@ -1897,7 +2013,6 @@ fn diff_direct_edges(
     }
 
     let mut diff_edges = Vec::with_capacity(head_order.len());
-    let mut incident_changed = HashSet::new();
 
     for key @ (from_str, to_str, disp) in head_order {
         let Some(&head_edge) = head_edges.get(&key) else {
@@ -1912,7 +2027,6 @@ fn diff_direct_edges(
                 Vec::new(),
             ));
         } else {
-            let _: bool = incident_changed.insert(from_str.to_owned());
             diff_edges.push(to_review_edge(head_edge, "added", Vec::new(), Vec::new()));
         }
     }
@@ -1925,10 +2039,8 @@ fn diff_direct_edges(
             continue;
         };
         let (from_id, to_id, disp) = key;
-        let from_owned = from_id.into_owned();
-        let _: bool = incident_changed.insert(from_owned.clone());
         diff_edges.push(ReviewDagEdge {
-            from: from_owned,
+            from: from_id.into_owned(),
             to: to_id.into_owned(),
             dispatch: disp.to_owned(),
             status: "removed".to_owned(),
@@ -1946,47 +2058,7 @@ fn diff_direct_edges(
         });
     }
 
-    (diff_edges, incident_changed)
-}
-
-/// Marks matched nodes whose outgoing external boundary targets changed between base and head.
-fn mark_external_edge_changes(
-    base: &Dag,
-    head: &Dag,
-    alignment: &NodeAlignment,
-    base_ext_map: &HashMap<&str, &ExternalBoundary>,
-    head_ext_map: &HashMap<&str, &ExternalBoundary>,
-    incident_changed: &mut HashSet<String>,
-) {
-    let mut head_exts_by_node: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for edge in &head.edges {
-        if head_ext_map.contains_key(edge.to.as_str()) {
-            let _: bool = head_exts_by_node
-                .entry(edge.from.as_str())
-                .or_default()
-                .insert(edge.to.as_str());
-        }
-    }
-    let mut base_exts_by_node: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for edge in &base.edges {
-        if base_ext_map.contains_key(edge.to.as_str()) {
-            let _: bool = base_exts_by_node
-                .entry(edge.from.as_str())
-                .or_default()
-                .insert(edge.to.as_str());
-        }
-    }
-
-    for head_node in &head.nodes {
-        let Some(base_id) = alignment.head_to_base.get(&head_node.id) else {
-            continue;
-        };
-        let h_set = head_exts_by_node.get(head_node.id.as_str());
-        let b_set = base_exts_by_node.get(base_id.as_str());
-        if h_set != b_set {
-            let _: bool = incident_changed.insert(head_node.id.clone());
-        }
-    }
+    diff_edges
 }
 
 /// Synthesizes collapsed optional-reading bridges across 1..=4 unchanged intermediates in both
@@ -3058,6 +3130,7 @@ fn to_review_node(
         is_test: node.is_test,
         is_generated,
         changed: node.changed,
+        moved: status == "moved",
         status,
         members,
         externals,
@@ -5025,6 +5098,352 @@ cc_library(
             .expect("BUILD.bazel in files");
         assert_eq!(build_file.language, "starlark");
         assert_eq!(build_file.change, "modified");
+
+        drop(fs::remove_dir_all(&repo));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-language fixture covering Rust, Python, Go, Java, and Starlark"
+    )]
+    fn shifted_edge_only_and_reordered_edited_classify_accurately_across_languages() {
+        let repo = make_temp_repo("move_shift_all_langs");
+
+        // --- BASE COMMIT ---
+        // 1. Rust (tokio#8819 pattern: Lists changes from alias to struct with lock(), shifting
+        //    unedited drop_set and edited update_item; reorder_edit moves above alpha).
+        write_file(
+            &repo,
+            "rust/src/lib.rs",
+            "\
+type Store = Vec<i32>;
+
+pub fn alpha(v: i32) -> i32 {
+    v + 1
+}
+
+pub fn drop_set(s: &mut Store) {
+    let _ = s.lock();
+}
+
+pub fn update_item(x: i32) -> i32 {
+    alpha(x) + 10
+}
+
+pub fn reorder_edit(x: i32) -> i32 {
+    x * 2
+}
+",
+        );
+
+        // 2. Python
+        write_file(
+            &repo,
+            "py/service.py",
+            "\
+def py_alpha(v):
+    return v + 1
+
+def py_edge_only(s):
+    return py_hook(s)
+
+def py_shifted_edit(x):
+    return py_alpha(x) + 10
+
+def py_reorder_edit(x):
+    return x * 2
+",
+        );
+
+        // 3. Go
+        write_file(
+            &repo,
+            "go/service.go",
+            "\
+package service
+
+func GoAlpha(v int) int {
+    return v + 1
+}
+
+func GoEdgeOnly(x int) int {
+    return goHook(x)
+}
+
+func GoShiftedEdit(x int) int {
+    return GoAlpha(x) + 10
+}
+
+func GoReorderEdit(x int) int {
+    return x * 2
+}
+",
+        );
+
+        // 4. Java
+        write_file(
+            &repo,
+            "java/Service.java",
+            "\
+package demo;
+
+public class Service {
+    public int javaAlpha(int v) {
+        return v + 1;
+    }
+
+    public int javaEdgeOnly(int x) {
+        return javaHook(x);
+    }
+
+    public int javaShiftedEdit(int x) {
+        return javaAlpha(x) + 10;
+    }
+
+    public int javaReorderEdit(int x) {
+        return x * 2;
+    }
+}
+",
+        );
+
+        // 5. Starlark
+        write_file(
+            &repo,
+            "bzl/rules.bzl",
+            "\
+def bzl_alpha(v):
+    return v + 1
+
+def bzl_edge_only(x):
+    return bzl_hook(x)
+
+def bzl_shifted_edit(x):
+    return bzl_alpha(x) + 10
+
+def bzl_reorder_edit(x):
+    return x * 2
+",
+        );
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+
+        // --- HEAD COMMIT ---
+        // Each language inserts a new symbol at the top (shifting all lines below and rebinding
+        // the unedited *_edge_only caller), edits *_shifted_edit in place, and moves+edits
+        // *_reorder_edit above *_alpha.
+        write_file(
+            &repo,
+            "rust/src/lib.rs",
+            "\
+pub struct Store {
+    inner: Vec<i32>,
+}
+
+impl Store {
+    pub fn lock(&mut self) -> usize {
+        self.inner.len()
+    }
+}
+
+pub fn reorder_edit(x: i32) -> i32 {
+    x * 3
+}
+
+pub fn alpha(v: i32) -> i32 {
+    v + 1
+}
+
+pub fn drop_set(s: &mut Store) {
+    let _ = s.lock();
+}
+
+pub fn update_item(x: i32) -> i32 {
+    alpha(x) + 20
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "py/service.py",
+            "\
+def py_hook(s):
+    return s
+
+def py_reorder_edit(x):
+    return x * 3
+
+def py_alpha(v):
+    return v + 1
+
+def py_edge_only(s):
+    return py_hook(s)
+
+def py_shifted_edit(x):
+    return py_alpha(x) + 20
+",
+        );
+
+        write_file(
+            &repo,
+            "go/service.go",
+            "\
+package service
+
+func goHook(x int) int {
+    return x
+}
+
+func GoReorderEdit(x int) int {
+    return x * 3
+}
+
+func GoAlpha(v int) int {
+    return v + 1
+}
+
+func GoEdgeOnly(x int) int {
+    return goHook(x)
+}
+
+func GoShiftedEdit(x int) int {
+    return GoAlpha(x) + 20
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "java/Service.java",
+            "\
+package demo;
+
+public class Service {
+    public int javaHook(int x) {
+        return x;
+    }
+
+    public int javaReorderEdit(int x) {
+        return x * 3;
+    }
+
+    public int javaAlpha(int v) {
+        return v + 1;
+    }
+
+    public int javaEdgeOnly(int x) {
+        return javaHook(x);
+    }
+
+    public int javaShiftedEdit(int x) {
+        return javaAlpha(x) + 20;
+    }
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "bzl/rules.bzl",
+            "\
+def bzl_hook(x):
+    return x
+
+def bzl_reorder_edit(x):
+    return x * 3
+
+def bzl_alpha(v):
+    return v + 1
+
+def bzl_edge_only(x):
+    return bzl_hook(x)
+
+def bzl_shifted_edit(x):
+    return bzl_alpha(x) + 20
+",
+        );
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "head"]);
+
+        let registry = test_registry();
+        let patch_text = git_diff_u3(&repo, "HEAD~1", "HEAD").expect("git diff");
+        let mut files = patch::parse_unified_diff(&patch_text, &registry);
+        let out = build_diff_layers(
+            &repo,
+            &registry,
+            &patch_text,
+            &mut files,
+            Some("HEAD"),
+            Some("HEAD~1"),
+            None,
+            None,
+        )
+        .expect("build_diff_layers");
+
+        let find_fn = |name: &str| {
+            out.functions_dag
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap_or_else(|| panic!("expected function node '{name}'"))
+        };
+
+        // 1. Unedited callers whose callees rebound to newly added symbols stay "unchanged"
+        //    with moved == false (never fake "modified" + "moved" with zero text edits).
+        for edge_only in [
+            "drop_set",
+            "py_edge_only",
+            "GoEdgeOnly",
+            "javaEdgeOnly",
+            "bzl_edge_only",
+        ] {
+            let node = find_fn(edge_only);
+            assert_eq!(
+                node.status, "unchanged",
+                "{edge_only} has identical body and must be unchanged"
+            );
+            assert!(!node.changed, "{edge_only} must have changed == false");
+            assert!(!node.moved, "{edge_only} must have moved == false");
+        }
+
+        // 2. Edited functions merely shifted down by insertions above stay "modified" with
+        //    moved == false (never falsely tagged "moved").
+        for shifted_edit in [
+            "update_item",
+            "py_shifted_edit",
+            "GoShiftedEdit",
+            "javaShiftedEdit",
+            "bzl_shifted_edit",
+        ] {
+            let node = find_fn(shifted_edit);
+            assert_eq!(node.status, "modified", "{shifted_edit} must be modified");
+            assert!(node.changed, "{shifted_edit} must have changed == true");
+            assert!(
+                !node.moved,
+                "{shifted_edit} only shifted line numbers and must have moved == false"
+            );
+        }
+
+        // 3. Genuinely reordered + edited functions stay "modified" with moved == true.
+        for reorder_edit in [
+            "reorder_edit",
+            "py_reorder_edit",
+            "GoReorderEdit",
+            "javaReorderEdit",
+            "bzl_reorder_edit",
+        ] {
+            let node = find_fn(reorder_edit);
+            assert_eq!(node.status, "modified", "{reorder_edit} must be modified");
+            assert!(node.changed, "{reorder_edit} must have changed == true");
+            assert!(
+                node.moved,
+                "{reorder_edit} genuinely reordered past siblings and must have moved == true"
+            );
+        }
 
         drop(fs::remove_dir_all(&repo));
     }

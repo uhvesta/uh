@@ -43,6 +43,24 @@ pub(crate) struct ReviewPayload {
     /// Old-side source lines for removed files/functions when needed for inline peeks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_source_cache: BTreeMap<String, Vec<String>>,
+    /// Embedded static links, peeks, and AST diffs for self-contained `--dump-html` exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_data: Option<StaticExportData>,
+}
+
+/// Precomputed API responses embedded into `--dump-html` exports so the static UI
+/// works completely offline with zero `/api/*` requests.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct StaticExportData {
+    /// Precomputed `/api/links` lists keyed by repo-relative file path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, Vec<RepoLineLink>>,
+    /// Precomputed `/api/peek` responses keyed by symbol ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peeks: BTreeMap<String, PeekResponse>,
+    /// Precomputed `/api/ast-diff` responses keyed by `file|old_file|oldStart:oldEnd|newStart:newEnd|lang`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ast_diffs: BTreeMap<String, uhdiff_ast_diff::AstDiffResult>,
 }
 
 /// Source description for the header bar and PR Overview.

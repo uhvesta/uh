@@ -24,6 +24,3 @@ build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 
 # Escape hatch to skip Clippy + rustfmt checks during quick local iteration.
 build:nolint --output_groups=-clippy_checks,-rustfmt_checks
-
-# Kept as an explicit alias for backwards compatibility with existing scripts/CI.
-build:lint --output_groups=+clippy_checks,+rustfmt_checks

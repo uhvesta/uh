@@ -2419,12 +2419,53 @@
 
   function canFetchRemoteApi() {
     return (
+      !DATA.static_data &&
       !_remoteApiUnavailable &&
       typeof window !== "undefined" &&
       window.location &&
       window.location.protocol !== "file:" &&
       typeof fetch === "function"
     );
+  }
+
+  function hydrateStaticExportData() {
+    const sd = DATA && DATA.static_data;
+    if (!sd || typeof sd !== "object") return;
+    if (sd.links && typeof sd.links === "object") {
+      for (const [filePath, list] of Object.entries(sd.links)) {
+        state.remoteLinksByFile.set(filePath, {
+          status: "ready",
+          links: Array.isArray(list) ? list : [],
+        });
+      }
+    }
+    if (sd.peeks && typeof sd.peeks === "object") {
+      for (const [symId, data] of Object.entries(sd.peeks)) {
+        if (!data || !data.node) continue;
+        state.remotePeeksById.set(symId, {
+          status: "ready",
+          node: data.node,
+          lens: data.lens || "flow",
+          lines: Array.isArray(data.lines) ? data.lines : [],
+        });
+      }
+    }
+    if (sd.ast_diffs && typeof sd.ast_diffs === "object") {
+      for (const [key, data] of Object.entries(sd.ast_diffs)) {
+        if (!data || typeof data !== "object") continue;
+        state.astDiffByKey.set(key, {
+          status: "ready",
+          fallback: Boolean(data.fallback),
+          fallbackReason: data.fallback_reason || null,
+          baseByLine: data.fallback
+            ? null
+            : indexAstSpansByLine(data.base_spans),
+          headByLine: data.fallback
+            ? null
+            : indexAstSpansByLine(data.head_spans),
+        });
+      }
+    }
   }
 
   function renderAllPreservingScroll() {
@@ -2819,12 +2860,13 @@
   }
 
   function ensureAstDiffForNode(node) {
-    if (!state.astDiff || isExploreMode() || !canFetchRemoteApi()) return null;
+    if (!state.astDiff || isExploreMode()) return null;
     const scope = astDiffScopeForNode(node);
     if (!scope) return null;
     const key = `${scope.file}|${scope.oldFile}|${scope.oldStart}:${scope.oldEnd}|${scope.newStart}:${scope.newEnd}|${scope.lang}`;
     const existing = state.astDiffByKey.get(key);
     if (existing) return existing;
+    if (!canFetchRemoteApi()) return null;
 
     const pending = {
       status: "loading",
@@ -8934,6 +8976,7 @@
   async function saveThemePreference(theme) {
     if (!DATA.gh_auth) DATA.gh_auth = {};
     DATA.gh_auth.theme = theme;
+    if (!canFetchRemoteApi()) return;
     try {
       await fetch("/api/settings", {
         method: "POST",
@@ -8947,6 +8990,7 @@
     if (!DATA.gh_auth) DATA.gh_auth = {};
     DATA.gh_auth.default_account = login;
     renderAll();
+    if (!canFetchRemoteApi()) return;
     try {
       await fetch("/api/settings", {
         method: "POST",
@@ -10604,5 +10648,6 @@
     fitGraphToCanvas,
   };
 
+  hydrateStaticExportData();
   renderAll();
 })();

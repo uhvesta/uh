@@ -1,5 +1,6 @@
 //! Minimal stdlib HTTP/1.1 server for local browser review & explore UI.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use core::net::SocketAddr;
 use std::collections::HashMap;
@@ -16,7 +17,10 @@ use uhdiff_ast_diff::{AstDiffOptions, AstDiffResult};
 use super::cli::LanguageProvider;
 use super::forge::{self, DraftReviewComment, ForgeReviewSubmission, ReviewEvent};
 use super::github;
-use super::model::{DiffHunk, GhAuthState, RepoSymbolIndex, ReviewPayload};
+use super::model::{
+    DiffHunk, GhAuthState, PeekResponse, RepoLineLink, RepoSymbolIndex, ReviewPayload,
+    StaticExportData,
+};
 use super::queue::ReviewQueue;
 use super::settings::{self, Settings, UiSettings};
 
@@ -953,6 +957,159 @@ fn resolve_ast_diff_request(
     }))
 }
 
+/// Precomputes all clickable links, remote symbol peeks, and scoped AST diffs for a
+/// self-contained `--dump-html` export so the static UI never needs to call `/api/*`.
+pub(crate) fn build_static_export_data(
+    payload: &ReviewPayload,
+    symbol_index: Option<&RepoSymbolIndex>,
+    language_provider: Option<&LanguageProvider>,
+) -> StaticExportData {
+    let (links, peeks) = symbol_index.map_or_else(
+        || (BTreeMap::new(), BTreeMap::new()),
+        |sym_idx| collect_static_links_and_peeks(payload, sym_idx),
+    );
+    let ast_diffs = language_provider.map_or_else(BTreeMap::new, |provider| {
+        collect_static_ast_diffs(payload, symbol_index, provider)
+    });
+
+    StaticExportData {
+        links,
+        peeks,
+        ast_diffs,
+    }
+}
+
+/// Collects precomputed `/api/links` and `/api/peek` maps for all touched files and remote targets.
+fn collect_static_links_and_peeks(
+    payload: &ReviewPayload,
+    sym_idx: &RepoSymbolIndex,
+) -> (
+    BTreeMap<String, Vec<RepoLineLink>>,
+    BTreeMap<String, PeekResponse>,
+) {
+    let mut links: BTreeMap<String, Vec<RepoLineLink>> = BTreeMap::new();
+    let mut peeks: BTreeMap<String, PeekResponse> = BTreeMap::new();
+
+    let mut files: BTreeSet<&str> = BTreeSet::new();
+    for file in &payload.files {
+        let _: bool = files.insert(file.path.as_str());
+    }
+    for node in payload
+        .functions_dag
+        .nodes
+        .iter()
+        .chain(payload.types_dag.nodes.iter())
+    {
+        if !node.file.is_empty() {
+            let _: bool = files.insert(node.file.as_str());
+        }
+    }
+
+    let existing_flow: BTreeSet<&str> = payload
+        .functions_dag
+        .nodes
+        .iter()
+        .map(|node| node.id.as_str())
+        .collect();
+    let existing_types: BTreeSet<&str> = payload
+        .types_dag
+        .nodes
+        .iter()
+        .map(|node| node.id.as_str())
+        .collect();
+
+    let mut remote_ids: BTreeSet<String> = BTreeSet::new();
+    for file_path in files {
+        let resp = sym_idx.links_for_file(file_path);
+        if !resp.links.is_empty() {
+            for link in &resp.links {
+                let in_dag = if link.lens == "structure" {
+                    existing_types.contains(link.target_id.as_str())
+                } else {
+                    existing_flow.contains(link.target_id.as_str())
+                };
+                if !in_dag {
+                    let _: bool = remote_ids.insert(link.target_id.clone());
+                }
+            }
+            drop(links.insert(file_path.to_owned(), resp.links));
+        }
+    }
+    for edge in payload
+        .functions_dag
+        .edges
+        .iter()
+        .chain(payload.types_dag.edges.iter())
+    {
+        if !existing_flow.contains(edge.to.as_str()) && !existing_types.contains(edge.to.as_str()) {
+            let _: bool = remote_ids.insert(edge.to.clone());
+        }
+    }
+    for sym_id in remote_ids {
+        if let Some(peek) = sym_idx.peek_symbol(&sym_id) {
+            drop(peeks.insert(sym_id, peek));
+        }
+    }
+    (links, peeks)
+}
+
+/// Precomputes scoped AST diffs for every modified/moved node in the diff DAGs.
+fn collect_static_ast_diffs(
+    payload: &ReviewPayload,
+    symbol_index: Option<&RepoSymbolIndex>,
+    provider: &LanguageProvider,
+) -> BTreeMap<String, AstDiffResult> {
+    let mut ast_diffs: BTreeMap<String, AstDiffResult> = BTreeMap::new();
+    let empty_index = RepoSymbolIndex::default();
+    let sym_ref = symbol_index.unwrap_or(&empty_index);
+    for node in payload
+        .functions_dag
+        .nodes
+        .iter()
+        .chain(payload.types_dag.nodes.iter())
+    {
+        if node.file.is_empty() || matches!(node.status.as_str(), "added" | "removed" | "unchanged")
+        {
+            continue;
+        }
+        let old_start = node.old_start_line.unwrap_or(node.start_line);
+        let old_end = node.old_end_line.unwrap_or(node.end_line);
+        let new_start = node.start_line;
+        let new_end = node.end_line;
+        if old_start == 0 || old_end < old_start || new_start == 0 || new_end < new_start {
+            continue;
+        }
+        let old_file = node.old_file.as_deref().unwrap_or(node.file.as_str());
+        let lang = node.language.as_str();
+        let key = format!(
+            "{}|{old_file}|{old_start}:{old_end}|{new_start}:{new_end}|{lang}",
+            node.file
+        );
+        if ast_diffs.contains_key(&key) {
+            continue;
+        }
+        let Some(ts_lang) = provider(lang) else {
+            continue;
+        };
+        let Some(head_all) = resolve_head_lines(payload, sym_ref, &node.file) else {
+            continue;
+        };
+        let base_head_hint = (old_file == node.file).then_some(head_all.as_slice());
+        let Some(base_all) = resolve_base_lines(payload, sym_ref, old_file, base_head_hint) else {
+            continue;
+        };
+        let base_slice = slice_line_range(&base_all, old_start, old_end);
+        let head_slice = slice_line_range(&head_all, new_start, new_end);
+        if base_slice.is_empty() && head_slice.is_empty() {
+            continue;
+        }
+        let opts = AstDiffOptions::with_line_offsets(old_start, new_start);
+        let result = uhdiff_ast_diff::diff_scope(&base_slice, &head_slice, &ts_lang, opts);
+        drop(ast_diffs.insert(key, result));
+    }
+    ast_diffs
+}
+
 /// Computes the scoped structural AST diff for `req` using `seated-tree` via `uhdiff-ast-diff`.
 fn compute_ast_diff(state: &ServerState, req: &AstDiffCacheKey) -> io::Result<AstDiffResult> {
     let Some(provider) = state.language_provider.as_ref() else {
@@ -1211,6 +1368,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end HTTP server fixture")]
     fn server_serves_links_and_peek_endpoints() {
         let mut index = RepoSymbolIndex::default();
         drop(index.file_contents.insert(
@@ -1264,6 +1422,7 @@ mod tests {
             types_dag: LayerDag::default(),
             source_cache: BTreeMap::new(),
             base_source_cache: BTreeMap::new(),
+            static_data: None,
         };
 
         let (tx, rx) = mpsc::channel();
@@ -1326,6 +1485,7 @@ mod tests {
         reason = "end-to-end HTTP test verifying /api/ast-diff with seated-tree and fallback"
     )]
     fn server_serves_ast_diff_endpoint_with_caching_and_fallback() {
+        use alloc::collections::BTreeMap;
         use alloc::sync::Arc;
 
         use crate::cli::LanguageProvider;
@@ -1435,6 +1595,7 @@ mod tests {
             types_dag: LayerDag::default(),
             source_cache: BTreeMap::new(),
             base_source_cache: base_cache,
+            static_data: None,
         };
 
         let provider: LanguageProvider =
@@ -1501,6 +1662,7 @@ mod tests {
         reason = "end-to-end HTTP round-trip test for /api/queue, /api/queue/add, check, refresh, remove, and /api/review?id="
     )]
     fn server_serves_queue_endpoints_round_trip() {
+        use alloc::collections::BTreeMap;
         use alloc::sync::Arc;
         use std::io;
         use std::sync::Mutex;
@@ -1598,6 +1760,7 @@ mod tests {
                     types_dag: LayerDag::default(),
                     source_cache: BTreeMap::new(),
                     base_source_cache: BTreeMap::new(),
+                    static_data: None,
                 };
                 Ok((payload, RepoSymbolIndex::default()))
             }
@@ -1620,6 +1783,7 @@ mod tests {
             types_dag: LayerDag::default(),
             source_cache: BTreeMap::new(),
             base_source_cache: BTreeMap::new(),
+            static_data: None,
         };
         let svc: Arc<dyn QueueService> = Arc::new(MockQueueService {
             queue: Mutex::new(ReviewQueue::new()),

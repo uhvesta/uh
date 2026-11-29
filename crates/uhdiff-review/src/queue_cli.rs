@@ -284,6 +284,7 @@ where
         types_dag: LayerDag::default(),
         source_cache: BTreeMap::new(),
         base_source_cache: BTreeMap::new(),
+        static_data: None,
     };
     let html = render_html(&home_payload)?;
 

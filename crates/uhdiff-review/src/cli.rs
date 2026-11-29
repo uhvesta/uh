@@ -321,6 +321,7 @@ where
         types_dag: explore_layers.types_dag,
         source_cache: BTreeMap::new(),
         base_source_cache: BTreeMap::new(),
+        static_data: None,
     };
 
     emit_or_serve(
@@ -467,6 +468,7 @@ pub(crate) fn build_pr_payload_for_url(
             types_dag: layers.types_dag,
             source_cache: layers.source_cache,
             base_source_cache: layers.base_source_cache,
+            static_data: None,
         },
         layers.symbol_index,
     ))
@@ -582,6 +584,7 @@ pub(crate) fn build_commit_payload_for_url(
             types_dag: layers.types_dag,
             source_cache: layers.source_cache,
             base_source_cache: layers.base_source_cache,
+            static_data: None,
         },
         layers.symbol_index,
     ))
@@ -702,6 +705,7 @@ fn build_git_payload(
             types_dag: layers.types_dag,
             source_cache: layers.source_cache,
             base_source_cache: layers.base_source_cache,
+            static_data: None,
         },
         layers.symbol_index,
     ))
@@ -792,6 +796,7 @@ pub(crate) fn build_local_diff_payload(
             types_dag: layers.types_dag,
             source_cache: layers.source_cache,
             base_source_cache: layers.base_source_cache,
+            static_data: None,
         },
         layers.symbol_index,
     ))
@@ -1015,7 +1020,7 @@ pub(crate) fn render_html(payload: &ReviewPayload) -> io::Result<String> {
     reason = "dispatches CLI output modes and local HTTP server options"
 )]
 fn emit_or_serve(
-    payload: ReviewPayload,
+    mut payload: ReviewPayload,
     symbol_index: Option<RepoSymbolIndex>,
     language_provider: Option<LanguageProvider>,
     json_only: bool,
@@ -1031,8 +1036,13 @@ fn emit_or_serve(
         return Ok(());
     }
 
-    let html = render_html(&payload)?;
     if let Some(dest) = dump_html {
+        payload.static_data = Some(server::build_static_export_data(
+            &payload,
+            symbol_index.as_ref(),
+            language_provider.as_ref(),
+        ));
+        let html = render_html(&payload)?;
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1042,6 +1052,8 @@ fn emit_or_serve(
         writeln!(out, "Wrote {}", dest.display())?;
         return Ok(());
     }
+
+    let html = render_html(&payload)?;
 
     server::serve(
         port,
@@ -1495,6 +1507,7 @@ def helper(val):
             types_dag: LayerDag::default(),
             source_cache: BTreeMap::new(),
             base_source_cache: BTreeMap::new(),
+            static_data: None,
         };
         let html = render_html(&payload).expect("render self-contained HTML");
 
@@ -1562,6 +1575,7 @@ def helper(val):
             types_dag: LayerDag::default(),
             source_cache: BTreeMap::new(),
             base_source_cache: BTreeMap::new(),
+            static_data: None,
         };
         drop(payload.source_cache.insert(
             "sentinel.rs".to_owned(),

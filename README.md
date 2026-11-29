@@ -160,13 +160,26 @@ bazel run //:format.check
 bazel test //crates/uhdiff:ui_ux_snapshots_test
 bazel run //crates/uhdiff:ui_ux_snapshots_update
 
-# cross-compile release binaries from Linux or macOS
-bazel build -c opt --config=darwin_arm64 //:uh
-bazel build -c opt --config=darwin_amd64 //:uh
-bazel build -c opt --config=linux_amd64 //:uh
-bazel build -c opt --config=linux_arm64 //:uh
-bazel build -c opt --config=linux_amd64_musl //:uh
-bazel build -c opt --config=linux_arm64_musl //:uh
+# cross-compile all release tarballs (darwin_arm64, linux_amd64, linux_arm64) in one command
+bazel build -c opt //release:dist
 ```
 
 Cargo (`cargo build --release`, `cargo test --workspace`) is kept working alongside Bazel for IDE / rust-analyzer ergonomics.
+
+## Workspace Crates
+
+| Crate | Purpose |
+| :--- | :--- |
+| [`crates/uhdiff`](crates/uhdiff) | Top-level `uh` CLI binary (`review`, `queue`, `explore`, `dag`, `parse`, `config`, `install`). |
+| [`crates/uhdiff-review`](crates/uhdiff-review) | Diff extraction, move detection, local HTTP server, review queue, GitHub integration, and embedded web UI. |
+| [`crates/uhdiff-pipeline`](crates/uhdiff-pipeline) | Parallel discovery, parse/resolution caching (`.uhdm` packfiles & shards), incremental diff orchestration, and cross-language bridges. |
+| [`crates/uhdiff-hir`](crates/uhdiff-hir) | Language-agnostic High-level IR (`FileHir`, symbols, calls, types, imports, string interner) and adapter trait. |
+| [`crates/uhdiff-index`](crates/uhdiff-index) | Workspace-wide symbol table, type/trait hierarchy index, and module/package resolution. |
+| [`crates/uhdiff-resolve`](crates/uhdiff-resolve) | Static call-graph and type-dependency resolution, SCC condensation, and topological layering. |
+| [`crates/uhdiff-report`](crates/uhdiff-report) | Compact JSON and zero-copy binary (`.uhdm`) DAG serialization. |
+| [`crates/uhdiff-ast-diff`](crates/uhdiff-ast-diff) | Opt-in scoped structural AST diff engine (Patience/LCS anchor splitting + Dijkstra tree edit search). |
+| [`crates/seated-tree`](crates/seated-tree) | Batch-oriented Rust tree-sitter runtime using bump arenas and SIMD scanning ([README](crates/seated-tree/README.md)). |
+| [`crates/uhdiff-mmap`](crates/uhdiff-mmap) | Minimal memory-mapped file reader for zero-copy `.uhdm` cache shards. |
+| `crates/uhdiff-{rust,go,java,python,ts,cpp,swift,zig,starlark,proto}` | Per-language tree-sitter → HIR extractors for all 11 supported languages. |
+| [`crates/uhdiff-test-harness`](crates/uhdiff-test-harness) | Shared multi-file synthetic fixture runner and DAG assertion helpers for unit/integration tests. |
+| [`crates/uhdiff-snapshot-runner`](crates/uhdiff-snapshot-runner) | Internal Bazel snapshot validator, benchmark runner, and CPU stack profiler. |

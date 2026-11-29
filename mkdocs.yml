@@ -5,12 +5,10 @@ repo_url: https://github.com/uhvesta/uh
 repo_name: uhvesta/uh
 edit_uri: edit/main/docs/
 copyright: MIT License
-
 docs_dir: docs
 exclude_docs: |
   demo/
   requirements.txt
-
 theme:
   name: material
   features:
@@ -43,10 +41,8 @@ theme:
       toggle:
         icon: material/brightness-4
         name: Switch to system preference
-
 plugins:
   - search
-
 markdown_extensions:
   - admonition
   - attr_list
@@ -62,13 +58,11 @@ markdown_extensions:
   - pymdownx.superfences
   - pymdownx.tabbed:
       alternate_style: true
-
 validation:
   omitted_files: warn
   absolute_links: warn
   unrecognized_links: warn
   anchors: warn
-
 nav:
   - Home: index.md
   - Install: install.md

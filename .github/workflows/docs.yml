@@ -46,7 +46,6 @@ jobs:
           name: docs-site
           path: site
           retention-days: 1
-
   build:
     name: Build live demos and assemble Pages
     if: github.event_name != 'pull_request'
@@ -98,7 +97,6 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
-
   deploy:
     name: Deploy to GitHub Pages
     needs: build

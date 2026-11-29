@@ -5299,7 +5299,7 @@
         !explore && state.hideViewed
           ? files.filter((f) => !isFileLooked(f.path))
           : files;
-      headerEl.innerHTML = `<span>Files (${visibleFiles.length})</span>`;
+      headerEl.innerHTML = `<span>Files (${visibleFiles.length})</span><button type="button" class="icon-btn mobile-rail-close-btn" data-mobile-nav="close-drawer" aria-label="Close navigation drawer">✕</button>`;
 
       if (visibleFiles.length === 0) {
         listEl.innerHTML = `<div class="empty-state"><div>No files match</div></div>`;
@@ -5408,7 +5408,7 @@
 
     // Control Flow or Structure lens
     const lensTitle = state.lens === "structure" ? "Structure" : "Control Flow";
-    headerEl.innerHTML = `<span>${lensTitle} (${model.reviewableIds.length})</span>`;
+    headerEl.innerHTML = `<span>${lensTitle} (${model.reviewableIds.length})</span><button type="button" class="icon-btn mobile-rail-close-btn" data-mobile-nav="close-drawer" aria-label="Close navigation drawer">✕</button>`;
 
     let firstCandidateNodeId = null;
     const findFirstCandidate = (rows) => {
@@ -9751,8 +9751,9 @@
       const activeModel =
         window.__UHDIFF_ACTIVE_MODEL ||
         buildLensModel(state.lens === "structure" ? "structure" : "flow");
-      if (act === "drawer") {
-        state.showLeftRail = !state.showLeftRail;
+      if (act === "drawer" || act === "close-drawer") {
+        state.showLeftRail =
+          act === "close-drawer" ? false : !state.showLeftRail;
         renderFocusRail(activeModel);
         renderMobileBottomNav(activeModel);
         const railBtn = document.getElementById("rail-toggle-btn");
@@ -10987,6 +10988,42 @@
     };
     attachAutoHideScroll(reader, true);
     attachAutoHideScroll(classic, false);
+    const railEl = document.getElementById("left-rail");
+    if (railEl) {
+      let touchStartX = 0;
+      let touchStartY = 0;
+      railEl.addEventListener(
+        "touchstart",
+        (ev) => {
+          if (ev.touches && ev.touches.length === 1) {
+            touchStartX = ev.touches[0].clientX;
+            touchStartY = ev.touches[0].clientY;
+          }
+        },
+        { passive: true },
+      );
+      railEl.addEventListener(
+        "touchend",
+        (ev) => {
+          if (!isMobileViewport() || !state.showLeftRail) return;
+          if (!ev.changedTouches || ev.changedTouches.length !== 1) return;
+          const dx = ev.changedTouches[0].clientX - touchStartX;
+          const dy = Math.abs(ev.changedTouches[0].clientY - touchStartY);
+          if (dx < -48 && dy < 60) {
+            state.showLeftRail = false;
+            const m = window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow");
+            renderFocusRail(m);
+            renderMobileBottomNav(m);
+            const railBtn = document.getElementById("rail-toggle-btn");
+            if (railBtn) {
+              railBtn.classList.remove("is-on");
+              railBtn.setAttribute("aria-pressed", "false");
+            }
+          }
+        },
+        { passive: true },
+      );
+    }
     if (revealZone) {
       revealZone.addEventListener("mouseenter", () =>
         setTopBarCollapsed(false),

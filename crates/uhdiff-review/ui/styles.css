@@ -4296,7 +4296,8 @@ html[data-theme="dark"] .tok-fn {
    ========================================================================== */
 
 .mobile-rail-backdrop,
-.mobile-bottom-nav {
+.mobile-bottom-nav,
+.mobile-rail-close-btn {
   display: none;
 }
 
@@ -4388,6 +4389,16 @@ html[data-theme="dark"] .tok-fn {
     max-width: 86vw;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
     border-right: 1px solid var(--border);
+  }
+
+  .mobile-rail-close-btn {
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    font-size: 14px;
+    color: var(--text-secondary);
   }
 
   .splitter {

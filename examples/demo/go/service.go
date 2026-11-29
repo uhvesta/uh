@@ -14,12 +14,19 @@ type TransferRequest struct {
 }
 
 type TransferReceipt struct {
-	Reference      string
-	AmountCents    int64
-	FeeCents       int64
-	SettledCents   int64
-	SourceBalance  int64
-	DestBalance    int64
+	Reference     string
+	AmountCents   int64
+	FeeCents      int64
+	SettledCents  int64
+	SourceBalance int64
+	DestBalance   int64
+}
+
+type BatchTransferSummary struct {
+	Completed int
+	TotalSent int64
+	TotalFees int64
+	Receipts  []*TransferReceipt
 }
 
 type TransferService struct {
@@ -59,6 +66,9 @@ func (s *TransferService) ExecuteTransfer(req TransferRequest) (*TransferReceipt
 	if req.AmountCents <= 0 {
 		return nil, errors.New("transfer amount must be positive")
 	}
+	if req.FromAccount == req.ToAccount {
+		return nil, errors.New("source and destination accounts must differ")
+	}
 	if err := s.ValidateAccount(req.FromAccount); err != nil {
 		return nil, err
 	}
@@ -88,4 +98,32 @@ func (s *TransferService) ExecuteTransfer(req TransferRequest) (*TransferReceipt
 		SourceBalance: s.backend.Balance(req.FromAccount),
 		DestBalance:   s.backend.Balance(req.ToAccount),
 	}, nil
+}
+
+func (s *TransferService) ExecuteBatchTransfers(reqs []TransferRequest) (*BatchTransferSummary, error) {
+	summary := &BatchTransferSummary{
+		Receipts: make([]*TransferReceipt, 0, len(reqs)),
+	}
+	for _, req := range reqs {
+		if req.FromAccount == req.ToAccount {
+			return nil, errors.New("batch contains self-transfer")
+		}
+		if err := s.ValidateAccount(req.FromAccount); err != nil {
+			return nil, err
+		}
+		if err := s.ValidateAccount(req.ToAccount); err != nil {
+			return nil, err
+		}
+	}
+	for _, req := range reqs {
+		receipt, err := s.ExecuteTransfer(req)
+		if err != nil {
+			return nil, err
+		}
+		summary.Completed++
+		summary.TotalSent += receipt.AmountCents
+		summary.TotalFees += receipt.FeeCents
+		summary.Receipts = append(summary.Receipts, receipt)
+	}
+	return summary, nil
 }

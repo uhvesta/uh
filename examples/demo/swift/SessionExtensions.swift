@@ -8,17 +8,8 @@ public extension CheckoutSession {
         return "[\(sessionId)] merchant=\(merchantId) total=\(major).\(paddedMinor) \(currency) status=\(status.rawValue)"
     }
 
-    func canRetry(nowEpoch: Int64, maxAttempts: Int = 3) -> Bool {
-        if status == .settled || status == .authorized {
-            return false
-        }
-        if attemptCount >= maxAttempts {
-            return false
-        }
+    func remainingSeconds(nowEpoch: Int64) -> Int64 {
         let expiresAt = createdAtEpoch + ttlSeconds
-        if nowEpoch >= expiresAt {
-            return false
-        }
-        return amountCents > 0
+        return max(0, expiresAt - nowEpoch)
     }
 }

@@ -21,15 +21,25 @@ type EntryRecord struct {
 
 // MemoryLedger is an in-memory double-entry ledger store.
 type MemoryLedger struct {
-	mu       sync.RWMutex
-	balances map[string]int64
-	journal  []EntryRecord
+	mu             sync.RWMutex
+	balances       map[string]int64
+	journal        []EntryRecord
+	allowOverdraft bool
 }
 
 func NewMemoryLedger() *MemoryLedger {
 	return &MemoryLedger{
-		balances: make(map[string]int64),
-		journal:  make([]EntryRecord, 0, 64),
+		balances:       make(map[string]int64),
+		journal:        make([]EntryRecord, 0, 64),
+		allowOverdraft: true,
+	}
+}
+
+func NewStrictMemoryLedger() *MemoryLedger {
+	return &MemoryLedger{
+		balances:       make(map[string]int64),
+		journal:        make([]EntryRecord, 0, 64),
+		allowOverdraft: false,
 	}
 }
 
@@ -37,9 +47,16 @@ func (m *MemoryLedger) PostEntry(accountID string, deltaCents int64) error {
 	if accountID == "" {
 		return errors.New("account id is required")
 	}
+	if deltaCents == 0 {
+		return errors.New("delta must be non-zero")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.balances[accountID] += deltaCents
+	nextBalance := m.balances[accountID] + deltaCents
+	if !m.allowOverdraft && nextBalance < 0 {
+		return errors.New("insufficient funds for account")
+	}
+	m.balances[accountID] = nextBalance
 	m.journal = append(m.journal, EntryRecord{
 		AccountID:  accountID,
 		DeltaCents: deltaCents,
@@ -65,6 +82,16 @@ func (m *MemoryLedger) JournalLen() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.journal)
+}
+
+func (m *MemoryLedger) SnapshotBalances() map[string]int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	snapshot := make(map[string]int64, len(m.balances))
+	for k, v := range m.balances {
+		snapshot[k] = v
+	}
+	return snapshot
 }
 
 // AuditMiddleware wraps a LedgerBackend to record entry counts without altering balances.

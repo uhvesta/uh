@@ -8,6 +8,14 @@ enum SettlementState {
   SETTLEMENT_STATE_AUTHORIZED = 2;
   SETTLEMENT_STATE_CAPTURED = 3;
   SETTLEMENT_STATE_REFUNDED = 4;
+  SETTLEMENT_STATE_SETTLED = 5;
+}
+
+enum TransferPriority {
+  TRANSFER_PRIORITY_UNSPECIFIED = 0;
+  TRANSFER_PRIORITY_STANDARD = 1;
+  TRANSFER_PRIORITY_EXPEDITED = 2;
+  TRANSFER_PRIORITY_INSTANT = 3;
 }
 
 message Money {
@@ -15,11 +23,25 @@ message Money {
   string currency_code = 2;
 }
 
+// Reordered above Authorize messages to showcase schema reorder tracking.
+message CaptureRequest {
+  string auth_id = 1;
+  Money amount = 2;
+  string idempotency_key = 3;
+}
+
+message CaptureResponse {
+  string capture_id = 1;
+  SettlementState state = 2;
+  int64 settled_epoch_ms = 3;
+}
+
 message AuthorizeRequest {
   string idempotency_key = 1;
   string merchant_id = 2;
   string order_id = 3;
   Money amount = 4;
+  string origin_country = 5;
 }
 
 message AuthorizeResponse {
@@ -28,27 +50,48 @@ message AuthorizeResponse {
   string decline_reason = 3;
 }
 
-message CaptureRequest {
-  string auth_id = 1;
-  Money amount = 2;
+message TransferRequest {
+  string idempotency_key = 1;
+  string source_account_id = 2;
+  string destination_account_id = 3;
+  Money amount = 4;
+  TransferPriority priority = 5;
+  string reference = 6;
 }
 
-message CaptureResponse {
-  string capture_id = 1;
+message TransferResponse {
+  string transfer_id = 1;
   SettlementState state = 2;
+  Money fee_charged = 3;
+  Money net_settled = 4;
 }
 
-message LegacyPingRequest {
-  string caller = 1;
+message BatchTransferRequest {
+  string batch_id = 1;
+  repeated TransferRequest transfers = 2;
+  bool atomic = 3;
 }
 
-message LegacyPingResponse {
-  string status = 1;
-  int64 server_epoch = 2;
+message BatchTransferResponse {
+  string batch_id = 1;
+  int32 succeeded_count = 2;
+  repeated TransferResponse results = 3;
+}
+
+message GetSettlementStatusRequest {
+  string transfer_id = 1;
+}
+
+message GetSettlementStatusResponse {
+  string transfer_id = 1;
+  SettlementState state = 2;
+  int64 updated_epoch_ms = 3;
 }
 
 service LedgerService {
   rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
   rpc Capture(CaptureRequest) returns (CaptureResponse);
-  rpc LegacyPing(LegacyPingRequest) returns (LegacyPingResponse);
+  rpc Transfer(TransferRequest) returns (TransferResponse);
+  rpc BatchTransfer(BatchTransferRequest) returns (BatchTransferResponse);
+  rpc GetSettlementStatus(GetSettlementStatusRequest) returns (GetSettlementStatusResponse);
 }

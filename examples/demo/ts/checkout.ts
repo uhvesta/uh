@@ -24,6 +24,22 @@ export interface AuthorizationResult {
   readonly reason: string;
 }
 
+export function validateCheckoutItems(items: readonly LineItemSummary[]): string | null {
+  if (items.length === 0) {
+    return "empty_cart";
+  }
+  for (const item of items) {
+    if (item.quantity <= 0) {
+      return `invalid_quantity:${item.sku}`;
+    }
+    if (item.unitPriceMinor < 0) {
+      return `negative_price:${item.sku}`;
+    }
+  }
+  return null;
+}
+
+// Reformatted + 1 logic guard (discount > subtotal check) for --ast-diff!
 export async function authorizeOrder(
   session: CheckoutSession,
   maxAllowedMinor: number,
@@ -34,6 +50,15 @@ export async function authorizeOrder(
     session.discountMinor,
     session.currency,
   );
+  if (session.discountMinor > summary.subtotal.amountMinor) {
+    return {
+      approved: false,
+      authCode: "",
+      total: summary.total,
+      displayTotal: summary.formatted,
+      reason: "discount_exceeds_subtotal",
+    };
+  }
   if (summary.total.amountMinor <= 0) {
     return {
       approved: false,
@@ -52,7 +77,8 @@ export async function authorizeOrder(
       reason: "exceeds_session_limit",
     };
   }
-  const authCode = `AUTH-${session.merchantId.toUpperCase()}-${session.sessionId.slice(0, 6)}`;
+  const authCode =
+    `AUTH-${session.merchantId.toUpperCase()}-${session.sessionId.slice(0, 6)}`;
   return {
     approved: true,
     authCode,
@@ -66,8 +92,12 @@ export async function submitCheckout(
   session: CheckoutSession,
   maxAllowedMinor = 500_000,
 ): Promise<AuthorizationResult> {
-  if (!session.sessionId || session.items.length === 0) {
-    throw new Error("Checkout session must include a sessionId and at least one line item");
+  if (!session.sessionId) {
+    throw new Error("Checkout session must include a sessionId");
+  }
+  const itemError = validateCheckoutItems(session.items);
+  if (itemError !== null) {
+    throw new Error(`Invalid checkout items: ${itemError}`);
   }
   return authorizeOrder(session, maxAllowedMinor);
 }

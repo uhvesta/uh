@@ -1340,7 +1340,25 @@
         hasKids,
       });
 
-      if (hasKids && !state.collapsedBranches.has(pathKey)) {
+      function markSubtreePlaced(startId, allowTestFlag) {
+        const stack = [startId];
+        while (stack.length > 0) {
+          const curId = stack.pop();
+          const outEdges = adjOut.get(curId);
+          if (!outEdges) continue;
+          for (let ei = 0; ei < outEdges.length; ei++) {
+            const nextId = outEdges[ei].to;
+            if (!allowTestFlag && testIds.has(nextId)) continue;
+            if (placed.has(nextId)) continue;
+            placed.add(nextId);
+            stack.push(nextId);
+          }
+        }
+      }
+
+      if (hasKids && state.collapsedBranches.has(pathKey)) {
+        markSubtreePlaced(nodeId, allowTest);
+      } else if (hasKids) {
         for (let ki = 0; ki < kids.length; ki++) {
           const edge = kids[ki];
           const hops = edge.bridge_hops || [];

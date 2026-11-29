@@ -559,8 +559,10 @@ fn extract_owner_and_bare<'dag>(
     }
 }
 
-/// Inserts a validated `(caller -> target)` function-ref edge into `pending`, skipping self-edges,
-/// duplicates of existing edges, and 2-cycle back-edges.
+/// Inserts a validated `(caller -> target)` function-ref edge into `pending`, skipping self-edges
+/// and duplicates of existing edges. Mutual callback/vtable references (e.g. `waker_vtable`
+/// referencing `clone_arc_raw` while `clone_arc_raw` calls `waker_vtable()`) are preserved so
+/// `clone_arc_raw` nests under `waker_vtable` instead of floating as an orphan.
 fn record_fn_ref_edge(
     caller_id: &str,
     target_id: &str,
@@ -568,10 +570,7 @@ fn record_fn_ref_edge(
     existing_edges: &HashSet<(&str, &str)>,
     pending: &mut BTreeMap<(String, String), BTreeSet<u32>>,
 ) {
-    if caller_id == target_id
-        || existing_edges.contains(&(caller_id, target_id))
-        || existing_edges.contains(&(target_id, caller_id))
-    {
+    if caller_id == target_id || existing_edges.contains(&(caller_id, target_id)) {
         return;
     }
     let _: bool = pending

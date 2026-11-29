@@ -4086,6 +4086,7 @@ const fn dispatch_to_tag(kind: DispatchKind) -> u8 {
         DispatchKind::Implements => 7_u8,
         DispatchKind::TypeAlias => 8_u8,
         DispatchKind::Generated => 9_u8,
+        DispatchKind::FunctionRef => 10_u8,
     }
 }
 
@@ -4102,6 +4103,7 @@ const fn tag_to_dispatch(tag: u8) -> Option<DispatchKind> {
         7_u8 => Some(DispatchKind::Implements),
         8_u8 => Some(DispatchKind::TypeAlias),
         9_u8 => Some(DispatchKind::Generated),
+        10_u8 => Some(DispatchKind::FunctionRef),
         _ => None,
     }
 }

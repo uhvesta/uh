@@ -39,6 +39,9 @@ pub enum DispatchKind {
     /// Call through generated code: a gRPC stub method to the proto rpc it invokes, or a
     /// proto rpc to the workspace server method implementing it.
     Generated,
+    /// Indirect function-value reference: callback argument, higher-order function value,
+    /// handler registration, or vtable/dispatch-table entry.
+    FunctionRef,
 }
 
 /// Whether an external boundary is standard library or third-party dependency.

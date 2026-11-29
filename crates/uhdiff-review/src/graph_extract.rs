@@ -516,6 +516,17 @@ pub(crate) fn build_diff_layers(
         })
         .collect();
 
+    // Link indirect function-value references (callbacks, HOF args, route/handler registrations,
+    // and top-level vtable/dispatch-table bindings) across all languages in both Base and Head DAGs.
+    super::fn_refs::augment_dag_with_function_ref_edges(&mut dual.head, &dual.head_files, |path| {
+        head_lines_by_path.get(path).copied()
+    });
+    if let Some(base_dag) = dual.base.as_mut() {
+        super::fn_refs::augment_dag_with_function_ref_edges(base_dag, &dual.base_files, |path| {
+            base_lines_by_path.get(path).map(Vec::as_slice)
+        });
+    }
+
     let inlay_index = ChangedTypeInlayIndex::build(&base_hir, &head_hir, &old_paths);
     let fn_ctx = DiffContext {
         is_types: false,
@@ -3923,6 +3934,7 @@ const fn dispatch_str(dispatch: DispatchKind) -> &'static str {
         DispatchKind::Implements => "implements",
         DispatchKind::TypeAlias => "type_alias",
         DispatchKind::Generated => "generated",
+        DispatchKind::FunctionRef => "function_ref",
     }
 }
 
@@ -6459,6 +6471,276 @@ void cpp_runner(Holder holder) {
             }),
             "C++ field-type inlay missing: {:?}",
             cpp_runner.inlay_diffs
+        );
+
+        drop(fs::remove_dir_all(&repo));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 6-language fixture covering vtables, HOFs, routers, and method refs"
+    )]
+    fn function_ref_edges_link_vtables_callbacks_and_handlers_across_languages() {
+        let repo = make_temp_repo("fn_refs_multilang");
+
+        // --- BASE COMMIT (empty placeholders so HEAD adds all registrations) ---
+        write_file(&repo, "rust/src/lib.rs", "pub fn placeholder() {}\n");
+        write_file(&repo, "go/routes.go", "package routes\n");
+        write_file(&repo, "py/routes.py", "def placeholder():\n    pass\n");
+        write_file(&repo, "cpp/server.cpp", "void placeholder() {}\n");
+        write_file(
+            &repo,
+            "java/App.java",
+            "class App {\n    void placeholder() {}\n}\n",
+        );
+        write_file(&repo, "bzl/defs.bzl", "def placeholder():\n    pass\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+
+        // --- HEAD COMMIT ---
+        // 1. Rust: Tokio-style VTABLE 2-hop + HOF callback + local shadow guard.
+        write_file(
+            &repo,
+            "rust/src/lib.rs",
+            "\
+pub struct Handle;
+pub struct RawWakerVTable;
+impl RawWakerVTable {
+    pub const fn new(_a: fn(), _b: fn()) -> Self {
+        Self
+    }
+}
+
+static VTABLE: RawWakerVTable = RawWakerVTable::new(
+    wake_by_val,
+    wake_by_ref,
+);
+
+pub fn wake_by_val() {}
+pub fn wake_by_ref() {}
+pub fn parse_row(v: i32) -> i32 {
+    v + 1
+}
+pub fn shadowed_fn() {}
+
+impl Handle {
+    pub fn waker_ref(&self) -> &'static RawWakerVTable {
+        &VTABLE
+    }
+}
+
+pub fn run_hof(items: &[i32]) -> Vec<i32> {
+    let shadowed_fn = 42;
+    let _ = shadowed_fn;
+    items.iter().copied().map(parse_row).collect()
+}
+",
+        );
+
+        // 2. Go: HTTP route registration + package-level handler map.
+        write_file(
+            &repo,
+            "go/routes.go",
+            "\
+package routes
+
+var routeMap = map[string]func(){
+    \"/health\": handleHealth,
+}
+
+func handleUsers() {}
+func handleHealth() {}
+
+func RegisterRoutes(mux interface{ HandleFunc(string, func()) }) {
+    mux.HandleFunc(\"/users\", handleUsers)
+    _ = routeMap
+}
+",
+        );
+
+        // 3. Python: Flask-style kwarg handler + module-level ROUTES list.
+        write_file(
+            &repo,
+            "py/routes.py",
+            "\
+def list_users():
+    return []
+
+def ping_handler():
+    return 'pong'
+
+ROUTES = [('/ping', ping_handler)]
+
+def setup_app(app):
+    app.add_url_rule('/users', view_func=list_users)
+    return ROUTES
+",
+        );
+
+        // 4. C++: signal callback + static ops struct table.
+        write_file(
+            &repo,
+            "cpp/server.cpp",
+            "\
+struct Ops {
+    void (*wake)();
+};
+
+void on_shutdown() {}
+void on_wake() {}
+
+static const Ops my_ops = { on_wake };
+
+void register_signal(void (*cb)());
+
+void init_server() {
+    register_signal(on_shutdown);
+    (void)my_ops;
+}
+",
+        );
+
+        // 5. Java: method reference `Parser::parseRow` + `this::runTask`.
+        write_file(
+            &repo,
+            "java/App.java",
+            "\
+class Parser {
+    static int parseRow(int x) { return x + 1; }
+}
+
+class App {
+    void runTask() {}
+    void boot(java.util.List<Integer> items) {
+        items.stream().map(Parser::parseRow).count();
+        submit(this::runTask);
+    }
+    void submit(Runnable r) {}
+}
+",
+        );
+
+        // 6. Starlark: `my_rule = rule(implementation = _my_impl)` + macro calling `my_rule(...)`.
+        write_file(
+            &repo,
+            "bzl/defs.bzl",
+            "\
+def _my_impl(ctx):
+    return []
+
+my_rule = rule(implementation = _my_impl)
+
+def wrap_rule(name):
+    my_rule(name = name)
+",
+        );
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "head"]);
+
+        let registry = test_registry();
+        let patch_text = git_diff_u3(&repo, "HEAD~1", "HEAD").expect("git diff");
+        let mut files = patch::parse_unified_diff(&patch_text, &registry);
+        let out = build_diff_layers(
+            &repo,
+            &registry,
+            &patch_text,
+            &mut files,
+            Some("HEAD"),
+            Some("HEAD~1"),
+            None,
+            None,
+        )
+        .expect("build_diff_layers");
+
+        let has_fn_ref = |from_suffix: &str, to_suffix: &str| {
+            out.functions_dag.edges.iter().any(|edge| {
+                edge.dispatch == "function_ref"
+                    && edge.from.ends_with(from_suffix)
+                    && edge.to.ends_with(to_suffix)
+            })
+        };
+
+        let has_edge = |from_suffix: &str, to_suffix: &str| {
+            out.functions_dag
+                .edges
+                .iter()
+                .any(|edge| edge.from.ends_with(from_suffix) && edge.to.ends_with(to_suffix))
+        };
+
+        // 1. Rust: VTABLE 2-hop + HOF + no false edge for shadowed local var.
+        assert!(
+            has_fn_ref("Handle.waker_ref", "::wake_by_val"),
+            "Rust VTABLE -> wake_by_val missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_fn_ref("Handle.waker_ref", "::wake_by_ref"),
+            "Rust VTABLE -> wake_by_ref missing"
+        );
+        assert!(
+            has_edge("::run_hof", "::parse_row"),
+            "Rust HOF map(parse_row) missing"
+        );
+        assert!(
+            !has_fn_ref("::run_hof", "::shadowed_fn"),
+            "Shadowed local variable should not emit function_ref edge"
+        );
+
+        // 2. Go: HandleFunc + package-level routeMap.
+        assert!(
+            has_edge("routes.RegisterRoutes", "routes.handleUsers"),
+            "Go HandleFunc(handleUsers) missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_fn_ref("routes.RegisterRoutes", "routes.handleHealth"),
+            "Go routeMap -> handleHealth missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 3. Python: kwarg view_func=list_users + ROUTES list.
+        assert!(
+            has_edge("::setup_app", "::list_users"),
+            "Python add_url_rule(list_users) missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_fn_ref("::setup_app", "::ping_handler"),
+            "Python ROUTES -> ping_handler missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 4. C++: register_signal(on_shutdown) + static ops table.
+        assert!(
+            has_edge("::init_server", "::on_shutdown"),
+            "C++ callback on_shutdown missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_fn_ref("::init_server", "::on_wake"),
+            "C++ ops table -> on_wake missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 5. Java: Parser::parseRow + this::runTask.
+        assert!(
+            has_edge("App.boot", "Parser.parseRow"),
+            "Java Parser::parseRow missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_edge("App.boot", "App.runTask"),
+            "Java this::runTask missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 6. Starlark: my_rule = rule(implementation = _my_impl).
+        assert!(
+            has_edge("::my_rule", "::_my_impl") || has_fn_ref("::wrap_rule", "::_my_impl"),
+            "Starlark rule(implementation = _my_impl) missing; edges={:?}",
+            out.functions_dag.edges
         );
 
         drop(fs::remove_dir_all(&repo));

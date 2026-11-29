@@ -177,6 +177,7 @@ const fn encode_dispatch(kind: DispatchKind) -> u8 {
         DispatchKind::Implements => 7,
         DispatchKind::TypeAlias => 8,
         DispatchKind::Generated => 9,
+        DispatchKind::FunctionRef => 10,
     }
 }
 
@@ -192,6 +193,7 @@ const fn decode_dispatch(val: u8) -> DispatchKind {
         7 => DispatchKind::Implements,
         8 => DispatchKind::TypeAlias,
         9 => DispatchKind::Generated,
+        10 => DispatchKind::FunctionRef,
         _ => DispatchKind::Direct,
     }
 }

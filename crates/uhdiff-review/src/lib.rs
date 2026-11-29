@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod cli;
 pub mod config;
+pub(crate) mod fn_refs;
 pub(crate) mod forge;
 pub(crate) mod git_diff;
 pub(crate) mod github;

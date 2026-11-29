@@ -4740,6 +4740,7 @@
       !isMovedNode &&
       (r.node.status === "unchanged" || !r.node.changed);
     const isPossible = !!(r.viaEdge && r.viaEdge.confidence === "possible");
+    const isFnRef = !!(r.viaEdge && r.viaEdge.dispatch === "function_ref");
     const g = statusGlyphInfo(r.node, r.viaEdge);
     const { owner, shortName } = ownerSplit(
       r.node.qualified_name || "",
@@ -4780,14 +4781,17 @@
       explore || isMovedNode
         ? ""
         : `<button type="button" class="rail-check-dot ${isTestRow ? "is-test" : ""} ${pathLooked ? "is-looked" : ""}" data-toggle-node-looked="${escapeHtml(r.nodeId)}" data-toggle-path-key="${escapeHtml(r.pathKey)}" data-toggle-bucket="${isTestRow ? "test" : "source"}" aria-label="Mark path looked" title="${totalPaths > 1 ? `Mark this ${isTestRow ? "test" : "source"} path looked (${donePaths}/${totalPaths})` : "Mark looked"}">${pathLooked ? "✓" : ""}</button>`;
+    const refBadgeHtml = isFnRef
+      ? `<span class="rail-ref-badge" title="Referenced as function value, callback, or vtable entry">ref</span>`
+      : "";
     const rowTitle = isMovedNode
       ? `${displayQualName(r.node)} (${formatMoveLocation(r.node)})`
-      : `${displayQualName(r.node)}${isUnchangedNode ? " (unchanged)" : ""}`;
+      : `${displayQualName(r.node)}${isFnRef ? " (function ref)" : ""}${isUnchangedNode ? " (unchanged)" : ""}`;
 
     return `<div class="${rowCls}" role="option" aria-selected="${sel}" data-select-node="${escapeHtml(r.nodeId)}"${flatAttr} title="${escapeHtml(rowTitle)}">
       ${ind}${chev}<span class="status-glyph ${g.cls}">${g.glyph}</span>
       <span class="rail-name">${owner ? `<span class="owner-prefix">${escapeHtml(owner)}</span>` : ""}${escapeHtml(shortName)}${overloadLine ? `<span class="owner-prefix">${overloadLine}</span>` : ""}</span>
-      ${pathCountHtml}${checkDot}
+      ${refBadgeHtml}${pathCountHtml}${checkDot}
     </div>`;
   }
 

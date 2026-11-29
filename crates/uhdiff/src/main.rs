@@ -957,6 +957,7 @@ function run(repo: Repo) {
             DispatchKind::Implements,
             DispatchKind::TypeAlias,
             DispatchKind::Generated,
+            DispatchKind::FunctionRef,
         ];
         let all_reasons = [
             None,

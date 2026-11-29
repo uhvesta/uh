@@ -374,7 +374,8 @@ fn build_expanded_graph(has_body_flags: &[bool], edges: &[ResolvedEdge]) -> CsrG
             | DispatchKind::Embeds
             | DispatchKind::Implements
             | DispatchKind::TypeAlias
-            | DispatchKind::Generated => (vertex(from), entry(to)),
+            | DispatchKind::Generated
+            | DispatchKind::FunctionRef => (vertex(from), entry(to)),
         }
     };
     let mut counts = CsrBuilder::new(count.saturating_mul(2));
@@ -1538,6 +1539,7 @@ const fn dispatch_ord(kind: DispatchKind) -> u64 {
         DispatchKind::Implements => 7,
         DispatchKind::TypeAlias => 8,
         DispatchKind::Generated => 9,
+        DispatchKind::FunctionRef => 10,
     }
 }
 

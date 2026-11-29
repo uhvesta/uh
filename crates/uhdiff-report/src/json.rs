@@ -654,6 +654,7 @@ const fn dispatch_and_call_lines_key(kind: DispatchKind) -> &'static [u8] {
         DispatchKind::Implements => br#","dispatch":"implements","call_lines":["#,
         DispatchKind::TypeAlias => br#","dispatch":"type_alias","call_lines":["#,
         DispatchKind::Generated => br#","dispatch":"generated","call_lines":["#,
+        DispatchKind::FunctionRef => br#","dispatch":"function_ref","call_lines":["#,
     }
 }
 

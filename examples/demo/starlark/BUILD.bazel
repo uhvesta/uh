@@ -1,3 +1,4 @@
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_go//go:def.bzl", "go_library", "go_test")
 load("@rules_java//java:defs.bzl", "java_library", "java_test")
@@ -12,12 +13,51 @@ proto_library(
     srcs = ["//examples/demo/proto:ledger.proto"],
 )
 
+# Reordered wire_cc and router_py above rust/go targets and wired schema deps.
+cc_library(
+    name = "wire_cc",
+    srcs = [
+        "//examples/demo/c:checksum.c",
+        "//examples/demo/cpp:parser.cpp",
+        "//examples/demo/cpp:parser_impl.cpp",
+    ],
+    hdrs = [
+        "//examples/demo/c:checksum.h",
+        "//examples/demo/cpp:parser.h",
+    ],
+)
+
+py_library(
+    name = "router_py",
+    srcs = [
+        "//examples/demo/python:risk.py",
+        "//examples/demo/python:router.py",
+    ],
+    deps = [":ledger_proto"],
+)
+
+py_test(
+    name = "router_py_test",
+    srcs = ["//examples/demo/python:test_router.py"],
+    deps = [":router_py"],
+)
+
+ts_project(
+    name = "checkout_ts",
+    srcs = [
+        "//examples/demo/ts:checkout.ts",
+        "//examples/demo/ts:format.ts",
+    ],
+    declaration = True,
+)
+
 rust_library(
     name = "pricing_rs",
     srcs = [
         "//examples/demo/rust:pipeline.rs",
         "//examples/demo/rust:pricing.rs",
     ],
+    deps = [":ledger_proto"],
 )
 
 rust_test(
@@ -33,6 +73,7 @@ go_library(
         "//examples/demo/go:service.go",
     ],
     importpath = "acmecore.example/ledger",
+    deps = [":ledger_proto"],
 )
 
 go_test(
@@ -47,37 +88,11 @@ java_library(
         "//examples/demo/java:Gateway.java",
         "//examples/demo/java:PaymentProcessor.java",
     ],
+    deps = [":ledger_proto"],
 )
 
 java_test(
     name = "gateway_java_test",
     srcs = ["//examples/demo/java:PaymentProcessorTest.java"],
     deps = [":gateway_java"],
-)
-
-py_library(
-    name = "router_py",
-    srcs = [
-        "//examples/demo/python:risk.py",
-        "//examples/demo/python:router.py",
-    ],
-)
-
-py_test(
-    name = "router_py_test",
-    srcs = ["//examples/demo/python:test_router.py"],
-    deps = [":router_py"],
-)
-
-cc_library(
-    name = "wire_cc",
-    srcs = [
-        "//examples/demo/c:checksum.c",
-        "//examples/demo/cpp:parser.cpp",
-        "//examples/demo/cpp:parser_impl.cpp",
-    ],
-    hdrs = [
-        "//examples/demo/c:checksum.h",
-        "//examples/demo/cpp:parser.h",
-    ],
 )

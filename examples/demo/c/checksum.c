@@ -25,6 +25,15 @@ int acme_verify_frame(const acme_frame_t *frame) {
     if (frame->magic != ACME_FRAME_MAGIC) {
         return -2;
     }
+    if (frame->version != ACME_FRAME_VERSION_1 && frame->version != ACME_FRAME_VERSION_2) {
+        return -4;
+    }
+    if ((frame->flags & ACME_FLAG_RESERVED_MASK) != 0) {
+        return -5;
+    }
+    if (frame->payload == NULL || frame->payload_len == 0) {
+        return -6;
+    }
     uint16_t expected = acme_crc16(frame->payload, frame->payload_len);
     if (expected != frame->crc16) {
         return -3;
@@ -32,11 +41,25 @@ int acme_verify_frame(const acme_frame_t *frame) {
     return 0;
 }
 
+size_t acme_verify_batch(const acme_frame_t *frames, size_t count) {
+    if (frames == NULL || count == 0) {
+        return 0;
+    }
+    size_t valid = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (acme_verify_frame(&frames[i]) == 0) {
+            valid += 1;
+        }
+    }
+    return valid;
+}
+
 void acme_seal_frame(acme_frame_t *frame) {
     if (frame == NULL) {
         return;
     }
     frame->magic = ACME_FRAME_MAGIC;
-    frame->version = ACME_FRAME_VERSION_1;
+    frame->version = ACME_FRAME_VERSION_2;
+    frame->flags &= (uint8_t)(~ACME_FLAG_RESERVED_MASK);
     frame->crc16 = acme_crc16(frame->payload, frame->payload_len);
 }

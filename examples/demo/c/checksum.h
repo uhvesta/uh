@@ -6,6 +6,9 @@
 
 #define ACME_FRAME_MAGIC 0xAC4E
 #define ACME_FRAME_VERSION_1 1
+#define ACME_FRAME_VERSION_2 2
+#define ACME_FLAG_COMPRESSED 0x01
+#define ACME_FLAG_RESERVED_MASK 0xF0
 
 typedef struct acme_frame {
     uint16_t magic;
@@ -18,6 +21,7 @@ typedef struct acme_frame {
 
 uint16_t acme_crc16(const uint8_t *data, size_t len);
 int acme_verify_frame(const acme_frame_t *frame);
+size_t acme_verify_batch(const acme_frame_t *frames, size_t count);
 void acme_seal_frame(acme_frame_t *frame);
 
 #endif

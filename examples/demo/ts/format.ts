@@ -30,17 +30,33 @@ export function currencyDecimals(currency: CurrencyCode): number {
   return CURRENCY_DECIMALS[currency];
 }
 
+// Reformatted across lines (pure formatting noise) — showcases --ast-diff ignoring layout!
 export function formatMoney(money: Money): string {
-  const decimals = currencyDecimals(money.currency);
-  const symbol = CURRENCY_SYMBOLS[money.currency];
-  const sign = money.amountMinor < 0 ? "-" : "";
-  const absValue = Math.abs(money.amountMinor);
+  const decimals = currencyDecimals(
+    money.currency,
+  );
+  const symbol = CURRENCY_SYMBOLS[
+    money.currency
+  ];
+  const sign = money.amountMinor < 0
+    ? "-"
+    : "";
+  const absValue = Math.abs(
+    money.amountMinor,
+  );
   if (decimals === 0) {
     return `${sign}${symbol}${absValue}`;
   }
-  const divisor = Math.pow(10, decimals);
-  const major = Math.floor(absValue / divisor);
-  const minor = String(absValue % divisor).padStart(decimals, "0");
+  const divisor = Math.pow(
+    10,
+    decimals,
+  );
+  const major = Math.floor(
+    absValue / divisor,
+  );
+  const minor = String(
+    absValue % divisor,
+  ).padStart(decimals, "0");
   return `${sign}${symbol}${major}.${minor}`;
 }
 
@@ -54,22 +70,43 @@ export function parseAmountCents(raw: string, currency: CurrencyCode): number {
   return Math.round(numeric * multiplier);
 }
 
+// Reformatted + 1 surgical logic change (Math.floor -> Math.round for taxMinor) for --ast-diff!
 export function computeDisplayTotal(
   items: readonly LineItemSummary[],
   taxBps: number,
   discountMinor: number,
   currency: CurrencyCode,
-): { subtotal: Money; tax: Money; total: Money; formatted: string } {
+): {
+  subtotal: Money;
+  tax: Money;
+  total: Money;
+  formatted: string;
+} {
   const subtotalMinor = items.reduce(
-    (acc, item) => acc + item.unitPriceMinor * item.quantity,
+    (acc, item) =>
+      acc + item.unitPriceMinor * item.quantity,
     0,
   );
-  const taxableBase = Math.max(0, subtotalMinor - discountMinor);
-  const taxMinor = Math.floor((taxableBase * taxBps) / 10_000);
+  const taxableBase = Math.max(
+    0,
+    subtotalMinor - discountMinor,
+  );
+  const taxMinor = Math.round(
+    (taxableBase * taxBps) / 10_000,
+  );
   const totalMinor = taxableBase + taxMinor;
-  const subtotal: Money = { amountMinor: subtotalMinor, currency };
-  const tax: Money = { amountMinor: taxMinor, currency };
-  const total: Money = { amountMinor: totalMinor, currency };
+  const subtotal: Money = {
+    amountMinor: subtotalMinor,
+    currency,
+  };
+  const tax: Money = {
+    amountMinor: taxMinor,
+    currency,
+  };
+  const total: Money = {
+    amountMinor: totalMinor,
+    currency,
+  };
   return {
     subtotal,
     tax,

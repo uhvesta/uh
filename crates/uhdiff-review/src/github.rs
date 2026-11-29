@@ -599,6 +599,7 @@ pub(crate) fn resolve_gh_token(host: &str, login: &str) -> io::Result<String> {
     )))
 }
 
+/// Reads a GitHub auth token from the standard `gh` environment variables for `host`.
 fn env_gh_token(host: &str) -> Option<String> {
     let vars: &[&str] = if host == "github.com" {
         &["GH_TOKEN", "GITHUB_TOKEN"]

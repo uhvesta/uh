@@ -35,5 +35,8 @@ rust_test(
         "//crates/uhdiff-python:uhdiff_python",
         "//crates/uhdiff-rust:uhdiff_rust",
         "//crates/uhdiff-starlark:uhdiff_starlark",
+        "//crates/uhdiff-swift:uhdiff_swift",
+        "//crates/uhdiff-ts:uhdiff_ts",
+        "//crates/uhdiff-zig:uhdiff_zig",
     ],
 )

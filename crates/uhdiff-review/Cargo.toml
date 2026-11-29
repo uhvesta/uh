@@ -25,6 +25,9 @@ uhdiff-java.workspace = true
 uhdiff-python.workspace = true
 uhdiff-rust.workspace = true
 uhdiff-starlark.workspace = true
+uhdiff-swift.workspace = true
+uhdiff-ts.workspace = true
+uhdiff-zig.workspace = true
 
 [lints]
 workspace = true

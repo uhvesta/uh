@@ -491,19 +491,8 @@ pub(crate) fn build_diff_layers(
     );
     let mut dual = pipeline::build_base_and_head_dags(root, registry, &request, &opts)?;
 
-    // Mark hunk-touched nodes on head_dag and its companion types_dag.
-    let head_changed_lines = core_diff::parse_unified_patch(patch_text);
-    core_diff::apply_diff_to_dag(&mut dual.head, &head_changed_lines, false);
-    if let Some(head_types) = dual.head.companion_types_dag.as_deref_mut() {
-        core_diff::apply_diff_to_dag(head_types, &head_changed_lines, false);
-    }
-
-    let del_lines_by_base = collect_deleted_lines(files);
-    let head_hir = HirLookupIndex::build(&dual.head_files);
-    let base_hir = HirLookupIndex::build(&dual.base_files);
-
     // Load head and base source lines for touched files before graph classification so
-    // purely reordered / moved symbols can be verified against actual Base vs Head bodies.
+    // function-ref / vtable linking and move verification see actual Base vs Head source.
     populate_changed_file_lines(root, head_rev, preloaded_head, files);
     let base_lines_by_path =
         load_touched_base_lines(root, base_rev, preloaded_base, files, &base_touched_paths);
@@ -517,7 +506,8 @@ pub(crate) fn build_diff_layers(
         .collect();
 
     // Link indirect function-value references (callbacks, HOF args, route/handler registrations,
-    // and top-level vtable/dispatch-table bindings) across all languages in both Base and Head DAGs.
+    // and intermediate vtable/dispatch-table nodes) across all languages BEFORE `apply_diff_to_dag`
+    // so new/modified table bindings (e.g. `WAKER_VTABLE`) are diff-marked too.
     super::fn_refs::augment_dag_with_function_ref_edges(&mut dual.head, &dual.head_files, |path| {
         head_lines_by_path.get(path).copied()
     });
@@ -526,6 +516,17 @@ pub(crate) fn build_diff_layers(
             base_lines_by_path.get(path).map(Vec::as_slice)
         });
     }
+
+    // Mark hunk-touched nodes on head_dag and its companion types_dag.
+    let head_changed_lines = core_diff::parse_unified_patch(patch_text);
+    core_diff::apply_diff_to_dag(&mut dual.head, &head_changed_lines, false);
+    if let Some(head_types) = dual.head.companion_types_dag.as_deref_mut() {
+        core_diff::apply_diff_to_dag(head_types, &head_changed_lines, false);
+    }
+
+    let del_lines_by_base = collect_deleted_lines(files);
+    let head_hir = HirLookupIndex::build(&dual.head_files);
+    let base_hir = HirLookupIndex::build(&dual.base_files);
 
     let inlay_index = ChangedTypeInlayIndex::build(&base_hir, &head_hir, &old_paths);
     let fn_ctx = DiffContext {
@@ -4478,6 +4479,9 @@ mod tests {
     use uhdiff_python::PythonAdapter;
     use uhdiff_rust::RustAdapter;
     use uhdiff_starlark::StarlarkAdapter;
+    use uhdiff_swift::SwiftAdapter;
+    use uhdiff_ts::TsAdapter;
+    use uhdiff_zig::ZigAdapter;
 
     use super::{LayerDag, build_diff_layers, git_diff_u3};
     use crate::patch;
@@ -4490,6 +4494,9 @@ mod tests {
         registry.register(CppAdapter::default());
         registry.register(PythonAdapter::default());
         registry.register(StarlarkAdapter::default());
+        registry.register(SwiftAdapter::default());
+        registry.register(TsAdapter::default());
+        registry.register(ZigAdapter::default());
         registry
     }
 
@@ -6667,15 +6674,13 @@ def wrap_rule(name):
                 .any(|edge| edge.from.ends_with(from_suffix) && edge.to.ends_with(to_suffix))
         };
 
-        // 1. Rust: VTABLE 2-hop + HOF + no false edge for shadowed local var.
+        // 1. Rust: VTABLE intermediate node (Handle.waker_ref -> VTABLE -> wake_by_val/ref) + HOF + shadow guard.
         assert!(
-            has_fn_ref("Handle.waker_ref", "::wake_by_val"),
-            "Rust VTABLE -> wake_by_val missing; edges={:?}",
+            has_fn_ref("Handle.waker_ref", "::VTABLE")
+                && has_fn_ref("::VTABLE", "::wake_by_val")
+                && has_fn_ref("::VTABLE", "::wake_by_ref"),
+            "Rust Handle.waker_ref -> VTABLE -> wake_by_val/ref missing; edges={:?}",
             out.functions_dag.edges
-        );
-        assert!(
-            has_fn_ref("Handle.waker_ref", "::wake_by_ref"),
-            "Rust VTABLE -> wake_by_ref missing"
         );
         assert!(
             has_edge("::run_hof", "::parse_row"),
@@ -6686,39 +6691,40 @@ def wrap_rule(name):
             "Shadowed local variable should not emit function_ref edge"
         );
 
-        // 2. Go: HandleFunc + package-level routeMap.
+        // 2. Go: HandleFunc + package-level routeMap intermediate node.
         assert!(
             has_edge("routes.RegisterRoutes", "routes.handleUsers"),
             "Go HandleFunc(handleUsers) missing; edges={:?}",
             out.functions_dag.edges
         );
         assert!(
-            has_fn_ref("routes.RegisterRoutes", "routes.handleHealth"),
-            "Go routeMap -> handleHealth missing; edges={:?}",
+            has_fn_ref("routes.RegisterRoutes", "::routeMap")
+                && has_fn_ref("::routeMap", "routes.handleHealth"),
+            "Go RegisterRoutes -> routeMap -> handleHealth missing; edges={:?}",
             out.functions_dag.edges
         );
 
-        // 3. Python: kwarg view_func=list_users + ROUTES list.
+        // 3. Python: kwarg view_func=list_users + ROUTES intermediate node.
         assert!(
             has_edge("::setup_app", "::list_users"),
             "Python add_url_rule(list_users) missing; edges={:?}",
             out.functions_dag.edges
         );
         assert!(
-            has_fn_ref("::setup_app", "::ping_handler"),
-            "Python ROUTES -> ping_handler missing; edges={:?}",
+            has_fn_ref("::setup_app", "::ROUTES") && has_fn_ref("::ROUTES", "::ping_handler"),
+            "Python setup_app -> ROUTES -> ping_handler missing; edges={:?}",
             out.functions_dag.edges
         );
 
-        // 4. C++: register_signal(on_shutdown) + static ops table.
+        // 4. C++: register_signal(on_shutdown) + static ops table intermediate node.
         assert!(
             has_edge("::init_server", "::on_shutdown"),
             "C++ callback on_shutdown missing; edges={:?}",
             out.functions_dag.edges
         );
         assert!(
-            has_fn_ref("::init_server", "::on_wake"),
-            "C++ ops table -> on_wake missing; edges={:?}",
+            has_fn_ref("::init_server", "::my_ops") && has_fn_ref("::my_ops", "::on_wake"),
+            "C++ init_server -> my_ops -> on_wake missing; edges={:?}",
             out.functions_dag.edges
         );
 
@@ -6739,6 +6745,400 @@ def wrap_rule(name):
             has_edge("::my_rule", "::_my_impl") || has_fn_ref("::wrap_rule", "::_my_impl"),
             "Starlark rule(implementation = _my_impl) missing; edges={:?}",
             out.functions_dag.edges
+        );
+
+        drop(fs::remove_dir_all(&repo));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive 9-language edge-case regression suite for fn_refs"
+    )]
+    fn function_ref_edges_handle_edge_cases_across_all_languages() {
+        let repo = make_temp_repo("fn_refs_edge_cases_all_langs");
+
+        // --- BASE COMMIT ---
+        write_file(&repo, "rust/src/lib.rs", "pub fn base_rs() {}\n");
+        write_file(&repo, "go/app.go", "package app\nfunc baseGo() {}\n");
+        write_file(&repo, "py/app.py", "def base_py():\n    pass\n");
+        write_file(&repo, "ts/app.ts", "export function baseTs() {}\n");
+        write_file(&repo, "cpp/app.cpp", "void base_cpp() {}\n");
+        write_file(
+            &repo,
+            "java/JavaApp.java",
+            "class JavaApp { void baseJava() {} }\n",
+        );
+        write_file(&repo, "swift/App.swift", "func baseSwift() {}\n");
+        write_file(&repo, "zig/app.zig", "pub fn baseZig() void {}\n");
+        write_file(&repo, "bzl/defs.bzl", "def base_bzl():\n    pass\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+
+        // --- HEAD COMMIT ---
+        // 1. Rust: trailing comment after `=`, raw string `r#"..."#` before callback,
+        //    and `impl` associated `const TABLE` using `Self::method` + `&Self::TABLE`.
+        write_file(
+            &repo,
+            "rust/src/lib.rs",
+            r##"
+pub struct VTable;
+impl VTable {
+    pub const fn new(_a: fn(), _b: fn()) -> Self { Self }
+    pub const fn one(_a: fn()) -> Self { Self }
+}
+
+static COMMENT_VTABLE: VTable = // vtable with trailing comment
+    VTable::new(wake_a, wake_b);
+
+pub fn wake_a() {}
+pub fn wake_b() {}
+pub fn raw_cb() {}
+pub fn register(_s: &str, _f: fn()) {}
+
+pub struct Handle;
+impl Handle {
+    const OWN_VTABLE: VTable = VTable::one(Self::on_self_wake);
+    pub fn on_self_wake() {}
+    pub fn make_waker(&self) {
+        let _ = &COMMENT_VTABLE;
+        let _ = &Self::OWN_VTABLE;
+        register(r#"raw string"#, raw_cb);
+    }
+}
+"##,
+        );
+
+        // 2. Go: grouped `var (...)` block + trailing comment after `=`.
+        write_file(
+            &repo,
+            "go/app.go",
+            "\
+package app
+
+var (
+    groupedRoutes = map[string]func(){
+        \"/grouped\": handleGrouped,
+    }
+)
+
+var trailingHandler = // comment after equals
+    handleTrailing
+
+func handleGrouped() {}
+func handleTrailing() {}
+
+func BootGo() {
+    _ = groupedRoutes
+    _ = trailingHandler
+}
+",
+        );
+
+        // 3. Python: trailing comment after `def ...:`, single-quoted string false-positive guard,
+        //    local shadow without keyword, and trailing comment after `=`.
+        write_file(
+            &repo,
+            "py/app.py",
+            "\
+def py_list_users():
+    return []
+
+def py_ping():
+    return 'pong'
+
+def py_secret():
+    return 'nope'
+
+def py_shadow():
+    return 'shadowed'
+
+PY_ROUTES = [  # trailing comment
+    ('/ping', py_ping),
+]
+
+def setup_py(app):  # register routes
+    py_shadow = 123
+    msg = 'py_secret'
+    app.add_url_rule('/users', view_func=py_list_users)
+    return (PY_ROUTES, msg, py_shadow)
+",
+        );
+
+        // 4. TypeScript: single-quoted strings, trailing comment after `=`, class static table.
+        write_file(
+            &repo,
+            "ts/app.ts",
+            "\
+export function tsListUsers() { return []; }
+export function tsHealth() { return 'ok'; }
+export function tsSecret() { return 'secret'; }
+
+export const TS_ROUTES = // routes table
+    { '/health': tsHealth };
+
+export class TsApp {
+    static TABLE = [tsHealth];
+    boot(app: any) {
+        const s = 'tsSecret';
+        app.get('/users', tsListUsers);
+        return [TS_ROUTES, TsApp.TABLE, s];
+    }
+}
+",
+        );
+
+        // 5. C++: qualified `ns::Ops` with `::` before `=`, plus `&on_cpp_signal`.
+        write_file(
+            &repo,
+            "cpp/app.cpp",
+            "\
+namespace ns {
+struct Ops {
+    void (*wake)();
+};
+}
+
+void on_cpp_wake() {}
+void on_cpp_signal() {}
+void reg_sig(void (*cb)());
+
+static const ns::Ops my_ns_ops = { on_cpp_wake };
+
+void boot_cpp() {
+    reg_sig(&on_cpp_signal);
+    (void)my_ns_ops;
+}
+",
+        );
+
+        // 6. Java: class `static final` table accessed via `JavaApp.TASKS`.
+        write_file(
+            &repo,
+            "java/JavaApp.java",
+            "\
+class JavaApp {
+    static void javaTask() {}
+    static final Runnable[] TASKS = new Runnable[] { JavaApp::javaTask };
+    void bootJava() {
+        Object x = JavaApp.TASKS;
+    }
+}
+",
+        );
+
+        // 7. Swift: top-level `let` table + `#selector(swiftNotify)` + `items.map(swiftParse)`.
+        write_file(
+            &repo,
+            "swift/App.swift",
+            "\
+func swiftOpen() {}
+func swiftNotify() {}
+func swiftParse(_ x: Int) -> Int { return x }
+
+let swiftHandlers = [swiftOpen]
+
+func bootSwift(_ items: [Int]) {
+    _ = swiftHandlers
+    _ = #selector(swiftNotify)
+    _ = items.map(swiftParse)
+}
+",
+        );
+
+        // 8. Zig: multi-line struct vtable + direct callback argument.
+        write_file(
+            &repo,
+            "zig/app.zig",
+            "\
+const VTable = struct {
+    wake: *const fn () void,
+};
+
+fn zigWake() void {}
+fn zigLessThan() bool { return true; }
+fn apply(_: *const fn () bool) void {}
+
+const zig_vtable = VTable{
+    .wake = zigWake,
+};
+
+pub fn bootZig() void {
+    _ = zig_vtable;
+    apply(zigLessThan);
+}
+",
+        );
+
+        // 9. Starlark: multi-line binding + single-quoted string false-positive guard.
+        write_file(
+            &repo,
+            "bzl/defs.bzl",
+            "\
+def _star_impl(ctx):
+    return []
+
+def star_secret():
+    return []
+
+STAR_TABLE = [  # table
+    _star_impl,
+]
+
+def boot_bzl():
+    s = 'star_secret'
+    return (STAR_TABLE, s)
+",
+        );
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "head"]);
+
+        let registry = test_registry();
+        let patch_text = git_diff_u3(&repo, "HEAD~1", "HEAD").expect("git diff");
+        let mut files = patch::parse_unified_diff(&patch_text, &registry);
+        let out = build_diff_layers(
+            &repo,
+            &registry,
+            &patch_text,
+            &mut files,
+            Some("HEAD"),
+            Some("HEAD~1"),
+            None,
+            None,
+        )
+        .expect("build_diff_layers");
+
+        let has_edge = |from_suffix: &str, to_suffix: &str| {
+            out.functions_dag
+                .edges
+                .iter()
+                .any(|edge| edge.from.ends_with(from_suffix) && edge.to.ends_with(to_suffix))
+        };
+
+        let has_via_table = |from_suffix: &str, table_suffix: &str, to_suffix: &str| {
+            has_edge(from_suffix, table_suffix) && has_edge(table_suffix, to_suffix)
+        };
+
+        // 1. Rust
+        assert!(
+            has_via_table("Handle.make_waker", "::COMMENT_VTABLE", "::wake_a")
+                && has_via_table("Handle.make_waker", "::COMMENT_VTABLE", "::wake_b"),
+            "Rust trailing-comment COMMENT_VTABLE -> wake_a/wake_b missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_edge("Handle.make_waker", "::raw_cb"),
+            "Rust callback after raw string r#\"...\"# missing"
+        );
+        assert!(
+            has_via_table("Handle.make_waker", "::OWN_VTABLE", "Handle.on_self_wake"),
+            "Rust Self::OWN_VTABLE -> Self::on_self_wake missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 2. Go
+        assert!(
+            has_via_table("app.BootGo", "::groupedRoutes", "app.handleGrouped"),
+            "Go grouped var(...) route missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_via_table("app.BootGo", "::trailingHandler", "app.handleTrailing"),
+            "Go trailing-comment var missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 3. Python
+        assert!(
+            has_edge("::setup_py", "::py_list_users"),
+            "Python def with trailing comment missed body"
+        );
+        assert!(
+            has_via_table("::setup_py", "::PY_ROUTES", "::py_ping"),
+            "Python trailing-comment PY_ROUTES -> py_ping missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            !has_edge("::setup_py", "::py_secret"),
+            "Python single-quoted string caused false edge"
+        );
+        assert!(
+            !has_edge("::setup_py", "::py_shadow"),
+            "Python local var shadow caused false edge"
+        );
+
+        // 4. TypeScript
+        assert!(
+            has_edge("TsApp.boot", "::tsListUsers"),
+            "TS single-quoted route callback missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_via_table("TsApp.boot", "::TS_ROUTES", "::tsHealth")
+                && has_via_table("TsApp.boot", "::TABLE", "::tsHealth"),
+            "TS trailing-comment TS_ROUTES / TsApp.TABLE missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            !has_edge("TsApp.boot", "::tsSecret"),
+            "TS single-quoted string caused false edge"
+        );
+
+        // 5. C++
+        assert!(
+            has_via_table("ns.boot_cpp", "::my_ns_ops", "ns.on_cpp_wake"),
+            "C++ ns::Ops table with :: before = missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_edge("ns.boot_cpp", "ns.on_cpp_signal"),
+            "C++ &on_cpp_signal callback missing"
+        );
+
+        // 6. Java
+        assert!(
+            has_via_table("JavaApp.bootJava", "::TASKS", "JavaApp.javaTask"),
+            "Java JavaApp.TASKS -> JavaApp::javaTask missing; edges={:?}",
+            out.functions_dag.edges
+        );
+
+        // 7. Swift
+        assert!(
+            has_via_table("::bootSwift", "::swiftHandlers", "::swiftOpen"),
+            "Swift let table missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_edge("::bootSwift", "::swiftNotify"),
+            "Swift #selector(swiftNotify) missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_edge("::bootSwift", "::swiftParse"),
+            "Swift map(swiftParse) missing"
+        );
+
+        // 8. Zig
+        assert!(
+            has_via_table("::bootZig", "::zig_vtable", "::zigWake"),
+            "Zig multi-line VTable missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            has_edge("::bootZig", "::zigLessThan"),
+            "Zig callback missing"
+        );
+
+        // 9. Starlark
+        assert!(
+            has_via_table("::boot_bzl", "::STAR_TABLE", "::_star_impl"),
+            "Starlark trailing-comment table missing; edges={:?}",
+            out.functions_dag.edges
+        );
+        assert!(
+            !has_edge("::boot_bzl", "::star_secret"),
+            "Starlark single-quoted string caused false edge"
         );
 
         drop(fs::remove_dir_all(&repo));

@@ -1,5 +1,5 @@
 //! Language-agnostic indirect function-reference linker (callbacks, HOF arguments,
-//! route/handler registrations, and top-level vtable/dispatch-table bindings).
+//! route/handler registrations, and intermediate vtable/dispatch-table nodes).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
@@ -8,13 +8,47 @@ use std::path::Path;
 use uhdiff_hir::edge::DispatchKind;
 use uhdiff_hir::hir::Callable;
 use uhdiff_index::ExtractedFile;
-use uhdiff_report::{Dag, DagEdge};
+use uhdiff_report::{Dag, DagEdge, DagNode, DagNodeKind};
 
 /// Maximum targets propagated from a single top-level table binding (prevents mega-table fan-out).
 const MAX_TABLE_TARGETS: usize = 32;
 
 /// Maximum lines scanned for a single top-level binding initializer.
 const MAX_BINDING_SCAN_LINES: usize = 120;
+
+/// Minimal per-file lexical syntax flags so string/comment scanning stays accurate across all
+/// supported languages without per-language AST duplication.
+#[derive(Clone, Copy)]
+struct LangSyntax {
+    /// Whether `#` starts a line comment (Python, Starlark).
+    hash_line_comments: bool,
+    /// Whether `'` opens a multi-character string literal (Python, TS/JS, Starlark).
+    single_quote_strings: bool,
+}
+
+impl LangSyntax {
+    /// Derives lexical comment/quote rules from `file_path`.
+    fn for_path(file_path: &str) -> Self {
+        let ext = Path::new(file_path)
+            .extension()
+            .and_then(|ex| ex.to_str())
+            .unwrap_or("");
+        let fname = Path::new(file_path)
+            .file_name()
+            .and_then(|nm| nm.to_str())
+            .unwrap_or("");
+        let is_py_or_bzl = matches!(ext, "py" | "pyi" | "bzl" | "bazel" | "star")
+            || matches!(
+                fname,
+                "BUILD" | "BUILD.bazel" | "WORKSPACE" | "WORKSPACE.bazel"
+            );
+        let is_ts_js = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
+        Self {
+            hash_line_comments: is_py_or_bzl,
+            single_quote_strings: is_py_or_bzl || is_ts_js,
+        }
+    }
+}
 
 /// Lightweight metadata for a workspace callable node.
 struct CallableEntry<'dag> {
@@ -30,12 +64,28 @@ struct CallableEntry<'dag> {
     end_line: u32,
 }
 
+/// A top-level or class/impl-level binding table (e.g. `WAKER_VTABLE`, `ROUTES`, `routeMap`,
+/// `my_ops`, `TASKS`) that holds references to workspace callables.
+struct TableBinding<'dag> {
+    /// Binding identifier name (e.g. `"WAKER_VTABLE"`).
+    name: String,
+    /// 1-based start line of the binding declaration.
+    start_line: u32,
+    /// 1-based end line of the binding initializer.
+    end_line: u32,
+    /// `(target_callable_id, line_no)` pairs referenced inside the initializer.
+    targets: BTreeMap<&'dag str, BTreeSet<u32>>,
+}
+
 /// Precomputed workspace-wide callable lookup tables for resolving value-position function refs.
 struct FnRefResolver<'dag> {
     /// Same-file free functions (no owner): `(file, name) -> node IDs`.
     file_free_fns: HashMap<(&'dag str, &'dag str), Vec<&'dag str>>,
     /// Same-file methods by owner: `(file, owner, method) -> node IDs`.
     file_owner_methods: HashMap<(&'dag str, &'dag str, &'dag str), Vec<&'dag str>>,
+    /// Same-file methods indexed only by method name (fallback for `Self::method` inside an
+    /// `impl`/`class`-level `const`/`static` binding when unambiguous).
+    file_any_owner_methods: HashMap<(&'dag str, &'dag str), Vec<&'dag str>>,
     /// Same-directory free functions (package siblings in Go/Rust/Java): `(dir, name) -> node IDs`.
     dir_free_fns: HashMap<(String, &'dag str), Vec<&'dag str>>,
     /// Workspace-wide methods by `(owner, method) -> node IDs` (only used when explicitly qualified).
@@ -49,6 +99,8 @@ impl<'dag> FnRefResolver<'dag> {
     fn build(dag: &'dag Dag, hir_files: &BTreeMap<String, ExtractedFile>) -> Self {
         let mut file_free_fns: HashMap<(&'dag str, &'dag str), Vec<&'dag str>> = HashMap::new();
         let mut file_owner_methods: HashMap<(&'dag str, &'dag str, &'dag str), Vec<&'dag str>> =
+            HashMap::new();
+        let mut file_any_owner_methods: HashMap<(&'dag str, &'dag str), Vec<&'dag str>> =
             HashMap::new();
         let mut dir_free_fns: HashMap<(String, &'dag str), Vec<&'dag str>> = HashMap::new();
         let mut global_owner_methods: HashMap<(&'dag str, &'dag str), Vec<&'dag str>> =
@@ -74,24 +126,28 @@ impl<'dag> FnRefResolver<'dag> {
                 module_files.entry(pkg.to_owned()).or_default().push(file);
             }
 
-            if let Some((owner, method)) = node.name.rsplit_once('.') {
-                let short_owner = owner.rsplit('.').next().unwrap_or(owner);
+            let (owner, bare_name) = extract_owner_and_bare(node, hir_files.get(file));
+            if let Some(short_owner) = owner {
                 file_owner_methods
-                    .entry((file, short_owner, method))
+                    .entry((file, short_owner, bare_name))
+                    .or_default()
+                    .push(node.id.as_str());
+                file_any_owner_methods
+                    .entry((file, bare_name))
                     .or_default()
                     .push(node.id.as_str());
                 global_owner_methods
-                    .entry((short_owner, method))
+                    .entry((short_owner, bare_name))
                     .or_default()
                     .push(node.id.as_str());
             } else {
                 file_free_fns
-                    .entry((file, node.name.as_str()))
+                    .entry((file, bare_name))
                     .or_default()
                     .push(node.id.as_str());
                 let dir = parent_dir_str(file);
                 dir_free_fns
-                    .entry((dir, node.name.as_str()))
+                    .entry((dir, bare_name))
                     .or_default()
                     .push(node.id.as_str());
             }
@@ -100,6 +156,7 @@ impl<'dag> FnRefResolver<'dag> {
         Self {
             file_free_fns,
             file_owner_methods,
+            file_any_owner_methods,
             dir_free_fns,
             global_owner_methods,
             module_files,
@@ -117,10 +174,17 @@ impl<'dag> FnRefResolver<'dag> {
         name: &str,
     ) -> Vec<&'dag str> {
         if let Some(qual) = qualifier {
-            // 1. Self / self / this -> method on caller's own owner in the same file.
+            // 1. Self / self / this -> method on caller's own owner in the same file, or unique
+            //    same-file method when resolving inside an `impl`/`class`-level binding.
             if matches!(qual, "Self" | "self" | "this") {
                 if let Some(owner) = caller_owner
                     && let Some(ids) = self.file_owner_methods.get(&(file, owner, name))
+                {
+                    return ids.clone();
+                }
+                if caller_owner.is_none()
+                    && let Some(ids) = self.file_any_owner_methods.get(&(file, name))
+                    && ids.len() == 1
                 {
                     return ids.clone();
                 }
@@ -231,7 +295,6 @@ impl<'dag> FnRefResolver<'dag> {
             if !matches_symbol {
                 continue;
             }
-            // Extract parent module segment from import path to locate the target file.
             let segments: Vec<&str> = imp
                 .path
                 .split(['/', ':', '.'])
@@ -268,20 +331,29 @@ struct ScannedRef<'line> {
     is_call: bool,
 }
 
-/// Augments `dag` in-place with [`DispatchKind::FunctionRef`] edges for indirect function-value
-/// references (callbacks, HOF arguments, handler registrations, and top-level vtable/dispatch
-/// table bindings) across all supported languages.
+/// Augments `dag` in-place with [`DispatchKind::FunctionRef`] edges (and intermediate table nodes
+/// such as `WAKER_VTABLE`, `ROUTES`, `routeMap`, `my_ops`, `TASKS`) for indirect function-value
+/// references across all supported languages.
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass workspace index + per-file table and body scan for function-ref edges"
+    reason = "single-pass workspace index + per-file table node emission and body scan"
 )]
 pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
     dag: &mut Dag,
     hir_files: &BTreeMap<String, ExtractedFile>,
     get_lines: impl Fn(&str) -> Option<&'lines [String]>,
 ) {
-    let new_edges: Vec<DagEdge> = {
+    let (new_nodes, new_edges): (Vec<DagNode>, Vec<DagEdge>) = {
         let resolver = FnRefResolver::build(dag, hir_files);
+
+        let mut existing_node_ids: HashSet<&str> = HashSet::with_capacity(dag.nodes.len());
+        let mut file_is_test: HashMap<&str, bool> = HashMap::new();
+        for node in &dag.nodes {
+            let _: bool = existing_node_ids.insert(node.id.as_str());
+            if !node.file.is_empty() && node.is_test {
+                let _: Option<bool> = file_is_test.insert(node.file.as_str(), true);
+            }
+        }
 
         // Pre-index existing directed edges to prevent duplicates and 2-cycles.
         let mut existing_edges: HashSet<(&str, &str)> = HashSet::with_capacity(dag.edges.len());
@@ -295,10 +367,7 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
             if node.id.starts_with("ext::") || node.file.is_empty() || node.start_line == 0 {
                 continue;
             }
-            let owner = node
-                .name
-                .rsplit_once('.')
-                .map(|(own, _)| own.rsplit('.').next().unwrap_or(own));
+            let (owner, _) = extract_owner_and_bare(node, hir_files.get(node.file.as_str()));
             nodes_by_file
                 .entry(node.file.as_str())
                 .or_default()
@@ -311,7 +380,8 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
                 });
         }
 
-        let mut pending: BTreeMap<(String, String), BTreeSet<u32>> = BTreeMap::new();
+        let mut pending_edges: BTreeMap<(String, String), BTreeSet<u32>> = BTreeMap::new();
+        let mut pending_nodes: BTreeMap<String, DagNode> = BTreeMap::new();
 
         for (file_path, file_nodes) in &nodes_by_file {
             let Some(lines) = get_lines(file_path) else {
@@ -320,17 +390,21 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
             if lines.is_empty() {
                 continue;
             }
+            let syntax = LangSyntax::for_path(file_path);
             let hir_file = hir_files.get(*file_path);
 
-            // Step 1: Extract top-level `const`/`static`/global table bindings (e.g. VTABLE, ROUTES).
-            let table_bindings =
-                extract_top_level_binding_tables(file_path, lines, file_nodes, hir_file, &resolver);
+            // Step 1: Extract top-level / class-level binding tables (e.g. WAKER_VTABLE, ROUTES).
+            let table_bindings = extract_top_level_binding_tables(
+                file_path, lines, file_nodes, hir_file, &resolver, syntax,
+            );
+            let is_test = *file_is_test.get(*file_path).unwrap_or(&false);
 
             // Step 2: Scan each callable body for direct function-value refs and table-binding refs.
             for entry in file_nodes {
                 let hir_callable = hir_file.and_then(|ef| find_matching_callable(ef, entry));
-                let local_shadows = collect_local_shadows(entry, hir_callable, hir_file, lines);
-                let (body_start_line, body_start_col) = find_body_start(lines, entry);
+                let local_shadows =
+                    collect_local_shadows(entry, hir_callable, hir_file, lines, syntax);
+                let (body_start_line, body_start_col) = find_body_start(lines, entry, syntax);
 
                 let mut in_block_comment = false;
                 for line_no in body_start_line..=entry.end_line {
@@ -345,20 +419,59 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
                         raw_line.as_str()
                     };
 
-                    let refs = scan_line_refs(slice, &mut in_block_comment);
+                    let refs = scan_line_refs(slice, &mut in_block_comment, syntax);
                     for cand in refs {
-                        // 2-hop via top-level table binding (e.g. `&VTABLE`, `ROUTES`, `my_rule(...)`).
-                        if cand.qualifier.is_none()
-                            && let Some(targets) = table_bindings.get(cand.name)
-                        {
-                            for &target_id in targets {
-                                record_fn_ref_edge(
-                                    entry.id,
-                                    target_id,
-                                    line_no,
-                                    &existing_edges,
-                                    &mut pending,
-                                );
+                        // Intermediate table binding ref (bare `WAKER_VTABLE` or qualified
+                        // `Self::OWN_VTABLE`, `TsApp.TABLE`, `JavaApp.TASKS`, `self.ROUTES`).
+                        let qual_matches_table = cand.qualifier.is_none_or(|qual| {
+                            matches!(qual, "Self" | "self" | "this")
+                                || entry.owner == Some(qual)
+                                || qual.chars().next().is_some_and(char::is_uppercase)
+                        });
+                        if qual_matches_table && let Some(table) = table_bindings.get(cand.name) {
+                            // Avoid cycles when a vtable member (e.g. `clone_waker`) itself
+                            // references `&WAKER_VTABLE`.
+                            if table.targets.contains_key(entry.id) {
+                                continue;
+                            }
+                            let table_id = format!("{file_path}::{}", table.name);
+                            if !existing_node_ids.contains(table_id.as_str())
+                                && !pending_nodes.contains_key(&table_id)
+                            {
+                                drop(pending_nodes.insert(
+                                    table_id.clone(),
+                                    DagNode {
+                                        id: table_id.clone(),
+                                        kind: DagNodeKind::Callable,
+                                        name: table.name.clone(),
+                                        qualified_name: table_id.clone(),
+                                        file: (*file_path).to_owned(),
+                                        start_line: table.start_line,
+                                        end_line: table.end_line,
+                                        topo_layer: 1,
+                                        is_test,
+                                        changed: false,
+                                        members: vec![table_id.clone()],
+                                    },
+                                ));
+                            }
+                            record_fn_ref_edge(
+                                entry.id,
+                                &table_id,
+                                line_no,
+                                &existing_edges,
+                                &mut pending_edges,
+                            );
+                            for (&target_id, target_lines) in &table.targets {
+                                for &t_line in target_lines {
+                                    record_fn_ref_edge(
+                                        &table_id,
+                                        target_id,
+                                        t_line,
+                                        &existing_edges,
+                                        &mut pending_edges,
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -385,7 +498,7 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
                                 target_id,
                                 line_no,
                                 &existing_edges,
-                                &mut pending,
+                                &mut pending_edges,
                             );
                         }
                     }
@@ -393,7 +506,8 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
             }
         }
 
-        pending
+        let nodes = pending_nodes.into_values().collect();
+        let edges = pending_edges
             .into_iter()
             .map(|((from, to), call_lines)| {
                 DagEdge::new(
@@ -403,10 +517,46 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
                     call_lines.into_iter().collect(),
                 )
             })
-            .collect()
+            .collect();
+        (nodes, edges)
     };
 
+    dag.nodes.extend(new_nodes);
     dag.edges.extend(new_edges);
+}
+
+/// Extracts `(optional_owner_type, bare_callable_name)` from a [`DagNode`], distinguishing
+/// method owners (e.g. `Handle.on_self_wake`, `JavaApp.javaTask`) from package/namespace prefixes
+/// (e.g. Go `app.BootGo`, C++ `ns.boot_cpp`).
+fn extract_owner_and_bare<'dag>(
+    node: &'dag DagNode,
+    hir_file: Option<&ExtractedFile>,
+) -> (Option<&'dag str>, &'dag str) {
+    let sym = node
+        .id
+        .split_once("::")
+        .map_or(node.name.as_str(), |(_, rest)| {
+            rest.split('#').next().unwrap_or(rest)
+        });
+    let Some((raw_owner, bare)) = sym.rsplit_once('.') else {
+        return (None, sym);
+    };
+    let short_owner = raw_owner.rsplit('.').next().unwrap_or(raw_owner);
+    let pkg = hir_file.and_then(|ef| ef.hir.package.as_deref());
+    if pkg == Some(short_owner) || pkg == Some(raw_owner) {
+        return (None, bare);
+    }
+    let is_declared_type = hir_file.is_some_and(|ef| {
+        ef.hir
+            .types
+            .iter()
+            .any(|ty| ty.name == short_owner || ty.name.ends_with(&format!(".{short_owner}")))
+    });
+    if is_declared_type || short_owner.chars().next().is_some_and(char::is_uppercase) {
+        (Some(short_owner), bare)
+    } else {
+        (None, bare)
+    }
 }
 
 /// Inserts a validated `(caller -> target)` function-ref edge into `pending`, skipping self-edges,
@@ -448,22 +598,27 @@ fn find_matching_callable<'ef>(
         })
 }
 
-/// Extracts top-level `const`/`static`/`var`/`let`/global bindings outside all callables in a file,
-/// mapping each binding name (e.g. `"VTABLE"`, `"ROUTES"`, `"my_ops"`) to the workspace callables
-/// referenced in its initializer.
+/// Extracts top-level / class-level `const`/`static`/`var`/`let`/global bindings outside all
+/// callable bodies in a file, mapping each binding name to its span and referenced callables.
 fn extract_top_level_binding_tables<'dag>(
     file_path: &str,
     lines: &[String],
     file_nodes: &[CallableEntry<'dag>],
     hir_file: Option<&ExtractedFile>,
     resolver: &FnRefResolver<'dag>,
-) -> BTreeMap<String, Vec<&'dag str>> {
-    let mut tables: BTreeMap<String, Vec<&'dag str>> = BTreeMap::new();
+    syntax: LangSyntax,
+) -> BTreeMap<String, TableBinding<'dag>> {
+    let mut tables: BTreeMap<String, TableBinding<'dag>> = BTreeMap::new();
     let total_lines = lines.len();
 
-    // Mark lines occupied by callable bodies so we only inspect top-level items.
+    // Mark lines occupied by callable bodies so we only inspect top-level / class-level items.
+    // Skip synthetic static-initializer nodes (e.g. Java `static_init`) so `static final` field
+    // tables remain visible as intermediate dispatch-table nodes.
     let mut in_callable = vec![false; total_lines];
     for entry in file_nodes {
+        if entry.name == "static_init" || entry.id.ends_with(".static_init") {
+            continue;
+        }
         let start = usize::try_from(entry.start_line.saturating_sub(1)).unwrap_or(total_lines);
         let end = usize::try_from(entry.end_line)
             .unwrap_or(total_lines)
@@ -482,14 +637,16 @@ fn extract_top_level_binding_tables<'dag>(
         let Some(line) = lines.get(idx) else {
             break;
         };
-        let Some((binding_name, rhs_start_byte)) = parse_top_level_binding_decl(line) else {
+        let Some((binding_name, rhs_start_byte)) = parse_top_level_binding_decl(line, syntax)
+        else {
             idx = idx.saturating_add(1);
             continue;
         };
 
-        // Collect the initializer lines of this top-level binding until balanced delimiters finish.
+        let start_line = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+        let mut end_line = start_line;
         let mut depth: i32 = 0;
-        let mut targets: BTreeSet<&'dag str> = BTreeSet::new();
+        let mut targets: BTreeMap<&'dag str, BTreeSet<u32>> = BTreeMap::new();
         let mut in_block_comment = false;
         let scan_end = idx.saturating_add(MAX_BINDING_SCAN_LINES).min(total_lines);
         let mut cur = idx;
@@ -506,8 +663,10 @@ fn extract_top_level_binding_tables<'dag>(
             } else {
                 cur_line.as_str()
             };
+            let line_no = u32::try_from(cur.saturating_add(1)).unwrap_or(u32::MAX);
+            end_line = line_no;
 
-            let refs = scan_line_refs(slice, &mut in_block_comment);
+            let refs = scan_line_refs(slice, &mut in_block_comment, syntax);
             for cand in refs {
                 if cand.is_call || cand.name == binding_name {
                     continue;
@@ -515,28 +674,36 @@ fn extract_top_level_binding_tables<'dag>(
                 for target_id in
                     resolver.resolve(file_path, None, hir_file, cand.qualifier, cand.name)
                 {
-                    if targets.len() < MAX_TABLE_TARGETS {
-                        let _: bool = targets.insert(target_id);
+                    if targets.len() < MAX_TABLE_TARGETS || targets.contains_key(target_id) {
+                        let _: bool = targets.entry(target_id).or_default().insert(line_no);
                     }
                 }
             }
 
-            depth = depth.saturating_add(delimiter_delta(slice));
-            let trimmed = slice.trim();
+            depth = depth.saturating_add(delimiter_delta(slice, syntax));
+            let code_trimmed = strip_line_comment(slice, syntax).trim();
             cur = cur.saturating_add(1);
             if depth <= 0_i32
-                && !trimmed.is_empty()
-                && (trimmed.ends_with(';')
-                    || (!trimmed.ends_with(',')
-                        && !trimmed.ends_with('=')
-                        && !trimmed.ends_with('\\')))
+                && !code_trimmed.is_empty()
+                && (code_trimmed.ends_with(';')
+                    || (!code_trimmed.ends_with(',')
+                        && !code_trimmed.ends_with('=')
+                        && !code_trimmed.ends_with('\\')))
             {
                 break;
             }
         }
 
         if !targets.is_empty() {
-            drop(tables.insert(binding_name, targets.into_iter().collect()));
+            drop(tables.insert(
+                binding_name.clone(),
+                TableBinding {
+                    name: binding_name,
+                    start_line,
+                    end_line,
+                    targets,
+                },
+            ));
         }
         idx = cur.max(idx.saturating_add(1));
     }
@@ -544,15 +711,15 @@ fn extract_top_level_binding_tables<'dag>(
     tables
 }
 
-/// Parses a top-level binding declaration line (across Rust, Go, Python, TS/JS, C/C++, Java,
-/// Swift, Zig, Starlark) and returns `(binding_name, byte_offset_after_equals)`.
-fn parse_top_level_binding_decl(line: &str) -> Option<(String, usize)> {
+/// Parses a top-level or class-level binding declaration line (across Rust, Go, Python, TS/JS,
+/// C/C++, Java, Swift, Zig, Starlark) and returns `(binding_name, byte_offset_after_equals)`.
+fn parse_top_level_binding_decl(line: &str, syntax: LangSyntax) -> Option<(String, usize)> {
     let trimmed = line.trim_start();
     if trimmed.is_empty()
         || trimmed.starts_with("//")
-        || trimmed.starts_with('#')
         || trimmed.starts_with("/*")
         || trimmed.starts_with('*')
+        || (syntax.hash_line_comments && trimmed.starts_with('#'))
         || trimmed.starts_with("import ")
         || trimmed.starts_with("from ")
         || trimmed.starts_with("use ")
@@ -573,14 +740,15 @@ fn parse_top_level_binding_decl(line: &str) -> Option<(String, usize)> {
         return None;
     }
 
-    let eq_pos = find_top_level_equals(line)?;
+    let eq_pos = find_top_level_equals(line, syntax)?;
     let lhs = line.get(..eq_pos)?.trim();
     if lhs.is_empty() {
         return None;
     }
 
-    // Strip type annotation after `:` (e.g. `static VTABLE: RawWakerVTable`, `const x: Foo`).
-    let before_type = lhs.split(':').next().unwrap_or(lhs).trim();
+    // Strip a single `:` type annotation (e.g. `static VTABLE: RawWakerVTable`, `const x: Foo`),
+    // while preserving `::` namespace qualifiers in C++ (e.g. `static const ns::Ops my_ops`).
+    let before_type = split_single_colon(lhs).trim();
     // Strip trailing array brackets (e.g. `static const fn_t table[]`).
     let cleaned =
         before_type.trim_end_matches(|ch: char| ch == '[' || ch == ']' || ch.is_ascii_whitespace());
@@ -595,9 +763,79 @@ fn parse_top_level_binding_decl(line: &str) -> Option<(String, usize)> {
     Some((ident.to_owned(), eq_pos.saturating_add(1)))
 }
 
+/// Returns the prefix of `text` before the first standalone `:` (not part of `::`).
+fn split_single_colon(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes.get(idx) == Some(&b':') {
+            if bytes.get(idx.saturating_add(1)) == Some(&b':') {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            return text.get(..idx).unwrap_or(text);
+        }
+        idx = idx.saturating_add(1);
+    }
+    text
+}
+
+/// Strips a trailing line comment (`//...`, or `#...` in Python/Starlark) outside string literals.
+fn strip_line_comment(slice: &str, syntax: LangSyntax) -> &str {
+    let bytes = slice.as_bytes();
+    let mut idx = 0_usize;
+    let mut quote: Option<u8> = None;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if byte == b'"' || byte == b'`' {
+            quote = Some(byte);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if byte == b'\'' && is_single_quote_open(bytes, idx, syntax) {
+            quote = Some(b'\'');
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'/') {
+            return slice.get(..idx).unwrap_or(slice);
+        }
+        if syntax.hash_line_comments && byte == b'#' {
+            return slice.get(..idx).unwrap_or(slice);
+        }
+        idx = idx.saturating_add(1);
+    }
+    slice
+}
+
+/// Returns whether a `'` at `idx` opens a quoted literal under `syntax`.
+fn is_single_quote_open(bytes: &[u8], idx: usize, syntax: LangSyntax) -> bool {
+    if syntax.single_quote_strings {
+        return true;
+    }
+    // Char-literal languages (Rust, C/C++, Java, Zig): only treat `'x'` or `'\n'` as a literal
+    // so Rust lifetimes (`'a`, `'static`) are never mistaken for open quotes.
+    bytes.get(idx.saturating_add(2)) == Some(&b'\'')
+        || (bytes.get(idx.saturating_add(1)) == Some(&b'\\')
+            && bytes.get(idx.saturating_add(3)) == Some(&b'\''))
+}
+
 /// Finds the byte index of the first assignment `=` (not `==`, `!=`, `<=`, `>=`, `=>`) outside
 /// quotes/comments.
-fn find_top_level_equals(line: &str) -> Option<usize> {
+fn find_top_level_equals(line: &str, syntax: LangSyntax) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut idx = 0_usize;
     let mut quote: Option<u8> = None;
@@ -614,15 +852,20 @@ fn find_top_level_equals(line: &str) -> Option<usize> {
             idx = idx.saturating_add(1);
             continue;
         }
-        if matches!(byte, b'"' | b'\'' | b'`') {
+        if byte == b'"' || byte == b'`' {
             quote = Some(byte);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if byte == b'\'' && is_single_quote_open(bytes, idx, syntax) {
+            quote = Some(b'\'');
             idx = idx.saturating_add(1);
             continue;
         }
         if byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'/') {
             return None;
         }
-        if byte == b'#' {
+        if syntax.hash_line_comments && byte == b'#' {
             return None;
         }
         if byte == b'=' {
@@ -640,7 +883,7 @@ fn find_top_level_equals(line: &str) -> Option<usize> {
 }
 
 /// Computes the net bracket/brace/paren nesting delta on `slice` outside strings and line comments.
-fn delimiter_delta(slice: &str) -> i32 {
+fn delimiter_delta(slice: &str, syntax: LangSyntax) -> i32 {
     let bytes = slice.as_bytes();
     let mut idx = 0_usize;
     let mut quote: Option<u8> = None;
@@ -660,15 +903,20 @@ fn delimiter_delta(slice: &str) -> i32 {
             idx = idx.saturating_add(1);
             continue;
         }
-        if matches!(byte, b'"' | b'\'' | b'`') {
+        if byte == b'"' || byte == b'`' {
             quote = Some(byte);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if byte == b'\'' && is_single_quote_open(bytes, idx, syntax) {
+            quote = Some(b'\'');
             idx = idx.saturating_add(1);
             continue;
         }
         if byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'/') {
             break;
         }
-        if byte == b'#' {
+        if syntax.hash_line_comments && byte == b'#' {
             break;
         }
         match byte {
@@ -682,8 +930,12 @@ fn delimiter_delta(slice: &str) -> i32 {
 }
 
 /// Finds `(start_line, start_byte_col)` where a callable's body begins (skipping its signature,
-/// including inline brace types inside parameter lists such as Go `interface{}` or TS `{ a: T }`).
-fn find_body_start(lines: &[String], entry: &CallableEntry<'_>) -> (u32, usize) {
+/// including inline brace types inside parameter lists and trailing comments after `def ...:`).
+fn find_body_start(
+    lines: &[String],
+    entry: &CallableEntry<'_>,
+    syntax: LangSyntax,
+) -> (u32, usize) {
     let header_limit = entry.start_line.saturating_add(12).min(entry.end_line);
     let mut paren_depth: i32 = 0;
     for line_no in entry.start_line..=header_limit {
@@ -693,17 +945,17 @@ fn find_body_start(lines: &[String], entry: &CallableEntry<'_>) -> (u32, usize) 
             continue;
         };
         // Brace-delimited languages (Rust, Go, C/C++, Java, TS/JS, Swift, Zig).
-        if let Some(brace_pos) = find_top_level_open_brace(line, &mut paren_depth) {
+        if let Some(brace_pos) = find_top_level_open_brace(line, &mut paren_depth, syntax) {
             return (line_no, brace_pos.saturating_add(1));
         }
-        // Python / Starlark `def name(...):` header (once parameter parens are closed).
-        let trimmed = line.trim_end();
-        if paren_depth <= 0_i32 && trimmed.ends_with(':') && !trimmed.starts_with('#') {
+        // Python / Starlark `def name(...):  # optional comment` header.
+        let code_trimmed = strip_line_comment(line, syntax).trim_end();
+        if paren_depth <= 0_i32 && code_trimmed.ends_with(':') {
             return (line_no.saturating_add(1), 0);
         }
         // Single-line arrow function `const f = (...) => expr`.
         if paren_depth <= 0_i32
-            && let Some(arrow_pos) = line.find("=>")
+            && let Some(arrow_pos) = code_trimmed.find("=>")
         {
             return (line_no, arrow_pos.saturating_add(2));
         }
@@ -713,7 +965,11 @@ fn find_body_start(lines: &[String], entry: &CallableEntry<'_>) -> (u32, usize) 
 
 /// Finds the first `{` at `paren_depth == 0` outside string literals and line comments, updating
 /// `paren_depth` across multi-line signatures.
-fn find_top_level_open_brace(line: &str, paren_depth: &mut i32) -> Option<usize> {
+fn find_top_level_open_brace(
+    line: &str,
+    paren_depth: &mut i32,
+    syntax: LangSyntax,
+) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut idx = 0_usize;
     let mut quote: Option<u8> = None;
@@ -730,15 +986,20 @@ fn find_top_level_open_brace(line: &str, paren_depth: &mut i32) -> Option<usize>
             idx = idx.saturating_add(1);
             continue;
         }
-        if matches!(byte, b'"' | b'\'' | b'`') {
+        if byte == b'"' || byte == b'`' {
             quote = Some(byte);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if byte == b'\'' && is_single_quote_open(bytes, idx, syntax) {
+            quote = Some(b'\'');
             idx = idx.saturating_add(1);
             continue;
         }
         if byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'/') {
             return None;
         }
-        if byte == b'#' {
+        if syntax.hash_line_comments && byte == b'#' {
             return None;
         }
         match byte {
@@ -759,6 +1020,7 @@ fn collect_local_shadows(
     hir_callable: Option<&Callable>,
     hir_file: Option<&ExtractedFile>,
     lines: &[String],
+    syntax: LangSyntax,
 ) -> HashSet<String> {
     let mut shadows = HashSet::new();
 
@@ -785,7 +1047,8 @@ fn collect_local_shadows(
         }
     }
 
-    // 3. Lightweight LHS scan for local declarations (`let x =`, `const x =`, `var x =`, `x :=`).
+    // 3. Lightweight LHS scan for local declarations (`let x =`, `const x =`, `var x =`, `x :=`,
+    //    and Python/Starlark bare `x = ...`).
     for line_no in entry.start_line..=entry.end_line {
         let Some(line) =
             lines.get(usize::try_from(line_no.saturating_sub(1)).unwrap_or(usize::MAX))
@@ -811,6 +1074,14 @@ fn collect_local_shadows(
                     let _: bool = shadows.insert(name.to_owned());
                 }
             }
+        } else if let Some(eq_pos) = find_top_level_equals(trimmed, syntax)
+            && let Some(lhs) = trimmed.get(..eq_pos).map(str::trim)
+            && is_valid_ident(lhs)
+            && !is_keyword(lhs)
+        {
+            let _: bool = shadows.insert(lhs.to_owned());
+        } else {
+            // Not a local binding assignment.
         }
     }
 
@@ -823,7 +1094,11 @@ fn collect_local_shadows(
     clippy::too_many_lines,
     reason = "single-pass lexical scanner handling strings, comments, qualified paths, and labels"
 )]
-fn scan_line_refs<'line>(line: &'line str, in_block_comment: &mut bool) -> Vec<ScannedRef<'line>> {
+fn scan_line_refs<'line>(
+    line: &'line str,
+    in_block_comment: &mut bool,
+    syntax: LangSyntax,
+) -> Vec<ScannedRef<'line>> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut idx = 0_usize;
@@ -856,17 +1131,14 @@ fn scan_line_refs<'line>(line: &'line str, in_block_comment: &mut bool) -> Vec<S
             continue;
         }
 
-        // Skip string/char literals (avoid treating Rust lifetimes `'a` as char literals).
+        // String / char literals.
         if byte == b'"' || byte == b'`' {
             quote = Some(byte);
             idx = idx.saturating_add(1);
             continue;
         }
         if byte == b'\'' {
-            if bytes.get(idx.saturating_add(2)) == Some(&b'\'')
-                || (bytes.get(idx.saturating_add(1)) == Some(&b'\\')
-                    && bytes.get(idx.saturating_add(3)) == Some(&b'\''))
-            {
+            if is_single_quote_open(bytes, idx, syntax) {
                 quote = Some(b'\'');
             }
             idx = idx.saturating_add(1);
@@ -882,14 +1154,8 @@ fn scan_line_refs<'line>(line: &'line str, in_block_comment: &mut bool) -> Vec<S
             idx = idx.saturating_add(2);
             continue;
         }
-        if byte == b'#' {
-            // Skip `#` line comments (Python/Starlark), but keep Swift `#selector(...)`.
-            let after_hash = line.get(idx.saturating_add(1)..).unwrap_or("");
-            if !after_hash.starts_with("selector") {
-                break;
-            }
-            idx = idx.saturating_add(1);
-            continue;
+        if syntax.hash_line_comments && byte == b'#' {
+            break;
         }
 
         if byte.is_ascii_alphabetic() || byte == b'_' {
@@ -945,12 +1211,9 @@ fn scan_line_refs<'line>(line: &'line str, in_block_comment: &mut bool) -> Vec<S
                 continue;
             }
 
-            // Skip generic turbofish `foo::<T>(` as a direct call too.
             let is_call =
                 next_byte == Some(b'(') || (next_byte == Some(b'!') && next_next == Some(b'('));
 
-            // Check if the chain was preceded by `.` (e.g. Zig `.wake = ...` or chained `.map(...)`).
-            // Note: we only treat `.` before a single segment as a designated field if preceded by `.`.
             let Some(&last_seg) = segments.last() else {
                 continue;
             };

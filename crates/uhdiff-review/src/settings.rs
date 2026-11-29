@@ -30,6 +30,9 @@ pub(crate) struct UiSettings {
     /// Whether opt-in scoped structural AST diff highlighting is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ast_diff: Option<bool>,
+    /// Whether to open the review in Classic flat file-order diff mode with inline peeks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classic: Option<bool>,
 }
 
 impl UiSettings {
@@ -41,6 +44,7 @@ impl UiSettings {
             && self.show_place_strip.is_none()
             && self.show_internals_bar.is_none()
             && self.ast_diff.is_none()
+            && self.classic.is_none()
     }
 
     /// Merges any `Some(...)` fields from `update` into `self`, normalizing untouched defaults
@@ -67,6 +71,9 @@ impl UiSettings {
         }
         if let Some(val) = update.ast_diff {
             self.ast_diff = val.then_some(true);
+        }
+        if let Some(val) = update.classic {
+            self.classic = val.then_some(true);
         }
     }
 }
@@ -162,6 +169,7 @@ mod tests {
                 show_place_strip: None,
                 show_internals_bar: None,
                 ast_diff: Some(true),
+                classic: None,
             },
         };
         save_settings(&path, &updated).expect("save settings");

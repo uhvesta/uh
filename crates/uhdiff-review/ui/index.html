@@ -50,6 +50,7 @@
           <button type="button" class="seg-btn is-hidden" data-display="overview" id="mode-overview" aria-pressed="false" title="PR / Diff Overview">Overview</button>
           <button type="button" class="seg-btn is-active" data-display="reader" id="mode-reader" aria-pressed="true" title="Code Reader (g)">Reader</button>
           <button type="button" class="seg-btn" data-display="graph" id="mode-graph" aria-pressed="false" title="Interactive Graph Canvas (g)">Graph</button>
+          <button type="button" class="seg-btn" data-display="classic" id="mode-classic" aria-pressed="false" title="Classic file-order PR diff with inline peeks">Classic</button>
         </div>
       </div>
 
@@ -87,11 +88,15 @@
 
     <!-- Main Workspace (No 3rd Column) -->
     <main class="workspace" id="workspace">
+      <div class="mobile-rail-backdrop is-hidden" id="mobile-rail-backdrop" aria-hidden="true"></div>
       <aside class="focus-rail" id="left-rail" aria-label="Focus navigation rail">
         <div class="rail-header" id="rail-header"></div>
         <div class="rail-list" id="rail-list" role="listbox" tabindex="0"></div>
       </aside>
       <div class="splitter" id="rail-splitter" role="separator" aria-orientation="vertical"></div>
+
+      <!-- Classic Flat File-Order PR Diff Stage (1:1 File Diff + Inline Peeks) -->
+      <section class="classic-stage is-hidden" id="classic-stage" aria-label="Classic file-order diff"></section>
 
       <!-- Reader Stage (Default) -->
       <section class="detail-pane" id="reader-pane">
@@ -135,6 +140,8 @@
         <aside class="graph-drawer is-hidden" id="graph-inspector-drawer" aria-label="Selected node inspector"></aside>
       </section>
     </main>
+    <!-- Mobile Execution-Order Thumb Bar (visible only <= 768px in Reader mode) -->
+    <nav class="mobile-bottom-nav is-hidden" id="mobile-bottom-nav" aria-label="Mobile execution-order navigation"></nav>
   </div>
 
   <!-- Jump Link Disambiguation Popover -->

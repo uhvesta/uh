@@ -9,6 +9,7 @@
         color-scheme: dark;
         --bg: #0b0e14;
         --surface: #121722;
+        --surface-2: #181f2e;
         --border: #232b3b;
         --text: #e6edf3;
         --muted: #919cb0;
@@ -26,48 +27,72 @@
         background: var(--bg);
         color: var(--text);
         line-height: 1.55;
+        -webkit-text-size-adjust: 100%;
       }
       main {
-        max-width: 920px;
+        max-width: 960px;
         margin: 0 auto;
-        padding: 48px 20px 72px;
+        padding: 40px 20px 64px;
       }
       header {
-        margin-bottom: 36px;
+        margin-bottom: 32px;
       }
       h1 {
         margin: 0 0 8px;
-        font-size: 2rem;
+        font-size: clamp(1.6rem, 4vw, 2.1rem);
         letter-spacing: -0.02em;
       }
       .subtitle {
         margin: 0 0 18px;
         color: var(--muted);
-        font-size: 1.05rem;
+        font-size: 1rem;
       }
       .links {
         display: flex;
         flex-wrap: wrap;
-        gap: 12px;
+        gap: 10px;
       }
       .btn {
-        display: inline-block;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 38px;
         padding: 8px 14px;
         border-radius: 8px;
         border: 1px solid var(--border);
         background: var(--surface);
         color: var(--text);
         text-decoration: none;
-        font-size: 0.92rem;
+        font-size: 0.9rem;
         font-weight: 500;
       }
       .btn:hover {
         border-color: var(--accent);
         color: var(--accent);
       }
+      .modes-bar {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin: 22px 0 6px;
+      }
+      .mode-pill {
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        font-size: 0.88rem;
+        color: var(--muted);
+      }
+      .mode-pill strong {
+        display: block;
+        color: var(--text);
+        margin-bottom: 2px;
+        font-size: 0.94rem;
+      }
       .section-title {
-        margin: 32px 0 14px;
-        font-size: 0.95rem;
+        margin: 30px 0 14px;
+        font-size: 0.88rem;
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.05em;
@@ -75,53 +100,76 @@
       }
       .grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
         gap: 16px;
       }
       .card {
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: 20px;
+        padding: 18px;
         border-radius: 12px;
         border: 1px solid var(--border);
         background: var(--surface);
-        text-decoration: none;
         color: inherit;
-        transition:
-          border-color 0.15s ease,
-          transform 0.15s ease;
+        transition: border-color 0.15s ease;
       }
       .card:hover {
         border-color: var(--accent);
-        transform: translateY(-2px);
       }
       .tag {
         display: inline-block;
-        font-size: 0.75rem;
+        font-size: 0.74rem;
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.04em;
         color: var(--accent);
-        margin-bottom: 8px;
+        margin-bottom: 6px;
       }
       .card h2 {
         margin: 0 0 8px;
-        font-size: 1.15rem;
+        font-size: 1.12rem;
       }
       .card p {
         margin: 0 0 14px;
         color: var(--muted);
-        font-size: 0.92rem;
+        font-size: 0.9rem;
       }
-      .meta {
-        font-size: 0.82rem;
-        color: var(--muted);
+      .card-actions {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
         border-top: 1px solid var(--border);
-        padding-top: 10px;
+        padding-top: 12px;
       }
-      .meta strong {
+      .action-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 36px;
+        padding: 6px 10px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        text-decoration: none;
+        font-size: 0.82rem;
+        font-weight: 600;
+        text-align: center;
+        transition:
+          border-color 0.15s ease,
+          color 0.15s ease;
+      }
+      .action-link.primary {
         color: var(--green);
+        border-color: rgba(63, 185, 80, 0.35);
+      }
+      .action-link.secondary {
+        color: var(--accent);
+        border-color: rgba(88, 166, 255, 0.35);
+      }
+      .action-link:hover {
+        border-color: var(--accent);
       }
       code {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -131,9 +179,23 @@
         border-radius: 5px;
       }
       footer {
-        margin-top: 40px;
+        margin-top: 36px;
         color: var(--muted);
-        font-size: 0.88rem;
+        font-size: 0.86rem;
+      }
+      @media (max-width: 640px) {
+        main {
+          padding: 24px 14px 48px;
+        }
+        .modes-bar {
+          grid-template-columns: 1fr;
+        }
+        .links .btn {
+          flex: 1 1 auto;
+        }
+        .card {
+          padding: 15px;
+        }
       }
     </style>
   </head>
@@ -142,10 +204,10 @@
       <header>
         <h1>uh live demos</h1>
         <p class="subtitle">
-          Read diffs in execution order instead of file order. Each demo below
-          is a static, self-contained HTML review generated by
-          <code>uh review --dump-html</code> across 11 languages — no
-          install required.
+          Read diffs in <strong>execution order</strong> or in a familiar
+          <strong>classic file-order view with inline definition peeks</strong>.
+          Every demo below is a self-contained static HTML export from
+          <code>uh review --dump-html</code> — no install required.
         </p>
         <div class="links">
           <a class="btn" href="https://github.com/uhvesta/uh"
@@ -155,11 +217,23 @@
             >Download Binary</a
           >
         </div>
+        <div class="modes-bar">
+          <div class="mode-pill">
+            <strong>Execution Order</strong>
+            Call-graph flow, structure, AST diff, and interactive dependency
+            graph.
+          </div>
+          <div class="mode-pill">
+            <strong>Classic + Peek (<code>uh review --classic</code>)</strong>
+            1:1 flat file-order PR diff with underlined symbols and inline
+            definition peeks.
+          </div>
+        </div>
       </header>
 
       <h2 class="section-title">Real-world open-source PRs</h2>
       <section class="grid">
-        <a class="card" href="./bazel-32604.html">
+        <article class="card">
           <div>
             <span class="tag">Java &middot; Apache-2.0 &middot; 31 files</span>
             <h2>bazelbuild/bazel #32604</h2>
@@ -169,10 +243,19 @@
               inline peeks.
             </p>
           </div>
-          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
-        </a>
+          <div class="card-actions">
+            <a class="action-link primary" href="./bazel-32604.html"
+              >Execution Order &rarr;</a
+            >
+            <a
+              class="action-link secondary"
+              href="./bazel-32604.html?view=classic"
+              >Classic + Peek &rarr;</a
+            >
+          </div>
+        </article>
 
-        <a class="card" href="./tokio-8819.html">
+        <article class="card">
           <div>
             <span class="tag">Rust &middot; MIT &middot; 5 files</span>
             <h2>tokio-rs/tokio #8819</h2>
@@ -181,10 +264,19 @@
               <code>block_on</code> and <code>JoinSet</code> (+144 / -85).
             </p>
           </div>
-          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
-        </a>
+          <div class="card-actions">
+            <a class="action-link primary" href="./tokio-8819.html"
+              >Execution Order &rarr;</a
+            >
+            <a
+              class="action-link secondary"
+              href="./tokio-8819.html?view=classic"
+              >Classic + Peek &rarr;</a
+            >
+          </div>
+        </article>
 
-        <a class="card" href="./caddy-8400.html">
+        <article class="card">
           <div>
             <span class="tag">Go &middot; Apache-2.0 &middot; 4 files</span>
             <h2>caddyserver/caddy #8400</h2>
@@ -193,13 +285,22 @@
               <code>read_body</code> (+81 / -2).
             </p>
           </div>
-          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
-        </a>
+          <div class="card-actions">
+            <a class="action-link primary" href="./caddy-8400.html"
+              >Execution Order &rarr;</a
+            >
+            <a
+              class="action-link secondary"
+              href="./caddy-8400.html?view=classic"
+              >Classic + Peek &rarr;</a
+            >
+          </div>
+        </article>
       </section>
 
       <h2 class="section-title">11-language showcase PRs</h2>
       <section class="grid">
-        <a class="card" href="./pr1.html">
+        <article class="card">
           <div>
             <span class="tag">PR #1 &middot; 390 lines</span>
             <h2>Adversarial refactor</h2>
@@ -208,10 +309,17 @@
               Go, Java, Rust, Swift, and Zig.
             </p>
           </div>
-          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
-        </a>
+          <div class="card-actions">
+            <a class="action-link primary" href="./pr1.html"
+              >Execution Order &rarr;</a
+            >
+            <a class="action-link secondary" href="./pr1.html?view=classic"
+              >Classic + Peek &rarr;</a
+            >
+          </div>
+        </article>
 
-        <a class="card" href="./pr2.html">
+        <article class="card">
           <div>
             <span class="tag">PR #2 &middot; 412 lines &middot; AST Diff</span>
             <h2>Schema + scoped AST diff</h2>
@@ -220,10 +328,17 @@
               reformat + logic tweaks across Proto, Python, TS, C, and Starlark.
             </p>
           </div>
-          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
-        </a>
+          <div class="card-actions">
+            <a class="action-link primary" href="./pr2.html"
+              >Execution Order &rarr;</a
+            >
+            <a class="action-link secondary" href="./pr2.html?view=classic"
+              >Classic + Peek &rarr;</a
+            >
+          </div>
+        </article>
 
-        <a class="card" href="./pr3.html">
+        <article class="card">
           <div>
             <span class="tag">PR #3 &middot; 286 lines</span>
             <h2>Happy-path bugfix + tests</h2>
@@ -232,15 +347,21 @@
               TypeScript.
             </p>
           </div>
-          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
-        </a>
+          <div class="card-actions">
+            <a class="action-link primary" href="./pr3.html"
+              >Execution Order &rarr;</a
+            >
+            <a class="action-link secondary" href="./pr3.html?view=classic"
+              >Classic + Peek &rarr;</a
+            >
+          </div>
+        </article>
       </section>
 
       <footer>
-        Try clicking any underlined call or type reference to peek its
-        definition inline, or switch between <strong>Control Flow</strong>,
-        <strong>Structure</strong>, <strong>Files</strong>, and the
-        <strong>Graph</strong> canvas.
+        Tap any underlined call or type reference to peek its definition inline,
+        or switch anytime between <strong>Reader</strong>,
+        <strong>Graph</strong>, and <strong>Classic</strong> in the top bar.
       </footer>
     </main>
   </body>

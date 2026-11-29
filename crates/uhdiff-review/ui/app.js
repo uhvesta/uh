@@ -685,8 +685,32 @@
     return isExploreMode() ? nodes.length > 0 : nodes.some((n) => n.changed);
   })();
 
+  function isMobileViewport() {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 768px)").matches
+    );
+  }
+
   const initialDisplayMode = (() => {
     if (DATA.mode === "home") return "home";
+    try {
+      const qs = new URLSearchParams(window.location.search || "");
+      const reqView = (qs.get("view") || qs.get("mode") || "").toLowerCase();
+      if (reqView === "classic" && DATA.mode !== "explore") return "classic";
+      if (reqView === "reader") return "reader";
+      if (reqView === "graph") return "graph";
+    } catch (_) {
+      // ignore invalid URLSearchParams
+    }
+    if (
+      DATA.mode !== "explore" &&
+      DATA.ui_prefs &&
+      DATA.ui_prefs.classic === true
+    ) {
+      return "classic";
+    }
     if (
       DATA.mode === "diff" &&
       DATA.source &&
@@ -699,7 +723,9 @@
 
   const state = {
     lens: hasFlowNodes ? "flow" : "files", // "flow" | "structure" | "files"
-    displayMode: initialDisplayMode, // "home" | "overview" | "reader" | "graph"
+    displayMode: initialDisplayMode, // "home" | "overview" | "reader" | "graph" | "classic"
+    classicCollapsed: new Set(),
+    classicFilter: "",
     queueEnabled: Boolean(
       DATA.mode === "home" || (DATA.source && DATA.source.queue_id),
     ),
@@ -734,12 +760,12 @@
     autoHideTopBar: true,
     scrollAlign: "center", // "center" | "top"
     topBarCollapsed: false,
-    showLeftRail: true,
+    showLeftRail: !isMobileViewport(),
     leftRailWidth: null,
     drawerWidth: null,
     diffMode: "unified", // "unified" | "split"
     astDiff: false,
-    wrapLines: false,
+    wrapLines: isMobileViewport(),
     wholeBody: true,
     symbolFullFile: false,
     filesFullView: true,
@@ -4360,6 +4386,15 @@
       btn.setAttribute("aria-selected", String(on));
     });
 
+    const modeClassicBtn = document.getElementById("mode-classic");
+    if (modeClassicBtn) {
+      modeClassicBtn.classList.toggle("is-hidden", explore || isHome);
+    }
+    const lensSwitchEl = document.getElementById("lens-switch");
+    if (lensSwitchEl && state.displayMode === "classic") {
+      lensSwitchEl.classList.add("is-hidden");
+    }
+
     document
       .querySelectorAll("#display-mode-switch .seg-btn")
       .forEach((btn) => {
@@ -4850,6 +4885,7 @@
     window.__UHDIFF_ACTIVE_MODEL = activeModel;
 
     const reader = document.getElementById("reader-pane");
+    const classicEl = document.getElementById("classic-stage");
     const vp = document.getElementById("diff-viewport");
     const drawer = document.getElementById("graph-inspector-drawer");
     const drawerVpBefore =
@@ -4857,6 +4893,7 @@
         ? drawer.querySelector(".diff-viewport")
         : null;
     const readerTop = preserveScroll && reader ? reader.scrollTop : 0;
+    const classicTop = preserveScroll && classicEl ? classicEl.scrollTop : 0;
     const vpLeft = preserveScroll && vp ? vp.scrollLeft : 0;
     const drawerTop =
       preserveScroll && drawerVpBefore
@@ -4871,6 +4908,8 @@
       const gLens = activeGraphLens();
       const gModel = buildLensModel(gLens);
       renderGraphDrawer(gLens, gModel);
+    } else if (state.displayMode === "classic") {
+      renderClassicStage();
     } else {
       renderReaderPane(activeModel);
     }
@@ -4887,6 +4926,8 @@
         } else if (drawer) {
           drawer.scrollTop = drawerTop;
         }
+      } else if (state.displayMode === "classic") {
+        if (classicEl) classicEl.scrollTop = classicTop;
       } else {
         if (reader) reader.scrollTop = readerTop;
         if (vp) vp.scrollLeft = vpLeft;
@@ -4897,7 +4938,9 @@
             ? drawer && typeof drawer.querySelector === "function"
               ? drawer.querySelector(".diff-viewport")
               : null
-            : reader;
+            : state.displayMode === "classic"
+              ? classicEl
+              : reader;
         const anchorEl =
           scroller && typeof scroller.querySelector === "function"
             ? scroller.querySelector(anchorOpts.selector)
@@ -5233,15 +5276,22 @@
   function renderFocusRail(model) {
     const railEl = document.getElementById("left-rail");
     const splitterEl = document.getElementById("rail-splitter");
+    const backdropEl = document.getElementById("mobile-rail-backdrop");
     const headerEl = document.getElementById("rail-header");
     const listEl = document.getElementById("rail-list");
     const explore = isExploreMode();
 
     railEl.classList.toggle("is-hidden", !state.showLeftRail);
     splitterEl.classList.toggle("is-hidden", !state.showLeftRail);
+    if (backdropEl) {
+      backdropEl.classList.toggle(
+        "is-hidden",
+        !(state.showLeftRail && isMobileViewport()),
+      );
+    }
     railEl.style.width = state.leftRailWidth ? `${state.leftRailWidth}px` : "";
 
-    if (state.lens === "files") {
+    if (state.lens === "files" || state.displayMode === "classic") {
       railVirtual.active = false;
       railVirtual.flatRows = [];
       const files = filterFiles();
@@ -8839,6 +8889,202 @@
   }
 
   // ===== Master Render =====
+  function renderClassicDiffstatMeter(added, removed) {
+    const total = (added || 0) + (removed || 0);
+    if (total === 0) return "";
+    const blocks = 5;
+    const addBlocks = Math.round(((added || 0) / total) * blocks);
+    const delBlocks = Math.min(
+      blocks - addBlocks,
+      removed > 0 ? Math.max(1, Math.round((removed / total) * blocks)) : 0,
+    );
+    const neutral = Math.max(0, blocks - addBlocks - delBlocks);
+    return (
+      `<span class="classic-stat-meter" aria-hidden="true">` +
+      `<span class="csm-add"></span>`.repeat(addBlocks) +
+      `<span class="csm-del"></span>`.repeat(delBlocks) +
+      `<span class="csm-neu"></span>`.repeat(neutral) +
+      `</span>`
+    );
+  }
+
+  function renderClassicStage() {
+    const stageEl = document.getElementById("classic-stage");
+    if (!stageEl) return;
+
+    const allFiles = filterFiles();
+    const q = (state.classicFilter || "").trim().toLowerCase();
+    const visibleFiles = allFiles.filter((f) => {
+      if (state.hideViewed && isFileLooked(f.path)) return false;
+      if (q && !f.path.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    let totalAdd = 0;
+    let totalDel = 0;
+    let viewedCount = 0;
+    for (const f of allFiles) {
+      totalAdd += f.added || 0;
+      totalDel += f.removed || 0;
+      if (isFileLooked(f.path)) viewedCount++;
+    }
+    const pct =
+      allFiles.length > 0
+        ? Math.round((viewedCount / allFiles.length) * 100)
+        : 0;
+
+    let html = `
+      <div class="classic-toolbar">
+        <div class="classic-toolbar-left">
+          <span class="classic-summary">
+            <strong>${allFiles.length}</strong> ${allFiles.length === 1 ? "file" : "files"} changed
+            <span class="classic-stat-add">+${totalAdd}</span>
+            <span class="classic-stat-del">−${totalDel}</span>
+          </span>
+          <span class="classic-viewed-progress" title="${viewedCount} of ${allFiles.length} files viewed">
+            <span class="classic-progress-track"><span class="classic-progress-fill" style="width:${pct}%"></span></span>
+            <span>${viewedCount}/${allFiles.length} viewed</span>
+          </span>
+        </div>
+        <div class="classic-toolbar-right">
+          <input type="search" class="classic-filter-input" id="classic-filter-input" placeholder="Filter files…" value="${escapeHtml(state.classicFilter || "")}" aria-label="Filter changed files" />
+          <div class="segmented-control" role="group" aria-label="Diff layout">
+            <button type="button" class="seg-btn ${state.diffMode === "unified" ? "is-active" : ""}" data-diff-mode="unified">Unified</button>
+            <button type="button" class="seg-btn ${state.diffMode === "split" ? "is-active" : ""}" data-diff-mode="split">Split</button>
+          </div>
+          <button type="button" class="pill-btn" data-classic-expand-all="1">Expand all</button>
+          <button type="button" class="pill-btn" data-classic-collapse-all="1">Collapse all</button>
+        </div>
+      </div>
+      <div class="classic-peek-banner">
+        <span class="classic-peek-dot" aria-hidden="true"></span>
+        <span>Classic file-order diff — click any underlined call or type reference to <strong>peek its definition inline</strong>.</span>
+      </div>
+    `;
+
+    if (visibleFiles.length === 0) {
+      html += `<div class="empty-state"><div class="empty-state-title">No files match</div><div>Adjust your file filter or uncheck Hide Viewed.</div></div>`;
+      stageEl.innerHTML = html;
+      return;
+    }
+
+    html += `<div class="classic-files-list ${state.wrapLines ? "is-wrap" : ""}">`;
+    for (const file of visibleFiles) {
+      const looked = isFileLooked(file.path);
+      const collapsed = state.classicCollapsed.has(file.path);
+      const { dir, name } = splitPath(file.path);
+      const changeLabel = file.change || "modified";
+      const renamedNote =
+        file.old_path && file.old_path !== file.path
+          ? `<span class="classic-rename-note" title="Renamed from ${escapeHtml(file.old_path)}">${escapeHtml(file.old_path)} →</span>`
+          : "";
+
+      html += `
+        <article class="classic-file-card ${collapsed ? "is-collapsed" : ""} ${looked ? "is-viewed" : ""}" data-classic-file="${escapeHtml(file.path)}">
+          <header class="classic-file-head">
+            <div class="classic-file-head-left">
+              <button type="button" class="classic-collapse-btn" data-classic-toggle-file="${escapeHtml(file.path)}" aria-expanded="${!collapsed}" title="${collapsed ? "Expand diff" : "Collapse diff"}">${collapsed ? "▸" : "▾"}</button>
+              <span class="classic-file-stats">
+                <span class="classic-stat-add">+${file.added || 0}</span>
+                <span class="classic-stat-del">−${file.removed || 0}</span>
+                ${renderClassicDiffstatMeter(file.added || 0, file.removed || 0)}
+              </span>
+              <span class="classic-file-path" title="${escapeHtml(file.path)}">
+                ${renamedNote}<span class="code-header-dir">${escapeHtml(dir)}</span><strong>${escapeHtml(name)}</strong>
+              </span>
+              <span class="status-tag st-${escapeHtml(changeLabel)}">${escapeHtml(changeLabel)}</span>
+            </div>
+            <div class="classic-file-head-right">
+              <label class="classic-viewed-label">
+                <input type="checkbox" class="classic-viewed-cb" data-classic-viewed="${escapeHtml(file.path)}" ${looked ? "checked" : ""} />
+                <span>Viewed</span>
+              </label>
+            </div>
+          </header>
+      `;
+
+      if (!collapsed) {
+        html += `<div class="classic-file-body diff-viewport ${state.wrapLines ? "is-wrap" : ""}">`;
+        if (file.binary) {
+          html += `<div class="classic-file-notice">Binary file changed (${escapeHtml(changeLabel)}).</div>`;
+        } else if (!file.hunks || file.hunks.length === 0) {
+          html += `<div class="classic-file-notice">File ${escapeHtml(changeLabel)} with no text hunks.</div>`;
+        } else {
+          const linkMaps = buildJumpLinksForFile(file.path);
+          const segs = file.hunks.map((h, idx) => ({
+            hunkKey: `classic:${file.path}#hunk-${idx}`,
+            header: h.header,
+            lines: h.lines || [],
+          }));
+          html += renderDiffSegments(file.path, segs, linkMaps, true);
+        }
+        html += `</div>`;
+      }
+      html += `</article>`;
+    }
+    html += `</div>`;
+    stageEl.innerHTML = html;
+  }
+
+  function renderMobileBottomNav(activeModel) {
+    const navEl = document.getElementById("mobile-bottom-nav");
+    if (!navEl) return;
+    const isReader = state.displayMode === "reader";
+    const isHome = state.displayMode === "home";
+    const isOverview = state.displayMode === "overview";
+    if (!isReader || isHome || isOverview) {
+      navEl.classList.add("is-hidden");
+      navEl.innerHTML = "";
+      return;
+    }
+    navEl.classList.remove("is-hidden");
+    const explore = isExploreMode();
+    const lensLabel =
+      state.lens === "structure"
+        ? "Structure"
+        : state.lens === "files"
+          ? "Files"
+          : "Flow";
+
+    let curIdx = -1;
+    let total = 0;
+    let looked = false;
+    if (state.lens === "files") {
+      const files = filterFiles();
+      total = files.length;
+      curIdx = files.findIndex((f) => f.path === state.selectedFile);
+      looked =
+        !explore && state.selectedFile && isFileLooked(state.selectedFile);
+    } else if (activeModel && Array.isArray(activeModel.reviewableIds)) {
+      const ids = activeModel.reviewableIds;
+      total = ids.length;
+      const selId = state.selectedNodeId[state.lens];
+      curIdx = ids.indexOf(selId);
+      looked = !explore && selId && isNodeLooked(selId);
+    }
+
+    const posLabel =
+      total > 0 && curIdx >= 0 ? `${curIdx + 1}/${total}` : `0/${total}`;
+    const prevDisabled = curIdx <= 0 ? "disabled" : "";
+    const nextDisabled = curIdx < 0 || curIdx >= total - 1 ? "disabled" : "";
+
+    navEl.innerHTML = `
+      <button type="button" class="mbn-btn mbn-drawer-btn ${state.showLeftRail ? "is-on" : ""}" data-mobile-nav="drawer" aria-pressed="${state.showLeftRail}">
+        <span>☰</span><span>${lensLabel} (${total})</span>
+      </button>
+      <div class="mbn-stepper">
+        <button type="button" class="mbn-btn" data-mobile-nav="prev" ${prevDisabled} aria-label="Previous in execution order">← Prev</button>
+        <span class="mbn-pos">${posLabel}</span>
+        <button type="button" class="mbn-btn" data-mobile-nav="next" ${nextDisabled} aria-label="Next in execution order">Next →</button>
+      </div>
+      ${
+        explore
+          ? ""
+          : `<button type="button" class="mbn-btn mbn-looked-btn ${looked ? "is-looked" : ""}" data-mobile-nav="looked" aria-pressed="${looked}">${looked ? "✓ Looked" : "✓"}</button>`
+      }
+    `;
+  }
+
   function renderAll() {
     const flowModel = buildLensModel("flow");
     const structModel = buildLensModel("structure");
@@ -8881,13 +9127,17 @@
 
     const readerPane = document.getElementById("reader-pane");
     const graphStage = document.getElementById("graph-stage");
+    const classicStage = document.getElementById("classic-stage");
     const rulerEl = document.getElementById("diff-overview-ruler");
     const isGraph = state.displayMode === "graph";
-    readerPane.classList.toggle("is-hidden", isGraph);
+    const isClassic = state.displayMode === "classic";
+    readerPane.classList.toggle("is-hidden", isGraph || isClassic);
     graphStage.classList.toggle("is-hidden", !isGraph);
-    if (isGraph && rulerEl) rulerEl.classList.add("is-hidden");
+    if (classicStage) classicStage.classList.toggle("is-hidden", !isClassic);
+    if ((isGraph || isClassic) && rulerEl) rulerEl.classList.add("is-hidden");
     if (
       isGraph ||
+      isClassic ||
       !state.autoHideTopBar ||
       (readerPane && readerPane.scrollTop <= 16)
     ) {
@@ -8898,6 +9148,8 @@
       const gModel =
         activeGraphLens() === "structure" ? structModel : flowModel;
       renderGraphCanvas(gModel);
+    } else if (isClassic) {
+      renderClassicStage();
     } else {
       renderReaderPane(activeModel);
     }
@@ -8905,6 +9157,7 @@
     renderCmdkModal();
     renderCommentsModal();
     renderSettingsModal();
+    renderMobileBottomNav(activeModel);
 
     window.__UHDIFF_ACTIVE_MODEL = activeModel;
     window.__UHDIFF_MODELS = { flow: flowModel, structure: structModel };
@@ -9478,13 +9731,105 @@
       return;
     }
 
+    if (target.id === "mobile-rail-backdrop") {
+      state.showLeftRail = false;
+      renderFocusRail(window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow"));
+      renderMobileBottomNav(
+        window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow"),
+      );
+      const railBtn = document.getElementById("rail-toggle-btn");
+      if (railBtn) {
+        railBtn.classList.remove("is-on");
+        railBtn.setAttribute("aria-pressed", "false");
+      }
+      return;
+    }
+
+    const mobileNavBtn = target.closest("[data-mobile-nav]");
+    if (mobileNavBtn) {
+      const act = mobileNavBtn.dataset.mobileNav;
+      const activeModel =
+        window.__UHDIFF_ACTIVE_MODEL ||
+        buildLensModel(state.lens === "structure" ? "structure" : "flow");
+      if (act === "drawer") {
+        state.showLeftRail = !state.showLeftRail;
+        renderFocusRail(activeModel);
+        renderMobileBottomNav(activeModel);
+        const railBtn = document.getElementById("rail-toggle-btn");
+        if (railBtn) {
+          railBtn.classList.toggle("is-on", state.showLeftRail);
+          railBtn.setAttribute("aria-pressed", String(state.showLeftRail));
+        }
+        return;
+      }
+      if (act === "prev" || act === "next") {
+        const delta = act === "next" ? 1 : -1;
+        if (state.lens === "files") {
+          const files = filterFiles();
+          const idx = files.findIndex((f) => f.path === state.selectedFile);
+          const next = files[idx + delta];
+          if (next) {
+            state.selectedFile = next.path;
+            state.selectedFileSymbolId = null;
+            state.openPeeks.clear();
+            renderAll();
+          }
+        } else {
+          const ids = (activeModel && activeModel.reviewableIds) || [];
+          const selId = state.selectedNodeId[state.lens];
+          const idx = ids.indexOf(selId);
+          const nextId = ids[idx + delta];
+          if (nextId) {
+            selectNodeFast(nextId);
+            renderMobileBottomNav(activeModel);
+          }
+        }
+        return;
+      }
+      if (act === "looked") {
+        if (state.lens === "files" && state.selectedFile) {
+          toggleFileLooked(state.selectedFile);
+        } else {
+          const selId = state.selectedNodeId[state.lens];
+          if (selId) toggleNodeLooked(selId);
+        }
+        renderAll();
+        return;
+      }
+    }
+
+    const classicToggle = target.closest("[data-classic-toggle-file]");
+    if (classicToggle) {
+      const fp = classicToggle.dataset.classicToggleFile;
+      if (state.classicCollapsed.has(fp)) state.classicCollapsed.delete(fp);
+      else state.classicCollapsed.add(fp);
+      renderReaderOnly(true);
+      return;
+    }
+
+    if (target.closest("[data-classic-expand-all]")) {
+      state.classicCollapsed.clear();
+      renderReaderOnly(true);
+      return;
+    }
+
+    if (target.closest("[data-classic-collapse-all]")) {
+      for (const f of filterFiles()) state.classicCollapsed.add(f.path);
+      renderReaderOnly(true);
+      return;
+    }
+
     const selNode = target.closest("[data-select-node]");
     if (selNode) {
       const nid = selNode.dataset.selectNode;
       const flatIdxAttr = selNode.dataset.flatIdx;
+      if (isMobileViewport()) state.showLeftRail = false;
       selectNodeFast(nid, {
         flatIdx: flatIdxAttr !== undefined ? Number(flatIdxAttr) : undefined,
       });
+      if (isMobileViewport()) {
+        renderFocusRail(window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow"));
+      }
       return;
     }
 
@@ -9557,6 +9902,20 @@
       const fp = selFile.dataset.selectFile;
       state.selectedFile = fp;
       state.selectedFileSymbolId = null;
+      if (isMobileViewport()) {
+        state.showLeftRail = false;
+        renderFocusRail(window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow"));
+      }
+      if (state.displayMode === "classic") {
+        state.classicCollapsed.delete(fp);
+        updateFileRailSelectionInPlace(fp, null);
+        renderClassicStage();
+        const card = document.querySelector(
+          `#classic-stage [data-classic-file="${CSS.escape(fp)}"]`,
+        );
+        if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
+        return;
+      }
       state.openPeeks.clear();
       updateFileRailSelectionInPlace(fp, null);
       renderReaderOnly(false);
@@ -10569,21 +10928,23 @@
   // ===== Auto-Hide Top Bar Scroll & Reveal Listeners =====
   (function initAutoHideTopBar() {
     const reader = document.getElementById("reader-pane");
+    const classic = document.getElementById("classic-stage");
     const revealZone = document.getElementById("topbar-reveal-zone");
-    if (reader) {
-      let lastTop = reader.scrollTop || 0;
+    const attachAutoHideScroll = (scroller, syncDiffNav) => {
+      if (!scroller) return;
+      let lastTop = scroller.scrollTop || 0;
       let downAccum = 0;
       let upAccum = 0;
       let rafId = 0;
 
-      reader.addEventListener(
+      scroller.addEventListener(
         "scroll",
         () => {
-          scheduleDiffNavScrollSync();
+          if (syncDiffNav) scheduleDiffNavScrollSync();
           if (rafId) return;
           rafId = requestAnimationFrame(() => {
             rafId = 0;
-            const curTop = reader.scrollTop || 0;
+            const curTop = scroller.scrollTop || 0;
             if (Date.now() < _topBarToggleLockUntil) {
               lastTop = curTop;
               return;
@@ -10607,14 +10968,14 @@
             if (delta > 0) {
               upAccum = 0;
               downAccum += delta;
-              if (curTop > 40 && downAccum >= 18) {
+              if (curTop > 28 && downAccum >= 18) {
                 setTopBarCollapsed(true);
                 downAccum = 0;
               }
             } else if (delta < 0) {
               downAccum = 0;
               upAccum += -delta;
-              if (upAccum >= 32) {
+              if (upAccum >= 24) {
                 setTopBarCollapsed(false);
                 upAccum = 0;
               }
@@ -10623,7 +10984,9 @@
         },
         { passive: true },
       );
-    }
+    };
+    attachAutoHideScroll(reader, true);
+    attachAutoHideScroll(classic, false);
     if (revealZone) {
       revealZone.addEventListener("mouseenter", () =>
         setTopBarCollapsed(false),
@@ -10634,6 +10997,40 @@
       passive: true,
     });
   })();
+
+  document.addEventListener("change", (ev) => {
+    const target = ev.target;
+    if (!target || typeof target.matches !== "function") return;
+    if (target.matches("[data-classic-viewed]")) {
+      const fp = target.dataset.classicViewed;
+      const wantViewed = Boolean(target.checked);
+      if (isFileLooked(fp) !== wantViewed) {
+        toggleFileLooked(fp);
+      }
+      if (wantViewed) state.classicCollapsed.add(fp);
+      else state.classicCollapsed.delete(fp);
+      renderFocusRail(window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow"));
+      renderReaderOnly(true);
+      updateTopBarProgress(
+        window.__UHDIFF_ACTIVE_MODEL || buildLensModel("flow"),
+      );
+    }
+  });
+
+  document.addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!target || target.id !== "classic-filter-input") return;
+    const caret = target.selectionStart;
+    state.classicFilter = target.value || "";
+    renderClassicStage();
+    const nextInp = document.getElementById("classic-filter-input");
+    if (nextInp) {
+      nextInp.focus();
+      if (typeof caret === "number") {
+        nextInp.setSelectionRange(caret, caret);
+      }
+    }
+  });
 
   window.__UHDIFF_APP = {
     state,

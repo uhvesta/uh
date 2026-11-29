@@ -41,6 +41,10 @@ pub type LanguageProvider = Arc<dyn Fn(&str) -> Option<tree_sitter::Language> + 
 
 /// CLI arguments for `uhdiff review`.
 #[derive(Debug, Clone, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent clap CLI boolean flags"
+)]
 pub struct ReviewArgs {
     /// Repository directory, GitHub PR URL (`https://github.com/owner/repo/pull/123`),
     /// or GitHub commit URL (`https://github.com/owner/repo/commit/<sha>`).
@@ -80,6 +84,9 @@ pub struct ReviewArgs {
     /// Enable opt-in scoped structural AST diff highlighting by default in the review UI.
     #[arg(long)]
     pub ast_diff: bool,
+    /// Open in classic flat file-order PR diff mode with inline definition peeks.
+    #[arg(long)]
+    pub classic: bool,
 }
 
 /// CLI arguments for `uhdiff explore` (and `uhdiff view`).
@@ -160,6 +167,9 @@ where
 
     if args.ast_diff {
         cfg.ui.ast_diff = Some(true);
+    }
+    if args.classic {
+        cfg.ui.classic = Some(true);
     }
 
     let global_cfg = config::load_config(&resolved_settings_path).unwrap_or_default();
@@ -1355,6 +1365,7 @@ def helper(val):
             set_default_gh_account: Some("bob".to_owned()),
             settings_path: Some(settings_file),
             ast_diff: false,
+            classic: false,
         };
         let mut json_buf = Vec::new();
         run_review(&review_args, &registry, &mut json_buf).expect("run_review --json");

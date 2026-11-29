@@ -572,24 +572,43 @@ pub(crate) fn select_gh_account<'sel>(
         .or_else(|| accounts.first().map(|acc| acc.login.as_str()))
 }
 
-/// Resolves an auth token for `(host, login)` via `gh auth token`.
+/// Resolves an auth token for `(host, login)` via `gh auth token`, falling back
+/// to standard `gh` environment variables (`GH_TOKEN` / `GITHUB_TOKEN` /
+/// `GH_ENTERPRISE_TOKEN`) when `gh` is authenticated via an env token (e.g. CI).
 pub(crate) fn resolve_gh_token(host: &str, login: &str) -> io::Result<String> {
     let output = Command::new("gh")
         .args(["auth", "token", "--hostname", host, "--user", login])
         .output()?;
+    if output.status.success() {
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    if let Some(env_token) = env_gh_token(host) {
+        return Ok(env_token);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
             "gh auth token for '{login}' on '{host}' failed: {stderr}"
         )));
     }
-    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if token.is_empty() {
-        return Err(io::Error::other(format!(
-            "gh auth token returned an empty token for '{login}' on '{host}'"
-        )));
-    }
-    Ok(token)
+    Err(io::Error::other(format!(
+        "gh auth token returned an empty token for '{login}' on '{host}'"
+    )))
+}
+
+fn env_gh_token(host: &str) -> Option<String> {
+    let vars: &[&str] = if host == "github.com" {
+        &["GH_TOKEN", "GITHUB_TOKEN"]
+    } else {
+        &["GH_ENTERPRISE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+    };
+    vars.iter()
+        .find_map(|key| env::var(key).ok())
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
 }
 
 /// Runs a `gh` command optionally pinned to a specific account token without mutating global config.

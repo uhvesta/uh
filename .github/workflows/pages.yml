@@ -38,6 +38,8 @@ jobs:
       - name: Build uh CLI
         run: bazel build -c opt //:uh
       - name: Generate static interactive HTML demos
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p _site
           cp docs/demo/index.html _site/index.html
@@ -45,6 +47,9 @@ jobs:
           "${bin}" review . 437cec2^..437cec2 --dump-html _site/pr1.html
           "${bin}" review . 1237ec6^..1237ec6 --ast-diff --dump-html _site/pr2.html
           "${bin}" review . b8a237c^..b8a237c --dump-html _site/pr3.html
+          "${bin}" review https://github.com/bazelbuild/bazel/pull/32604 --dump-html _site/bazel-32604.html
+          "${bin}" review https://github.com/tokio-rs/tokio/pull/8819 --dump-html _site/tokio-8819.html
+          "${bin}" review https://github.com/caddyserver/caddy/pull/8400 --dump-html _site/caddy-8400.html
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

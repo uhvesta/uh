@@ -65,6 +65,14 @@
         border-color: var(--accent);
         color: var(--accent);
       }
+      .section-title {
+        margin: 32px 0 14px;
+        font-size: 0.95rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
+      }
       .grid {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
@@ -149,6 +157,47 @@
         </div>
       </header>
 
+      <h2 class="section-title">Real-world open-source PRs</h2>
+      <section class="grid">
+        <a class="card" href="./bazel-32604.html">
+          <div>
+            <span class="tag">Java &middot; Apache-2.0 &middot; 31 files</span>
+            <h2>bazelbuild/bazel #32604</h2>
+            <p>
+              <code>ensureInputsPresent</code> input chunking across a large
+              Java monorepo (+708 / -235) with call-graph flow, structure, and
+              inline peeks.
+            </p>
+          </div>
+          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
+        </a>
+
+        <a class="card" href="./tokio-8819.html">
+          <div>
+            <span class="tag">Rust &middot; MIT &middot; 5 files</span>
+            <h2>tokio-rs/tokio #8819</h2>
+            <p>
+              Preserve <code>Waker::clone()</code> vtable across
+              <code>block_on</code> and <code>JoinSet</code> (+144 / -85).
+            </p>
+          </div>
+          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
+        </a>
+
+        <a class="card" href="./caddy-8400.html">
+          <div>
+            <span class="tag">Go &middot; Apache-2.0 &middot; 4 files</span>
+            <h2>caddyserver/caddy #8400</h2>
+            <p>
+              Fix handler read deadline interaction with
+              <code>read_body</code> (+81 / -2).
+            </p>
+          </div>
+          <div class="meta"><strong>Open interactive review &rarr;</strong></div>
+        </a>
+      </section>
+
+      <h2 class="section-title">11-language showcase PRs</h2>
       <section class="grid">
         <a class="card" href="./pr1.html">
           <div>

@@ -10969,7 +10969,7 @@
             if (delta > 0) {
               upAccum = 0;
               downAccum += delta;
-              if (curTop > 28 && downAccum >= 18) {
+              if (curTop > 48 && downAccum >= 36) {
                 setTopBarCollapsed(true);
                 downAccum = 0;
               }

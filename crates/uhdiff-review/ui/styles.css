@@ -4595,12 +4595,26 @@ html[data-theme="dark"] .tok-fn {
     padding: 14px 14px 18px;
   }
 
-  /* iOS-style scroll collapse: keep the very top row pinned, hide secondary
-     tab/toolbar rows on scroll-down and reveal them smoothly on scroll-up. */
+  /* iOS-style smooth scroll collapse: keep the very top row pinned, smoothly
+     collapse secondary tab/toolbar rows on scroll-down and reveal on scroll-up. */
+  .top-center,
+  .code-header,
+  .classic-toolbar,
+  .classic-peek-banner {
+    max-height: 220px;
+    opacity: 1;
+    transition:
+      max-height 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.18s ease,
+      padding 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+      margin 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .app-shell.is-topbar-collapsed .top-bar {
     height: auto !important;
     min-height: 40px !important;
     padding: 6px 8px !important;
+    gap: 0 5px !important;
     opacity: 1 !important;
     border-bottom-width: 1px !important;
     pointer-events: auto !important;
@@ -4611,7 +4625,17 @@ html[data-theme="dark"] .tok-fn {
   .app-shell.is-topbar-collapsed .code-header,
   .app-shell.is-topbar-collapsed .classic-toolbar,
   .app-shell.is-topbar-collapsed .classic-peek-banner {
-    display: none !important;
+    max-height: 0 !important;
+    min-height: 0 !important;
+    opacity: 0 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    margin-top: 0 !important;
+    margin-bottom: 0 !important;
+    border-top-width: 0 !important;
+    border-bottom-width: 0 !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
   }
 
   .cmdk-card,

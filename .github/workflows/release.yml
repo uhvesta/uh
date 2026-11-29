@@ -51,7 +51,7 @@ jobs:
             PUBLISH="true"
           elif [[ "${EVENT_NAME}" == "push" ]]; then
             CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
-            if [[ -n "${CHANGED}" ]] && ! echo "${CHANGED}" | grep -qvE '^(README\.md|docs/|examples/README\.md)'; then
+            if [[ -n "${CHANGED}" ]] && ! echo "${CHANGED}" | grep -qvE '^(README\.md|docs/|examples/README\.md|mkdocs\.yml|\.gitignore|\.github/dependabot\.yml|\.github/workflows/docs\.yml)$|^docs/'; then
               echo "Docs-only push to main; skipping automated release."
               echo "skip=true" >> "${GITHUB_OUTPUT}"
               echo "publish=false" >> "${GITHUB_OUTPUT}"

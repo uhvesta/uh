@@ -1,0 +1,87 @@
+site_name: uh
+site_description: Code review in call-graph order. Static call and type graphs from tree-sitter, no build required.
+site_url: https://uh.uhvesta.com/docs/
+repo_url: https://github.com/uhvesta/uh
+repo_name: uhvesta/uh
+edit_uri: edit/main/docs/
+copyright: MIT License
+
+docs_dir: docs
+exclude_docs: |
+  demo/
+  requirements.txt
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+nav:
+  - Home: index.md
+  - Install: install.md
+  - Examples: examples.md
+  - Guides:
+      - Review a change: review.md
+      - Read the web UI: web-ui.md
+      - Review queue: queue.md
+      - Explore a codebase: explore.md
+      - Script the graphs: graph.md
+      - Agent skills: agent-skills.md
+  - Reference:
+      - CLI: reference/cli.md
+      - Configuration: configuration.md
+      - Languages: languages.md
+  - Development: development.md

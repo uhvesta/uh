@@ -39,6 +39,22 @@ public struct CheckoutSession {
     }
 }
 
+public extension CheckoutSession {
+    func canRetry(nowEpoch: Int64, maxAttempts: Int = 3) -> Bool {
+        if status == .settled || status == .authorized {
+            return false
+        }
+        if attemptCount >= maxAttempts {
+            return false
+        }
+        let expiresAt = createdAtEpoch + ttlSeconds
+        if nowEpoch >= expiresAt {
+            return false
+        }
+        return amountCents > 0
+    }
+}
+
 public final class SessionManager {
     private var sessions: [String: CheckoutSession] = [:]
 
@@ -60,6 +76,33 @@ public final class SessionManager {
         )
         sessions[sessionId] = session
         return session
+    }
+
+    public func recordAttempt(sessionId: String, nowEpoch: Int64, succeeded: Bool) -> SessionStatus {
+        guard var session = sessions[sessionId] else {
+            return .failed
+        }
+        if !session.canRetry(nowEpoch: nowEpoch) {
+            session.status = .expired
+            sessions[sessionId] = session
+            return session.status
+        }
+        session.attemptCount += 1
+        session.status = succeeded ? .authorized : .failed
+        sessions[sessionId] = session
+        return session.status
+    }
+
+    public func markExpiredSessions(nowEpoch: Int64) -> Int {
+        var expiredCount = 0
+        for (id, var session) in sessions {
+            if session.status == .pending && nowEpoch >= (session.createdAtEpoch + session.ttlSeconds) {
+                session.status = .expired
+                sessions[id] = session
+                expiredCount += 1
+            }
+        }
+        return expiredCount
     }
 
     public func isExpired(sessionId: String, nowEpoch: Int64) -> Bool {

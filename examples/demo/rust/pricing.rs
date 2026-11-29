@@ -1,5 +1,8 @@
 use crate::pipeline::OrderItem;
 
+const CROSS_BORDER_UPLIFT_BPS: i64 = 125;
+const MIN_CROSS_BORDER_SURCHARGE_CENTS: i64 = 50;
+
 pub fn compute_subtotal(items: &[OrderItem]) -> i64 {
     items
         .iter()
@@ -34,11 +37,12 @@ pub fn compute_surcharge(amount_cents: i64, fee_bps: u32, cross_border: bool) ->
         return 0;
     }
     let base_fee = (amount_cents * i64::from(fee_bps)) / 10_000;
-    if cross_border {
-        base_fee + (amount_cents * 100) / 10_000
-    } else {
-        base_fee
+    if !cross_border {
+        return base_fee;
     }
+    let cross_border_fee =
+        ((amount_cents * CROSS_BORDER_UPLIFT_BPS) / 10_000).max(MIN_CROSS_BORDER_SURCHARGE_CENTS);
+    base_fee + cross_border_fee
 }
 
 pub fn estimate_fx_spread(amount_cents: i64, spread_bps: u32) -> i64 {

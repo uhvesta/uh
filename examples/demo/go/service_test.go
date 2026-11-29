@@ -40,3 +40,37 @@ func TestExecuteTransfer(t *testing.T) {
 		t.Fatalf("want 3 audited entries, got %d", audit.EntryCount())
 	}
 }
+
+func TestRejectSelfTransfer(t *testing.T) {
+	svc := NewTransferService(NewMemoryLedger())
+	_, err := svc.ExecuteTransfer(TransferRequest{
+		FromAccount: "acct_1001",
+		ToAccount:   "acct_1001",
+		AmountCents: 500,
+		Currency:    "USD",
+		Reference:   "ref_self",
+	})
+	if err == nil {
+		t.Fatalf("expected self-transfer to be rejected")
+	}
+}
+
+func TestExecuteBatchTransfers(t *testing.T) {
+	store := NewMemoryLedger()
+	audit := NewAuditMiddleware(store)
+	svc := NewTransferService(audit)
+
+	summary, err := svc.ExecuteBatchTransfers([]TransferRequest{
+		{FromAccount: "acct_1001", ToAccount: "acct_2002", AmountCents: 4000, Currency: "USD", Reference: "b1"},
+		{FromAccount: "acct_1001", ToAccount: "acct_3003", AmountCents: 6000, Currency: "USD", Reference: "b2"},
+	})
+	if err != nil {
+		t.Fatalf("batch transfer failed: %v", err)
+	}
+	if summary.Completed != 2 || summary.TotalSent != 10000 {
+		t.Fatalf("unexpected batch summary: %+v", summary)
+	}
+	if store.Balance("acct_platform_fees") != 50 {
+		t.Fatalf("expected 50 cents total fees, got %d", store.Balance("acct_platform_fees"))
+	}
+}

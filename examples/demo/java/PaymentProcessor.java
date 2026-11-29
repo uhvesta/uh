@@ -5,6 +5,7 @@ import java.util.Map;
 
 public class PaymentProcessor {
     private final SettlementChannel channel;
+    private final Map<String, Long> authorizedByOrder = new HashMap<>();
     private final Map<String, Long> capturedByOrder = new HashMap<>();
 
     public PaymentProcessor(SettlementChannel channel) {
@@ -26,12 +27,21 @@ public class PaymentProcessor {
         }
     }
 
-    public String charge(String orderId, String merchantId, long amountCents, String currency) {
+    public long authorizeOnly(String orderId, String merchantId, long amountCents, String currency) {
         validateRequest(orderId, merchantId, amountCents, currency);
-        if (capturedByOrder.containsKey(orderId)) {
-            throw new IllegalStateException("Duplicate order charge: " + orderId);
+        if (authorizedByOrder.containsKey(orderId) || capturedByOrder.containsKey(orderId)) {
+            throw new IllegalStateException("Order already authorized: " + orderId);
         }
         long authCode = channel.authorize(merchantId, amountCents, currency);
+        authorizedByOrder.put(orderId, authCode);
+        return authCode;
+    }
+
+    public String captureAuthorized(String orderId, long amountCents, String currency) {
+        Long authCode = authorizedByOrder.remove(orderId);
+        if (authCode == null) {
+            throw new IllegalStateException("No pending authorization for order: " + orderId);
+        }
         boolean captured = channel.capture(authCode, amountCents);
         if (!captured) {
             throw new IllegalStateException("Capture failed for authCode=" + authCode);
@@ -73,5 +83,24 @@ public class PaymentProcessor {
 
     public int capturedCount() {
         return capturedByOrder.size();
+    }
+
+    public int pendingAuthCount() {
+        return authorizedByOrder.size();
+    }
+
+    // Reordered to bottom of class AND edited (2 lines changed inside body).
+    public String charge(String orderId, String merchantId, long amountCents, String currency) {
+        validateRequest(orderId, merchantId, amountCents, currency);
+        if (capturedByOrder.containsKey(orderId) || authorizedByOrder.containsKey(orderId)) {
+            throw new IllegalStateException("Duplicate order charge: " + orderId);
+        }
+        long authCode = channel.authorize(merchantId, amountCents, currency);
+        boolean captured = channel.capture(authCode, amountCents);
+        if (!captured) {
+            throw new IllegalStateException("Capture failed for order=" + orderId + " authCode=" + authCode);
+        }
+        capturedByOrder.put(orderId, authCode);
+        return buildReceipt(orderId, authCode, amountCents, currency, "CAPTURED");
     }
 }

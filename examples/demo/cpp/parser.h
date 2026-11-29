@@ -15,12 +15,19 @@ struct ParsedPacket {
     bool valid = false;
 };
 
+struct BatchParseStats {
+    size_t total_frames = 0;
+    size_t valid_frames = 0;
+    uint64_t total_amount_cents = 0;
+};
+
 class PacketParser {
   public:
     explicit PacketParser(uint16_t expected_protocol);
 
     bool validate_header(const std::vector<uint8_t>& bytes) const;
     ParsedPacket parse(const std::vector<uint8_t>& bytes) const;
+    BatchParseStats parse_batch(const std::vector<std::vector<uint8_t>>& frames) const;
     std::string decode_payload(const std::vector<uint8_t>& bytes, size_t offset) const;
 
   private:

@@ -1,0 +1,104 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty for a dry-run artifact build."
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  release:
+    name: Cross-compile & Release (Hermetic LLVM)
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || (github.event.pull_request.merged == true && (contains(github.event.pull_request.labels.*.name, 'release') || contains(github.event.pull_request.labels.*.name, 'release:patch') || contains(github.event.pull_request.labels.*.name, 'release:minor') || contains(github.event.pull_request.labels.*.name, 'release:major')))
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && 'main' || github.ref }}
+          fetch-depth: 0
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: release-linux-amd64
+          repository-cache: true
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            LATEST="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            LATEST="${LATEST:-v0.0.0}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+            if echo "${PR_LABELS}" | grep -q '"release:major"'; then
+              MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
+            elif echo "${PR_LABELS}" | grep -q '"release:minor"'; then
+              MINOR=$((MINOR + 1)); PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
+            TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            PUBLISH="true"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+            PUBLISH="true"
+          else
+            TAG="v0.0.0-${GITHUB_SHA::7}"
+            PUBLISH="false"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+      - name: Run full CI tests & default lints
+        run: bazel test //...
+      - name: Check formatting across all languages
+        run: bazel run //:format.check
+      - name: Build multi-platform release binaries
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bazel build -c opt //release:dist
+          mkdir -p dist
+          for platform in linux_amd64 linux_arm64 darwin_arm64; do
+            cp "bazel-bin/release/uh-${platform}.tar.gz" "dist/uh-${TAG}-${platform}.tar.gz"
+          done
+          (cd dist && sha256sum uh-*.tar.gz > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uh-${{ steps.version.outputs.tag }}
+          path: |
+            dist/uh-*.tar.gz
+            dist/SHA256SUMS
+      - name: Publish GitHub Release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "${TAG}" \
+            dist/uh-*.tar.gz \
+            dist/SHA256SUMS \
+            --target "$(git rev-parse HEAD)" \
+            --title "uh ${TAG}" \
+            --generate-notes

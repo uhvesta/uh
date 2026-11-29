@@ -1,0 +1,20 @@
+load("@buildifier_prebuilt//:rules.bzl", "buildifier", "buildifier_test")
+
+exports_files(["linters.bzl"])
+
+# Run `bazel run //tools/lint:buildifier_fix` to format + auto-fix Starlark lints,
+# or `bazel test //tools/lint:buildifier_check` to verify all BUILD/.bzl/MODULE files.
+buildifier(
+    name = "buildifier_fix",
+    lint_mode = "fix",
+    mode = "fix",
+    visibility = ["//visibility:public"],
+)
+
+buildifier_test(
+    name = "buildifier_check",
+    lint_mode = "warn",
+    mode = "check",
+    no_sandbox = True,
+    workspace = "//:MODULE.bazel",
+)

@@ -1,0 +1,54 @@
+# Target platforms for hermetic cross-compilation via @llvm and @rust_toolchains.
+# Select one with `--config=<name>` (see .bazelrc) or `--platforms=//bazel/platforms:<name>`.
+#
+# darwin_<arch>: macOS binaries linked against the hermetic @llvm macOS SDK.
+# linux_<arch>: "mostly static" Linux binaries dynamically linked against glibc
+#   2.35 version stubs (Ubuntu 22.04+, Debian 12+); libc++ and Rust std are
+#   linked statically.
+# linux_<arch>_musl: fully static musl binaries that run on any Linux.
+#
+# PIE is off on Linux because Rust links musl targets with -no-pie.
+
+package(default_visibility = ["//visibility:public"])
+
+[
+    platform(
+        name = "darwin_{}".format(arch),
+        constraint_values = [
+            "@llvm//constraints/cxxstdlib:libcxx",
+            "@platforms//cpu:{}".format(cpu),
+            "@platforms//os:macos",
+        ],
+    )
+    for arch, cpu in [
+        ("arm64", "aarch64"),
+        ("amd64", "x86_64"),
+    ]
+]
+
+[
+    platform(
+        name = "linux_{}{}".format(arch, suffix),
+        constraint_values = [
+            "@llvm//constraints/cxxstdlib:libcxx",
+            "@llvm//constraints/libc:{}".format(libc),
+            "@llvm//constraints/pie:off",
+            "@platforms//cpu:{}".format(cpu),
+            "@platforms//os:linux",
+            "@rules_rs//rs/platforms/constraints:{}".format(rs_libc),
+        ],
+    )
+    for arch, cpu in [
+        ("arm64", "aarch64"),
+        ("amd64", "x86_64"),
+    ]
+    for suffix, libc, rs_libc in [
+        ("", "gnu.2.35", "glibc"),
+        ("_musl", "musl", "musl"),
+    ]
+]
+
+exports_files(
+    ["host.bzl"],
+    visibility = ["//tools:__pkg__"],
+)

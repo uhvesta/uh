@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test-and-lint:
+    name: Test & Lint (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ci-linux-amd64
+          repository-cache: true
+      - name: Run tests & default lints (Clippy + rustfmt + buildifier)
+        run: bazel test //...
+      - name: Check formatting across all languages
+        run: bazel run //:format.check

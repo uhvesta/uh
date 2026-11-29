@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""bq: one bazel at a time, in this checkout only; requests that arrive while it runs share the next run.
+
+    tools/bq/bq [--build] [--opt] [--copy DEST] <targets...> [-- <extra bazel flags>]
+    tools/bq/bq --run [--opt] <target> [-- <extra bazel flags> [-- <program args>]]
+
+Runs `bazel test` (or `bazel build` with --build) with --keep_going, from the
+uhdiff checkout root. If nothing is running, your request runs now. If bazel is
+busy, your request is queued; when the current run ends, everything queued with
+the same command and flags runs as one bazel invocation. You get back your own
+targets' lines and the full log path.
+
+Merging: every queued request with the same flags (same -c mode, same extra
+flags) becomes ONE bazel invocation over the union of their targets. A build of
+X queued with a test of Y runs as `bazel test X Y` (bazel test also builds the
+non-test targets you name). Only differing flags (e.g. --opt vs not, or
+--config=lint) force a separate invocation, because they are different
+configurations. `--run` is always alone.
+
+Exit: a test request passes when the run passed, or every target it named
+exactly shows PASSED. A build request passes when the build succeeded, even if
+someone else's tests in the same run failed (bazel exit 3 or 4).
+
+--opt adds `-c opt` (use it for every timing or A/B binary).
+--copy DEST (with --build) copies the built //crates/uhdiff:uhdiff binary to
+DEST while still holding the lock, so a later run cannot replace bazel-bin first.
+--run runs one target with `bazel run`, alone (never batched).
+Lint: tools/bq/bq --build //... -- --config=lint
+"""
+import fcntl
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+Q = pathlib.Path(os.environ.get("BQ_DIR", ROOT / ".bq"))
+QUEUE, RUNNING, DONE, LOGS = (Q / d for d in ("queue", "running", "done", "logs"))
+BAZEL = (
+    os.environ.get("BQ_BAZEL")
+    or shutil.which("bazel")
+    or shutil.which("bazelisk")
+    or "bazel"
+)
+UHDIFF_BIN = "crates/uhdiff/uh"
+
+
+def parse(argv):
+    cmd, flags, targets, copy, args = "test", ["--keep_going"], [], None, []
+    extra = argv.index("--") if "--" in argv else len(argv)
+    rest = argv[extra + 1 :]
+    if "--" in rest:
+        cut = rest.index("--")
+        rest, args = rest[:cut], rest[cut + 1 :]
+    it = iter(argv[:extra])
+    for arg in it:
+        if arg == "--build":
+            cmd = "build"
+        elif arg == "--run":
+            cmd = "run"
+        elif arg == "--opt":
+            flags.append("-c opt")
+        elif arg == "--copy":
+            copy = str(pathlib.Path(next(it)).resolve())
+        else:
+            targets.append(arg)
+    if not targets or (cmd == "run" and len(targets) != 1) or (copy and cmd != "build"):
+        sys.exit(__doc__)
+    if copy and "//crates/uhdiff:uhdiff" not in targets:
+        targets.append("//crates/uhdiff:uhdiff")  # the binary --copy copies
+    flags = [f for flag in flags for f in flag.split()] + rest
+    if cmd == "run":
+        flags = [f for f in flags if f != "--keep_going"]
+    return cmd, flags, targets, copy, args
+
+
+def copy_binary(dest):
+    """Copy the built binary to dest. Bazel outputs are read-only, so replace, never overwrite in place."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:6]}")
+    shutil.copyfile(ROOT / "bazel-bin" / UHDIFF_BIN, tmp)
+    tmp.chmod(0o755)
+    tmp.replace(dest)  # atomic rename works even when dest is read-only
+
+
+def run_batch(reqs):
+    """Run one bazel invocation for requests sharing a command and flags."""
+    flags = reqs[0]["flags"]
+    cmd = "run" if reqs[0]["cmd"] == "run" else ("test" if any(r["cmd"] == "test" for r in reqs) else "build")
+    targets = sorted({t for r in reqs for t in r["targets"]})
+    log = LOGS / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.log"
+    argv = [BAZEL, cmd, *flags, *targets]
+    if cmd == "run" and reqs[0]["args"]:
+        argv += ["--", *reqs[0]["args"]]
+    print(f"bq: running {len(reqs)} request(s), {len(targets)} target(s) -> {log}", file=sys.stderr)
+    with open(log, "w") as out:
+        out.write("$ " + " ".join(argv) + "\n")
+        out.flush()
+        code = subprocess.call(argv, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
+    for r in reqs:
+        built = code == 0 or (cmd == "test" and code in (3, 4))  # 3: tests failed, 4: no tests
+        result = {"exit": code, "built": built, "log": str(log)}
+        if r.get("copy") and built:
+            try:
+                copy_binary(pathlib.Path(r["copy"]))
+                result["copied"] = r["copy"]
+            except OSError as err:  # one bad destination must not wedge the queue
+                result["copy_error"] = f"{r['copy']}: {err}"
+        (DONE / f"{r['id']}.json").write_text(json.dumps(result))
+        (RUNNING / f"{r['id']}.json").unlink(missing_ok=True)
+
+
+def drain():
+    """Holding the lock: run everything queued, until the queue is empty."""
+    for orphan in RUNNING.glob("*.json"):  # a holder died mid-run
+        orphan.rename(QUEUE / orphan.name)
+    for stale in DONE.glob("*.json"):  # results whose client died before reading them
+        if time.time() - stale.stat().st_mtime > 3600:
+            stale.unlink(missing_ok=True)
+    while True:
+        taken = sorted(QUEUE.glob("*.json"))
+        if not taken:
+            return
+        groups = {}
+        for path in taken:
+            dest = RUNNING / path.name
+            path.rename(dest)
+            req = json.loads(dest.read_text())
+            key = (tuple(req["flags"]),)  # build and test merge; only flags split
+            if req["cmd"] == "run":
+                key += ("run", req["id"])  # runs never share an invocation
+            groups.setdefault(key, []).append(req)
+        for reqs in groups.values():
+            try:
+                run_batch(reqs)
+            except Exception as err:  # never leave requests stuck in running/
+                for r in reqs:
+                    (DONE / f"{r['id']}.json").write_text(json.dumps({"exit": 1, "log": "", "error": repr(err)}))
+                    (RUNNING / f"{r['id']}.json").unlink(missing_ok=True)
+
+
+def report(req, result):
+    if result.get("error"):
+        print(f"bq: internal error: {result['error']}")
+        return 1
+    lines = pathlib.Path(result["log"]).read_text(errors="replace").splitlines()
+    if req["cmd"] == "run":
+        print("\n".join(lines[-200:]))
+    else:
+        mine = [l for l in lines if any(l.startswith(t.rstrip(".").rstrip("/")) for t in req["targets"])]
+        errors = [l for l in lines if l.startswith("ERROR:")]
+        print("\n".join(errors[:20] + mine))
+    if result.get("copied"):
+        print(f"bq: copied uhdiff to {result['copied']}")
+    if result.get("copy_error"):
+        print(f"bq: COPY FAILED {result['copy_error']}")
+        return 1
+    print(f"bq: exit {result['exit']}, log {result['log']}")
+    if result["exit"] == 0:
+        return 0
+    if req["cmd"] == "build":
+        return 0 if result.get("built") else result["exit"] or 1
+    if req["cmd"] == "run":
+        return result["exit"] or 1
+    exact = [t for t in req["targets"] if not t.endswith("...") and ":" in t]
+    passed = {l.split()[0] for l in mine if " PASSED" in l}
+    ok = len(exact) == len(req["targets"]) and all(t in passed for t in exact)
+    return 0 if ok else result["exit"] or 1
+
+
+def main():
+    cmd, flags, targets, copy, args = parse(sys.argv[1:])
+    for d in (QUEUE, RUNNING, DONE, LOGS):
+        d.mkdir(parents=True, exist_ok=True)
+    req = {"id": f"{time.time_ns()}-{uuid.uuid4().hex[:6]}", "cmd": cmd, "flags": flags,
+           "targets": targets, "copy": copy, "args": args}
+    tmp = QUEUE / f".{req['id']}"
+    tmp.write_text(json.dumps(req))
+    tmp.rename(QUEUE / f"{req['id']}.json")
+    done = DONE / f"{req['id']}.json"
+    waiting = False
+    with open(Q / "lock", "w") as lock:
+        while not done.exists():
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if not waiting:
+                    print("bq: bazel is busy; queued for the next batch", file=sys.stderr)
+                    waiting = True
+                time.sleep(0.5)
+                continue
+            try:
+                drain()
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    result = json.loads(done.read_text())
+    done.unlink()
+    sys.exit(report(req, result))
+
+
+if __name__ == "__main__":
+    main()

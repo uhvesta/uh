@@ -1,0 +1,35 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "uhdiff_swift",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/seated-tree:seated_tree",
+        "//crates/uhdiff-hir:uhdiff_hir",
+        "@crates//:tree-sitter",
+        "@crates//:tree-sitter-swift",
+    ],
+)
+
+rust_test(
+    name = "uhdiff_swift_test",
+    crate = ":uhdiff_swift",
+    lint_config = lint_config(),
+)
+
+rust_test(
+    name = "synthetic_swift_test",
+    srcs = ["tests/synthetic_swift.rs"],
+    lint_config = lint_config(),
+    deps = [
+        ":uhdiff_swift",
+        "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-report:uhdiff_report",
+        "//crates/uhdiff-test-harness:uhdiff_test_harness",
+    ],
+)

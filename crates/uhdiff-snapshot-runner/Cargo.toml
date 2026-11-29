@@ -1,0 +1,15 @@
+[package]
+name = "uhdiff-snapshot-runner"
+description = "Custom Bazel test runner for validating uhdiff DAG snapshots and invariants."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+rustc-demangle.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "uhdiff-index"
+description = "Workspace symbol table and lookup indexes for uhdiff."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+uhdiff-hir.workspace = true
+
+[lints]
+workspace = true

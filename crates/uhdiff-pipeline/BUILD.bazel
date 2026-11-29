@@ -1,0 +1,25 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "uhdiff_pipeline",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-index:uhdiff_index",
+        "//crates/uhdiff-mmap:uhdiff_mmap",
+        "//crates/uhdiff-report:uhdiff_report",
+        "//crates/uhdiff-resolve:uhdiff_resolve",
+        "@crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "uhdiff_pipeline_test",
+    crate = ":uhdiff_pipeline",
+    lint_config = lint_config(),
+)

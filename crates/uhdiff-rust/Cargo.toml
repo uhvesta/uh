@@ -1,0 +1,20 @@
+[package]
+name = "uhdiff-rust"
+description = "Rust language support (Tree-sitter grammar and HIR extractor) for uhdiff."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+seated-tree.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+uhdiff-hir.workspace = true
+
+[dev-dependencies]
+uhdiff-report.workspace = true
+uhdiff-test-harness.workspace = true
+
+[lints]
+workspace = true

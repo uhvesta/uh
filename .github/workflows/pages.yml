@@ -1,0 +1,54 @@
+name: Pages
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/uhdiff-review/**"
+      - "docs/demo/**"
+      - "examples/demo/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+concurrency:
+  group: pages
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build-and-deploy:
+    name: Build & Deploy Live Demos
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ci-linux-amd64
+          repository-cache: true
+      - name: Build uh CLI
+        run: bazel build -c opt //:uh
+      - name: Generate static interactive HTML demos
+        run: |
+          mkdir -p _site
+          cp docs/demo/index.html _site/index.html
+          bin="bazel-bin/crates/uhdiff/uh"
+          "${bin}" review . 0773669^..0773669 --dump-html _site/pr1.html
+          "${bin}" review . 6d967c4^..6d967c4 --ast-diff --dump-html _site/pr2.html
+          "${bin}" review . 6ae7c80^..6ae7c80 --dump-html _site/pr3.html
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

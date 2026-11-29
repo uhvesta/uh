@@ -1,0 +1,22 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "uhdiff_snapshot_runner",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:clap",
+        "@crates//:rustc-demangle",
+        "@crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "uhdiff_snapshot_runner_test",
+    crate = ":uhdiff_snapshot_runner",
+    lint_config = lint_config(),
+)

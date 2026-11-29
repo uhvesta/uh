@@ -1,0 +1,169 @@
+# uhdiff
+
+[![CI](https://github.com/uhvesta/uh/actions/workflows/ci.yml/badge.svg)](https://github.com/uhvesta/uh/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust)](https://www.rust-lang.org/)
+[![Bazel](https://img.shields.io/badge/Bazel-Hermetic%20LLVM%20%2B%20Rust-43a047?logo=bazel)](#building-formatting--releasing-bazel)
+[![Languages](https://img.shields.io/badge/Languages-11-2563eb)](#languages)
+[![Zero LSP](https://img.shields.io/badge/Analysis-Zero%20LSP%20%2F%20No%20Build-16a34a)](#why)
+[![Offline Binary](https://img.shields.io/badge/Runtime-Single%20Offline%20Binary-0f172a)](#building-formatting--releasing-bazel)
+
+A code review tool that shows a diff in the order the code runs, instead of in file order. It builds call and type graphs from tree-sitter parses, so it needs no compiler, no language server and no build step. It ships as a single binary (`uh`) with the web UI embedded in it.
+
+![Control Flow reader in dark split view](docs/ui_snapshots/03_diff_flow_reader_dark_split.png)
+
+## Why
+
+Reviewing a big PR as a list of files means rebuilding the call stack in your head. `uhdiff` parses base and head, resolves calls and types in both, and lays the changed code out along the call graph from entrypoints down to leaves.
+
+It takes a git range, the working tree, a patch file, a GitHub PR URL or a GitHub commit URL.
+
+What it gives you:
+- **Control Flow, Structure & Files lenses**: read changes top-down by call graph, by class/struct/schema dependency order, or by directory tree—plus an interactive pan-and-zoom **Graph** canvas with a side diff drawer.
+- **Move detection**: same-file shifts and cross-file moves render with explicit `BASE` / `HEAD` file-and-line provenance instead of noisy walls of green `+` lines.
+- **Scoped AST diffs (`--ast-diff`)**: opt-in structural token-level diffs inside a function scope (ignoring reformatting noise while keeping clickable symbol links).
+- **Inline peeks & draft comments**: click any underlined call or type reference to peek its definition and diff inline (nestable), attach draft comments anywhere, and copy as Markdown or post straight to GitHub.
+- **SCCs, bridges & dynamic dispatch**: mutually recursive functions collapse into one node; unchanged middle hops become collapsible bridge edges; trait/interface/virtual calls show as dashed `possible` edges.
+- **No build required**: runs offline on an unbuilt checkout and marks third-party calls as boundary edges instead of indexing dependencies.
+
+## Try it live (no install) or on real example PRs
+
+Browse three squash-merged PRs spanning all 11 supported languages directly in your browser on **[GitHub Pages](https://uhvesta.github.io/uh/)** (generated with `uh review --dump-html`), or run them locally to compare with GitHub's file-order diff:
+
+| Example PR | Live Demo | Size | What it shows | Local command |
+| :--- | :--- | ---: | :--- | :--- |
+| **[PR #1](https://github.com/uhvesta/uh/pull/1)** · [`0773669`](https://github.com/uhvesta/uh/commit/077366901d0334ef2fc14e7aecca2838fbceaa01) | **[Open live](https://uhvesta.github.io/uh/pr1.html)** | 390 lines | **Adversarial refactor** (C++, Go, Java, Rust, Swift, Zig): cross-file moves, reorders + edits, bridge hops | `uh review https://github.com/uhvesta/uh/pull/1 --open` |
+| **[PR #2](https://github.com/uhvesta/uh/pull/2)** · [`6d967c4`](https://github.com/uhvesta/uh/commit/6d967c4f33d3c152f8aa6e551e69125075444040) | **[Open live](https://uhvesta.github.io/uh/pr2.html)** | 412 lines | **Schema + AST diff** (Proto, Python, TS, C, Starlark): `Transfer` RPC, `RiskPolicy`, TS reformat + logic tweaks | `uh review https://github.com/uhvesta/uh/pull/2 --ast-diff --open` |
+| **[PR #3](https://github.com/uhvesta/uh/pull/3)** · [`6ae7c80`](https://github.com/uhvesta/uh/commit/6ae7c8064294bdffbedd6671ed617cf0bb016382) | **[Open live](https://uhvesta.github.io/uh/pr3.html)** | 286 lines | **Happy-path bugfix + tests** (Rust, Go, Java, TS): currency rounding fix + unit tests | `uh review https://github.com/uhvesta/uh/pull/3 --open` |
+
+See [examples/README.md](examples/README.md) for the full breakdown and local range commands.
+
+## Install
+
+Download a prebuilt single `uh` binary from [GitHub Releases](https://github.com/uhvesta/uh/releases) (`darwin_arm64`, `linux_amd64`, `linux_arm64`), or build from source with Bazel (`bazel build -c opt //:uh`) or Cargo (`cargo build --release`).
+
+```bash
+# Example: macOS Apple Silicon (replace platform with linux_amd64 or linux_arm64 on Linux)
+curl -fsSL https://github.com/uhvesta/uh/releases/latest/download/uh-v0.1.0-darwin_arm64.tar.gz \
+  | tar -xz -C ~/.local/bin
+```
+
+## Using it
+
+### Review
+
+```bash
+# uncommitted changes (or HEAD~1..HEAD if clean)
+uh review --open
+
+# branch / commit range, with opt-in scoped AST diff
+uh review . main...HEAD --ast-diff --open
+
+# GitHub PR or commit URL (uses your logged-in `gh` + local clone cache)
+uh review https://github.com/owner/repo/pull/123 --open
+uh review https://github.com/owner/repo/commit/<sha> --open
+
+# patch file, stdin, or static exports
+git diff main | uh review --diff - --open
+uh review --dump-html review.html
+uh review --json > review.json
+```
+
+### Review Queue
+
+Start a persistent local review home page once with nothing to pass in, then submit PRs, commits, or local branches to it anytime from the CLI, an agent, or the browser (`~/.local/share/uhdiff/queue.json`, decoupled from `uh review` and analysis caches):
+
+```bash
+# start the persistent 2-column Review Home Page once
+uh queue --port 7878 --open
+
+# submit items to it anytime without restarting
+uh queue add https://github.com/owner/repo/pull/123
+uh queue add https://github.com/owner/repo/commit/<sha>
+uh queue add /path/to/repo --target main --title "My draft" --body "Review notes..."
+```
+
+### Explore
+
+Read an unfamiliar codebase's call graph, type graph and file tree with no diff:
+
+```bash
+uh explore --open
+uh explore /path/to/repo --rev v2.0.0 --open
+uh explore https://github.com/owner/repo --open
+```
+
+### Building on the DAG (`uh dag`)
+
+Use `uh dag` and `uh parse` to script or build tools on top of the static graphs:
+
+```bash
+# call + type graphs as compact JSON (cached)
+uh dag --layer both --json --cache /path/to/repo > dag.json
+
+# compact flat binary .uhdm (~5x smaller, zero-copy mmap-friendly)
+uh dag --binary --cache /path/to/repo > dag.uhdm
+
+# diff DAG with selective bridges (e.g. drop BUILD.bazel -> source, keep rust <-> proto)
+uh dag --base main --head HEAD --bridges --bridge-exclude starlark --json .
+uh dag --base main --head HEAD --bridges --bridge-include rust:proto --json .
+
+# filter boundaries and fail CI on unresolved internal calls
+uh dag --layer calls --boundaries third-party --exclude-tests --strict .
+
+# inspect single-file HIR extraction
+uh parse path/to/file.rs
+```
+
+Top-level JSON fields: `nodes` (`id`, `kind`, `file`, `start_line`, `end_line`, `topo_layer`, `changed`, `members`), `edges` (`from`, `to`, `dispatch`, optional `confidence`), `external_boundaries`, `unresolved_internal`, and `stats`.
+
+### Config & Agent Skills
+
+```bash
+uh config set theme dark            # stored in ~/.config/uhdiff/config.toml
+uh config set default_gh_account me
+uh install                          # installs explicit-only skills for Claude, Codex, Antigravity, OpenCode, Copilot
+```
+
+## Languages
+
+| Language | Extensions |
+| :--- | :--- |
+| Rust | `.rs` |
+| Go | `.go` |
+| Java | `.java` |
+| Python | `.py` |
+| TypeScript / JavaScript | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` |
+| C / C++ | `.c` `.h` `.cc` `.cpp` `.cxx` `.hh` `.hpp` `.hxx` |
+| Swift | `.swift` |
+| Zig | `.zig` |
+| Starlark | `.bzl` `.star` `BUILD` `BUILD.bazel` `WORKSPACE` `MODULE.bazel` |
+| Protocol Buffers | `.proto` |
+
+## Building, Formatting & Releasing (Bazel)
+
+Bazel is the primary build, test, lint, format and release system, with hermetic Rust (pinned from `Cargo.toml`) and zero-sysroot LLVM toolchains:
+
+```bash
+# build & test (Clippy + rustfmt + buildifier run automatically; pass --config=nolint to skip)
+bazel build -c opt //:uhdiff
+bazel test //...
+
+# format or check formatting across all languages (Rust, Starlark, JS/CSS/JSON, Python, Shell, YAML)
+bazel run //:format
+bazel run //:format.check
+
+# hermetic UI/UX snapshot tests & PNG regeneration (uses pinned Chromium headless shell)
+bazel test //crates/uhdiff:ui_ux_snapshots_test
+bazel run //crates/uhdiff:ui_ux_snapshots_update
+
+# cross-compile release binaries from Linux or macOS
+bazel build -c opt --config=darwin_arm64 //:uhdiff
+bazel build -c opt --config=darwin_amd64 //:uhdiff
+bazel build -c opt --config=linux_amd64 //:uhdiff
+bazel build -c opt --config=linux_arm64 //:uhdiff
+bazel build -c opt --config=linux_amd64_musl //:uhdiff
+bazel build -c opt --config=linux_arm64_musl //:uhdiff
+```
+
+Cargo (`cargo build --release`, `cargo test --workspace`) is kept working alongside Bazel for IDE / rust-analyzer ergonomics.

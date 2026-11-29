@@ -1,0 +1,83 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+load("@rules_java//java:defs.bzl", "java_library", "java_test")
+load("@rules_proto//proto:defs.bzl", "proto_library")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+proto_library(
+    name = "ledger_proto",
+    srcs = ["//examples/demo/proto:ledger.proto"],
+)
+
+rust_library(
+    name = "pricing_rs",
+    srcs = [
+        "//examples/demo/rust:pipeline.rs",
+        "//examples/demo/rust:pricing.rs",
+    ],
+)
+
+rust_test(
+    name = "pricing_rs_test",
+    srcs = ["//examples/demo/rust:pricing_test.rs"],
+    deps = [":pricing_rs"],
+)
+
+go_library(
+    name = "ledger_go",
+    srcs = [
+        "//examples/demo/go:ledger.go",
+        "//examples/demo/go:service.go",
+    ],
+    importpath = "acmecore.example/ledger",
+)
+
+go_test(
+    name = "ledger_go_test",
+    srcs = ["//examples/demo/go:service_test.go"],
+    embed = [":ledger_go"],
+)
+
+java_library(
+    name = "gateway_java",
+    srcs = [
+        "//examples/demo/java:Gateway.java",
+        "//examples/demo/java:PaymentProcessor.java",
+    ],
+)
+
+java_test(
+    name = "gateway_java_test",
+    srcs = ["//examples/demo/java:PaymentProcessorTest.java"],
+    deps = [":gateway_java"],
+)
+
+py_library(
+    name = "router_py",
+    srcs = [
+        "//examples/demo/python:risk.py",
+        "//examples/demo/python:router.py",
+    ],
+)
+
+py_test(
+    name = "router_py_test",
+    srcs = ["//examples/demo/python:test_router.py"],
+    deps = [":router_py"],
+)
+
+cc_library(
+    name = "wire_cc",
+    srcs = [
+        "//examples/demo/c:checksum.c",
+        "//examples/demo/cpp:parser.cpp",
+        "//examples/demo/cpp:parser_impl.cpp",
+    ],
+    hdrs = [
+        "//examples/demo/c:checksum.h",
+        "//examples/demo/cpp:parser.h",
+    ],
+)

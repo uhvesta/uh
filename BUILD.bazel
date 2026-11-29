@@ -1,0 +1,60 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files([
+    "Cargo.toml",
+    "Cargo.lock",
+    "MODULE.bazel",
+    "clippy.toml",
+    "rustfmt.toml",
+])
+
+alias(
+    name = "format",
+    actual = "//tools/format",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "format.check",
+    actual = "//tools/format:format.check",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "uh",
+    actual = "//crates/uhdiff:uh",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "uhdiff",
+    actual = "//crates/uhdiff:uh",
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "boundary_test",
+    srcs = ["scripts/run_boundary_test.sh"],
+    data = [
+        "scripts/test_boundary.py",
+        "//crates/uhdiff",
+    ],
+    env = {
+        "UHDIFF_BIN": "$(rootpath //crates/uhdiff)",
+        "BOUNDARY_SCRIPT": "$(rootpath scripts/test_boundary.py)",
+    },
+)
+
+sh_binary(
+    name = "bench",
+    srcs = ["scripts/run_bench.sh"],
+    data = [
+        "scripts/bench_profile.py",
+        "//crates/uhdiff",
+    ],
+    env = {
+        "UHDIFF_BIN": "$(rootpath //crates/uhdiff)",
+        "BENCH_SCRIPT": "$(rootpath scripts/bench_profile.py)",
+    },
+)

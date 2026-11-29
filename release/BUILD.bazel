@@ -1,0 +1,38 @@
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
+load("@tar.bzl", "tar")
+
+_RELEASE_PLATFORMS = [
+    "darwin_arm64",
+    "linux_amd64",
+    "linux_arm64",
+]
+
+[
+    (
+        platform_transition_filegroup(
+            name = "uhdiff_" + platform,
+            srcs = ["//crates/uhdiff"],
+            tags = ["manual"],
+            target_platform = "//bazel/platforms:" + platform,
+        ),
+        tar(
+            name = "uhdiff_" + platform + "_tar",
+            srcs = [":uhdiff_" + platform],
+            out = "uh-{}.tar.gz".format(platform),
+            compress = "gzip",
+            mtree = [
+                "uh uid=0 gid=0 mode=0755 time=1672560000 type=file content=$(execpath :uhdiff_{})".format(platform),
+            ],
+            tags = ["manual"],
+            visibility = ["//visibility:public"],
+        ),
+    )
+    for platform in _RELEASE_PLATFORMS
+]
+
+filegroup(
+    name = "dist",
+    srcs = [":uhdiff_{}_tar".format(platform) for platform in _RELEASE_PLATFORMS],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

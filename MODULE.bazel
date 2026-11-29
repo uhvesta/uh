@@ -1,0 +1,131 @@
+module(
+    name = "uhdiff",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_rs", version = "0.2.4")
+bazel_dep(name = "rules_cc", version = "0.2.26")
+bazel_dep(name = "llvm", version = "0.8.18")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "bazel_lib", version = "3.2.2")
+bazel_dep(name = "tar.bzl", version = "0.10.9")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "toml.bzl", version = "0.5.0")
+
+bazel_dep(name = "aspect_rules_lint", version = "2.9.1", dev_dependency = True)
+bazel_dep(name = "buildifier_prebuilt", version = "10.2.0", dev_dependency = True)
+
+bazel_dep(name = "rules_multitool", version = "1.11.1")
+
+# @llvm passes -rtlib=compiler-rt on every link; clang's Darwin driver ignores
+# it (it always links libclang_rt.osx), so every macOS link warned. Keep it for
+# ELF targets only.
+single_version_override(
+    module_name = "llvm",
+    patch_strip = 1,
+    patches = ["//bazel/toolchains/llvm:llvm_no_rtlib_on_macos.patch"],
+)
+
+# Expose rules_rs's patched @rules_rust repository (which already includes the
+# macOS libtool AR fix for cargo_build_script_runner) so all rules, aspects,
+# and crate targets share one @rules_rust repo.
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
+
+# Hermetic LLVM: zero-sysroot C/C++ toolchain for every exec/target pair. It
+# brings its own libc (glibc stubs, musl) and downloads the macOS SDK, so no
+# host compiler, Xcode, or sysroot is used. Rust and Tree-sitter C grammars
+# compile and link through it.
+register_toolchains("@llvm//toolchain:all")
+
+# Rust toolchain derived directly from Cargo.toml ([workspace.package] edition & rust-version).
+rust_from_cargo = use_extension("//tools:rust_toolchain.bzl", "rust_from_cargo")
+use_repo(rust_from_cargo, "rust_toolchains")
+
+# musl first: the glibc toolchains leave libc unconstrained, so they would
+# otherwise also match the musl platforms.
+register_toolchains(
+    "@rust_toolchains//:rust_darwin_amd64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_darwin_amd64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_darwin_arm64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_darwin_arm64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_amd64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_amd64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_arm64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_arm64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:all",
+)
+
+# Third-party Cargo crates resolved directly from Cargo.toml + Cargo.lock via rules_rs.
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    generate_lint_config = True,
+    platform_triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+    ],
+)
+use_repo(crate, "crates")
+
+# Hermetic formatter binaries (Biome for JS/CSS/JSON) used by //tools/format.
+multitool = use_extension("@rules_multitool//multitool:extension.bzl", "multitool")
+multitool.hub(
+    hub_name = "uhdiff_multitool",
+    lockfile = "//tools/format:multitool.lock.json",
+)
+use_repo(multitool, "uhdiff_multitool")
+
+register_toolchains("@uhdiff_multitool//toolchains:all")
+
+# Hermetic Chrome for Testing (`chrome-headless-shell`) for UI/UX snapshot tests.
+# Lazily fetched only when building or running //crates/uhdiff:ui_ux_snapshots_*.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+_CHROME_BUILD_FILE = """
+exports_files(["chrome-headless-shell"], visibility = ["//visibility:public"])
+
+filegroup(
+    name = "files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
+"""
+
+http_archive(
+    name = "chrome_headless_shell_mac_arm64",
+    build_file_content = _CHROME_BUILD_FILE,
+    dev_dependency = True,
+    sha256 = "69320f6869c4defbbdac8b8fa83aef65dc63975e83bbd06899b75dbea5c464b3",
+    strip_prefix = "chrome-headless-shell-mac-arm64",
+    urls = ["https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/mac-arm64/chrome-headless-shell-mac-arm64.zip"],
+)
+
+http_archive(
+    name = "chrome_headless_shell_mac_x64",
+    build_file_content = _CHROME_BUILD_FILE,
+    dev_dependency = True,
+    sha256 = "dc1ac31965cb2ec7794aed8c66127aceea304ae15353cd56fc4b8bde44091548",
+    strip_prefix = "chrome-headless-shell-mac-x64",
+    urls = ["https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/mac-x64/chrome-headless-shell-mac-x64.zip"],
+)
+
+http_archive(
+    name = "chrome_headless_shell_linux64",
+    build_file_content = _CHROME_BUILD_FILE,
+    dev_dependency = True,
+    sha256 = "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b",
+    strip_prefix = "chrome-headless-shell-linux64",
+    urls = ["https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-headless-shell-linux64.zip"],
+)
+
+register_toolchains(
+    "//tools/chrome:all",
+    dev_dependency = True,
+)

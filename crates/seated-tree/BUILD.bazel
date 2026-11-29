@@ -1,0 +1,61 @@
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+string_flag(
+    name = "backend",
+    build_setting_default = "seated",
+)
+
+config_setting(
+    name = "backend_seated",
+    flag_values = {":backend": "seated"},
+)
+
+config_setting(
+    name = "backend_tree_sitter",
+    flag_values = {":backend": "tree-sitter"},
+)
+
+config_setting(
+    name = "backend_runtime_switch",
+    flag_values = {":backend": "runtime-switch"},
+)
+
+rust_library(
+    name = "seated_tree",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = select({
+        ":backend_tree_sitter": ["tree-sitter-only"],
+        ":backend_runtime_switch": [
+            "seated",
+            "runtime-switch",
+        ],
+        "//conditions:default": ["seated"],
+    }),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:tree-sitter",
+    ],
+)
+
+rust_test(
+    name = "seated_tree_test",
+    crate = ":seated_tree",
+    crate_features = select({
+        ":backend_tree_sitter": ["tree-sitter-only"],
+        ":backend_runtime_switch": [
+            "seated",
+            "runtime-switch",
+        ],
+        "//conditions:default": ["seated"],
+    }),
+    lint_config = lint_config(),
+    deps = [
+        "@crates//:tree-sitter-python",
+        "@crates//:tree-sitter-rust",
+    ],
+)

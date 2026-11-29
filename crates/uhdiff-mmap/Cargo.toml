@@ -1,0 +1,49 @@
+[package]
+name = "uhdiff-mmap"
+description = "Zero-copy mmap flat binary archive (.uhdm) and POD table views for uhdiff."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "forbid"
+missing_debug_implementations = "forbid"
+unreachable_pub = "forbid"
+unused_qualifications = "deny"
+unused_results = "forbid"
+unused_lifetimes = "forbid"
+unused_import_braces = "forbid"
+unused_macro_rules = "forbid"
+trivial_casts = "forbid"
+trivial_numeric_casts = "forbid"
+let_underscore_drop = "forbid"
+single_use_lifetimes = "forbid"
+unit_bindings = "forbid"
+redundant_lifetimes = "forbid"
+non_ascii_idents = "forbid"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+redundant_pub_crate = "allow"
+inline_always = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_ptr_alignment = "allow"
+ptr_as_ptr = "allow"
+too_many_lines = "allow"
+too_many_arguments = "allow"
+cognitive_complexity = "allow"
+missing_const_for_fn = "allow"
+option_if_let_else = "allow"
+significant_drop_tightening = "allow"

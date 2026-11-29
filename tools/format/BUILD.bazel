@@ -1,0 +1,27 @@
+load("@aspect_rules_lint//format:defs.bzl", "format_multirun")
+
+exports_files(["multitool.lock.json"])
+
+# Run `bazel run //tools/format` (or `bazel run //:format`) to format the repo,
+# and `bazel run //tools/format:format.check` to verify formatting without editing.
+format_multirun(
+    name = "format",
+    css = "@uhdiff_multitool//tools/biome",
+    css_check_args = ["format"],
+    css_fix_args = [
+        "format",
+        "--write",
+    ],
+    javascript = "@uhdiff_multitool//tools/biome",
+    javascript_check_args = ["format"],
+    javascript_fix_args = [
+        "format",
+        "--write",
+    ],
+    python = "@aspect_rules_lint//format:ruff",
+    rust = "@rules_rust//tools/upstream_wrapper:rustfmt",
+    shell = "@aspect_rules_lint//format:shfmt",
+    starlark = "@buildifier_prebuilt//:buildifier",
+    visibility = ["//visibility:public"],
+    yaml = "@aspect_rules_lint//format:yamlfmt",
+)

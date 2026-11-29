@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>uhdiff</title>
+  <style>
+/* {{STYLES}} */
+  </style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div class="topbar-reveal-zone" id="topbar-reveal-zone" title="Show top bar" aria-label="Show top bar"><span class="topbar-reveal-pill"></span></div>
+    <!-- Single Compact Top Bar -->
+    <header class="top-bar" id="top-bar">
+      <div class="top-left">
+        <button type="button" class="top-btn home-back-btn is-hidden" id="home-btn" title="Back to Review Home">← Home</button>
+        <button type="button" class="icon-btn" id="rail-toggle-btn" title="Toggle focus rail ([)" aria-label="Toggle focus rail" aria-pressed="true">
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <rect x="1.2" y="2" width="11.6" height="10" rx="1.8" stroke="currentColor" stroke-width="1.2"/>
+            <path d="M5 2.2V11.8" stroke="currentColor" stroke-width="1.2"/>
+          </svg>
+        </button>
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+            <circle cx="4" cy="4" r="2.2" stroke="currentColor" stroke-width="1.4"/>
+            <circle cx="12" cy="4" r="2.2" stroke="currentColor" stroke-width="1.4"/>
+            <circle cx="8" cy="12.5" r="2.2" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M5.4 5.7L7.1 10.4M10.6 5.7L8.9 10.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="repo-badge" id="source-title">uhdiff</span>
+        <span class="ref-label" id="source-subtitle"></span>
+      </div>
+
+      <div class="top-center">
+        <div class="segmented-control" role="tablist" aria-label="Review lens" id="lens-switch">
+          <button type="button" role="tab" class="seg-btn is-active" data-lens="flow" id="tab-flow" aria-selected="true" title="Control Flow (1)">
+            Control Flow <span class="seg-count" id="count-flow">0</span>
+          </button>
+          <button type="button" role="tab" class="seg-btn" data-lens="structure" id="tab-structure" aria-selected="false" title="Structure (2)">
+            Structure <span class="seg-count" id="count-structure">0</span>
+          </button>
+          <button type="button" role="tab" class="seg-btn" data-lens="files" id="tab-files" aria-selected="false" title="Files (3)">
+            Files <span class="seg-count" id="count-files">0</span>
+          </button>
+        </div>
+
+        <div class="segmented-control" role="group" aria-label="Workspace mode" id="display-mode-switch">
+          <button type="button" class="seg-btn is-hidden" data-display="overview" id="mode-overview" aria-pressed="false" title="PR / Diff Overview">Overview</button>
+          <button type="button" class="seg-btn is-active" data-display="reader" id="mode-reader" aria-pressed="true" title="Code Reader (g)">Reader</button>
+          <button type="button" class="seg-btn" data-display="graph" id="mode-graph" aria-pressed="false" title="Interactive Graph Canvas (g)">Graph</button>
+        </div>
+      </div>
+
+      <div class="top-right">
+        <button type="button" class="top-btn search-trigger" id="cmdk-btn" title="Quick Jump (⌘K)">
+          <span class="search-placeholder">Jump…</span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
+
+        <div class="filters-wrap" id="filters-wrap">
+          <button type="button" class="top-btn" id="filters-btn" aria-expanded="false" aria-haspopup="true">
+            <span id="filters-btn-label">Filters ▾</span>
+          </button>
+          <div class="filters-popover is-hidden" id="filters-popover" role="dialog" aria-label="Filters"></div>
+        </div>
+
+        <button type="button" class="top-btn" id="comments-btn" title="Draft review comments">Comments (0)</button>
+        <span class="top-sep" id="top-sep-review" aria-hidden="true"></span>
+        <span class="progress-badge" id="progress-badge" title="Reviewed / total in this lens">0/0</span>
+        <button type="button" class="top-btn" id="next-unreviewed-btn" title="Next unreviewed (n)">Next →</button>
+        <button type="button" class="top-btn looks-good-btn" id="looks-good-btn" aria-pressed="false">Looks good</button>
+        <span class="top-sep" id="top-sep-tools" aria-hidden="true"></span>
+        <button type="button" class="icon-btn settings-gear-btn" id="settings-btn" title="Settings" aria-label="Settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+        <button type="button" class="icon-btn" id="theme-toggle-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+          <span id="theme-icon">☾</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Review Home Page (2 Lists: Pull Requests & Local Diffs) -->
+    <section class="home-stage is-hidden" id="home-stage" aria-label="Review Queue Home"></section>
+
+    <!-- PR / Diff Pre-Code Overview Stage -->
+    <section class="overview-stage is-hidden" id="overview-stage" aria-label="Review Overview"></section>
+
+    <!-- Main Workspace (No 3rd Column) -->
+    <main class="workspace" id="workspace">
+      <aside class="focus-rail" id="left-rail" aria-label="Focus navigation rail">
+        <div class="rail-header" id="rail-header"></div>
+        <div class="rail-list" id="rail-list" role="listbox" tabindex="0"></div>
+      </aside>
+      <div class="splitter" id="rail-splitter" role="separator" aria-orientation="vertical"></div>
+
+      <!-- Reader Stage (Default) -->
+      <section class="detail-pane" id="reader-pane">
+        <div class="code-header" id="code-header"></div>
+        <div class="place-strip is-hidden" id="place-strip"></div>
+        <div class="internals-panel is-hidden" id="internals-panel"></div>
+        <div class="file-graph-panel is-hidden" id="file-graph-panel"></div>
+        <div class="diff-viewport" id="diff-viewport"></div>
+      </section>
+      <div class="diff-overview-ruler is-hidden" id="diff-overview-ruler" role="region" aria-label="Diff overview ruler">
+        <div class="diff-overview-cap" aria-hidden="true"></div>
+        <div class="diff-overview-track" id="diff-overview-track">
+          <div class="diff-overview-thumb" id="diff-overview-thumb"></div>
+        </div>
+      </div>
+
+      <!-- Interactive Graph Canvas Stage -->
+      <section class="graph-stage is-hidden" id="graph-stage">
+        <div class="graph-canvas-wrap" id="graph-canvas-wrap">
+          <svg id="graph-svg" class="graph-svg" role="img" aria-label="Interactive dependency graph"></svg>
+          <div class="graph-empty is-hidden" id="graph-empty"></div>
+          <div class="graph-controls" id="graph-controls">
+            <button type="button" class="graph-ctrl-btn" id="graph-zoom-in" title="Zoom in (+)">+</button>
+            <button type="button" class="graph-ctrl-btn" id="graph-zoom-out" title="Zoom out (−)">−</button>
+            <button type="button" class="graph-ctrl-btn" id="graph-fit-btn" title="Fit the whole graph to the view">Fit</button>
+            <button type="button" class="graph-ctrl-btn is-hidden" id="graph-fit-sel-btn" title="Zoom to the selected symbol and its callers and callees">Zoom to selection</button>
+            <button type="button" class="graph-ctrl-btn" id="graph-reset-btn" title="Zoom level. Click to reset to 100%">100%</button>
+            <button type="button" class="graph-ctrl-btn is-on" id="graph-bridges-btn" aria-pressed="true" title="Collapse unchanged bridge chains">Collapse bridges</button>
+          </div>
+          <div class="graph-legend" id="graph-legend">
+            <span class="legend-item legend-dir">caller → callee</span>
+            <span class="legend-item legend-change"><span class="legend-swatch sw-add"></span>added</span>
+            <span class="legend-item legend-change"><span class="legend-swatch sw-mod"></span>modified</span>
+            <span class="legend-item legend-change"><span class="legend-swatch sw-rem"></span>removed</span>
+            <span class="legend-item legend-explore"><span class="legend-swatch sw-call"></span>certain</span>
+            <span class="legend-item"><span class="legend-swatch sw-pos"></span>possible</span>
+            <span class="legend-item legend-change"><span class="legend-check">✓</span>looked</span>
+          </div>
+        </div>
+        <div class="splitter is-hidden" id="drawer-splitter" role="separator" aria-orientation="vertical"></div>
+        <aside class="graph-drawer is-hidden" id="graph-inspector-drawer" aria-label="Selected node inspector"></aside>
+      </section>
+    </main>
+  </div>
+
+  <!-- Jump Link Disambiguation Popover -->
+  <div class="popover is-hidden" id="link-popover" role="dialog" aria-label="Jump targets"></div>
+
+  <!-- ⌘K Quick Jump Palette -->
+  <div class="modal-backdrop is-hidden" id="cmdk-backdrop">
+    <div class="cmdk-card" id="cmdk-modal" role="dialog" aria-modal="true" aria-label="Quick Jump">
+      <div class="cmdk-input-wrap">
+        <span class="cmdk-icon" aria-hidden="true">⌕</span>
+        <input type="search" id="cmdk-input" class="cmdk-input" placeholder="Jump to function, type, or file…" autocomplete="off" spellcheck="false" />
+        <kbd class="kbd-hint">Esc</kbd>
+      </div>
+      <div class="cmdk-results" id="cmdk-results" role="listbox"></div>
+      <div class="cmdk-footer">
+        <span class="cmdk-footer-hint"><kbd class="kbd-hint">↑</kbd><kbd class="kbd-hint">↓</kbd> navigate</span>
+        <span class="cmdk-footer-hint"><kbd class="kbd-hint">↵</kbd> open</span>
+        <span class="cmdk-count" id="cmdk-count"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Draft Comments Drawer / Modal -->
+  <div class="modal-backdrop is-hidden" id="comments-backdrop">
+    <div class="modal-card comments-modal-card" id="comments-modal" role="dialog" aria-modal="true" aria-labelledby="comments-title">
+      <div class="modal-header">
+        <h2 id="comments-title">Draft Review Comments</h2>
+        <button type="button" class="icon-btn" id="comments-close-btn" aria-label="Close comments">✕</button>
+      </div>
+      <div class="modal-body" id="comments-body"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop is-hidden" id="settings-backdrop">
+    <div class="modal-card" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-header">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" class="icon-btn" id="settings-close-btn" aria-label="Close settings">✕</button>
+      </div>
+      <div class="modal-body" id="settings-body"></div>
+    </div>
+  </div>
+
+  <script id="uhdiff-data" type="application/json">/* {{DATA_JSON}} */</script>
+  <script>
+/* {{SCRIPT}} */
+  </script>
+</body>
+</html>

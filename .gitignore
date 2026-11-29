@@ -1,0 +1,10 @@
+/target
+/bazel-*
+/snapshots/
+/goldens/
+/tools/git_repos.bzl
+/tools/golden_test.bzl
+/tools/snapshot_test.bzl
+/tools/oss_tests.py
+/profiles/
+/.bq/

@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+clap = { version = "4.6.9", features = ["derive"] }
+mimalloc = "0.1"
+rustc-demangle = "0.1.28"
+seated-tree = { path = "crates/seated-tree" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "display", "serde"] }
+tree-sitter = "0.27.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.0"
+tree-sitter-swift = "0.7.4"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-zig = "1.1.2"
+uhdiff-ast-diff = { path = "crates/uhdiff-ast-diff" }
+uhdiff-cpp = { path = "crates/uhdiff-cpp" }
+uhdiff-go = { path = "crates/uhdiff-go" }
+uhdiff-hir = { path = "crates/uhdiff-hir" }
+uhdiff-index = { path = "crates/uhdiff-index" }
+uhdiff-java = { path = "crates/uhdiff-java" }
+uhdiff-mmap = { path = "crates/uhdiff-mmap" }
+uhdiff-pipeline = { path = "crates/uhdiff-pipeline" }
+uhdiff-proto = { path = "crates/uhdiff-proto" }
+uhdiff-python = { path = "crates/uhdiff-python" }
+uhdiff-report = { path = "crates/uhdiff-report" }
+uhdiff-resolve = { path = "crates/uhdiff-resolve" }
+uhdiff-review = { path = "crates/uhdiff-review" }
+uhdiff-rust = { path = "crates/uhdiff-rust" }
+uhdiff-starlark = { path = "crates/uhdiff-starlark" }
+uhdiff-swift = { path = "crates/uhdiff-swift" }
+uhdiff-test-harness = { path = "crates/uhdiff-test-harness" }
+uhdiff-ts = { path = "crates/uhdiff-ts" }
+uhdiff-zig = { path = "crates/uhdiff-zig" }
+
+# Every crate opts in with `[lints] workspace = true`.
+#
+# Levels: `forbid` fails the build and cannot be switched off anywhere;
+# `deny` fails the build but code may opt out locally. Our own code may only
+# opt out with `#[expect(lint, reason = "...")]` (see allow_attributes below).
+#
+# rustc lints are `forbid`. Clippy lints are `deny`, because derive macros
+# (clap, serde, ...) put `#[allow(clippy::...)]` on the code they generate,
+# and that is a hard error under `forbid`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "forbid"
+missing_debug_implementations = "forbid"
+unreachable_pub = "forbid"
+unused_qualifications = "deny"  # deny, not forbid: clap's derive allows it
+unused_results = "forbid"
+unused_lifetimes = "forbid"
+unused_import_braces = "forbid"
+unused_macro_rules = "forbid"
+trivial_casts = "forbid"
+trivial_numeric_casts = "forbid"
+let_underscore_drop = "forbid"
+single_use_lifetimes = "forbid"
+unit_bindings = "forbid"
+redundant_lifetimes = "forbid"
+non_ascii_idents = "forbid"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+warnings = "deny"
+
+[workspace.lints.clippy]
+# Every clippy group, including the opt-in ones, except `cargo`: its lints
+# inspect the manifest via `cargo metadata`, which the hermetic Bazel Clippy
+# action (the only way Clippy runs here) cannot invoke.
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+restriction = { level = "deny", priority = -1 }
+# Turning on all of `restriction` is deliberate.
+blanket_clippy_restriction_lints = "allow"
+
+# Restriction lints that contradict another lint or idiomatic Rust; for each
+# pair, the other side stays on.
+implicit_return = "allow"            # contradicts needless_return
+question_mark_used = "allow"         # bans `?`
+pub_with_shorthand = "allow"         # keep pub_without_shorthand: `pub(in crate)`
+mod_module_files = "allow"           # keep self_named_module_files: `foo.rs` + `foo/`
+separated_literal_suffix = "allow"   # keep unseparated_literal_suffix: `1u8`
+semicolon_outside_block = "allow"    # keep semicolon_inside_block
+redundant_pub_crate = "allow"        # contradicts rustc::unreachable_pub
+pattern_type_mismatch = "allow"      # contradicts ref_patterns + needless_borrowed_reference
+unneeded_field_pattern = "allow"     # contradicts rest_pattern_accessible_field
+
+# Restriction lints left off as noise.
+arbitrary_source_item_ordering = "allow"  # prefer top-down reading order over alphabetical
+missing_inline_in_public_items = "allow"  # inlining is the optimizer's call
+single_call_fn = "allow"                  # would forbid splitting code into named functions

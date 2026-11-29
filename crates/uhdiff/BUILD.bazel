@@ -1,0 +1,75 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "uh",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/uhdiff-cpp:uhdiff_cpp",
+        "//crates/uhdiff-go:uhdiff_go",
+        "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-java:uhdiff_java",
+        "//crates/uhdiff-pipeline:uhdiff_pipeline",
+        "//crates/uhdiff-proto:uhdiff_proto",
+        "//crates/uhdiff-python:uhdiff_python",
+        "//crates/uhdiff-report:uhdiff_report",
+        "//crates/uhdiff-review:uhdiff_review",
+        "//crates/uhdiff-rust:uhdiff_rust",
+        "//crates/uhdiff-starlark:uhdiff_starlark",
+        "//crates/uhdiff-swift:uhdiff_swift",
+        "//crates/uhdiff-ts:uhdiff_ts",
+        "//crates/uhdiff-zig:uhdiff_zig",
+        "@crates//:clap",
+        "@crates//:mimalloc",
+        "@crates//:serde",
+        "@crates//:serde_json",
+    ],
+)
+
+alias(
+    name = "uhdiff",
+    actual = ":uh",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "uhdiff_test",
+    crate = ":uh",
+    lint_config = lint_config(),
+)
+
+rust_binary(
+    name = "ui_ux_snapshots_update",
+    srcs = ["tests/ui_ux_snapshots.rs"],
+    data = [
+        ":uh",
+        "//tools/chrome:current_chrome_toolchain",
+    ],
+    env = {
+        "CHROME_BIN": "$(rootpath //tools/chrome:current_chrome_toolchain)",
+        "UHDIFF_BIN": "$(rootpath :uh)",
+    },
+    lint_config = lint_config(),
+    deps = [
+        "@crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "ui_ux_snapshots_test",
+    crate = ":ui_ux_snapshots_update",
+    data = [
+        ":uh",
+        "//tools/chrome:current_chrome_toolchain",
+    ],
+    env = {
+        "CHROME_BIN": "$(rootpath //tools/chrome:current_chrome_toolchain)",
+        "UHDIFF_BIN": "$(rootpath :uh)",
+    },
+    lint_config = lint_config(),
+)

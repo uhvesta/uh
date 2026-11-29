@@ -1,0 +1,29 @@
+# Show test failure details immediately.
+test --test_output=errors
+
+# Keep the shared repository cache bounded.
+common --repo_contents_cache_gc_max_age=7d
+common --repo_contents_cache_gc_idle_delay=1m
+
+# Cross-compilation target platforms (see bazel/platforms/BUILD.bazel).
+build:darwin_arm64 --platforms=//bazel/platforms:darwin_arm64
+build:darwin_amd64 --platforms=//bazel/platforms:darwin_amd64
+build:linux_amd64 --platforms=//bazel/platforms:linux_amd64
+build:linux_arm64 --platforms=//bazel/platforms:linux_arm64
+build:linux_amd64_musl --platforms=//bazel/platforms:linux_amd64_musl
+build:linux_arm64_musl --platforms=//bazel/platforms:linux_arm64_musl
+
+# rustfmt + Clippy run on every normal build/test by default (workspace lints from
+# Cargo.toml, warnings denied). Pass `--config=nolint` to skip during quick debugging.
+common --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
+common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build --output_groups=+clippy_checks,+rustfmt_checks
+build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
+
+# Escape hatch to skip Clippy + rustfmt checks during quick local iteration.
+build:nolint --output_groups=-clippy_checks,-rustfmt_checks
+
+# Kept as an explicit alias for backwards compatibility with existing scripts/CI.
+build:lint --output_groups=+clippy_checks,+rustfmt_checks

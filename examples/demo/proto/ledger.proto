@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package acmecore.ledger.v1;
+
+enum SettlementState {
+  SETTLEMENT_STATE_UNSPECIFIED = 0;
+  SETTLEMENT_STATE_PENDING = 1;
+  SETTLEMENT_STATE_AUTHORIZED = 2;
+  SETTLEMENT_STATE_CAPTURED = 3;
+  SETTLEMENT_STATE_REFUNDED = 4;
+}
+
+message Money {
+  int64 amount_minor = 1;
+  string currency_code = 2;
+}
+
+message AuthorizeRequest {
+  string idempotency_key = 1;
+  string merchant_id = 2;
+  string order_id = 3;
+  Money amount = 4;
+}
+
+message AuthorizeResponse {
+  string auth_id = 1;
+  SettlementState state = 2;
+  string decline_reason = 3;
+}
+
+message CaptureRequest {
+  string auth_id = 1;
+  Money amount = 2;
+}
+
+message CaptureResponse {
+  string capture_id = 1;
+  SettlementState state = 2;
+}
+
+message LegacyPingRequest {
+  string caller = 1;
+}
+
+message LegacyPingResponse {
+  string status = 1;
+  int64 server_epoch = 2;
+}
+
+service LedgerService {
+  rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
+  rpc Capture(CaptureRequest) returns (CaptureResponse);
+  rpc LegacyPing(LegacyPingRequest) returns (LegacyPingResponse);
+}

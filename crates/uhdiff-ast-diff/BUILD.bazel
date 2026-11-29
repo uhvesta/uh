@@ -1,0 +1,26 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "uhdiff_ast_diff",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/seated-tree:seated_tree",
+        "@crates//:serde",
+        "@crates//:tree-sitter",
+    ],
+)
+
+rust_test(
+    name = "uhdiff_ast_diff_test",
+    crate = ":uhdiff_ast_diff",
+    lint_config = lint_config(),
+    deps = [
+        "@crates//:tree-sitter-java",
+        "@crates//:tree-sitter-rust",
+    ],
+)

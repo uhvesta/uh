@@ -1,0 +1,16 @@
+[package]
+name = "uhdiff-resolve"
+description = "Static type propagation, call resolution, CSR/SCC primitives, and type DAG builder for uhdiff."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+uhdiff-hir.workspace = true
+uhdiff-index.workspace = true
+uhdiff-report.workspace = true
+
+[lints]
+workspace = true

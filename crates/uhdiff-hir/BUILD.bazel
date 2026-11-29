@@ -1,0 +1,21 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "uhdiff_hir",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:serde",
+        "@crates//:tree-sitter",
+    ],
+)
+
+rust_test(
+    name = "uhdiff_hir_test",
+    crate = ":uhdiff_hir",
+    lint_config = lint_config(),
+)

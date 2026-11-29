@@ -1,0 +1,59 @@
+load(":toolchain.bzl", "chrome_toolchain", "current_chrome_toolchain")
+
+toolchain_type(
+    name = "toolchain_type",
+    visibility = ["//visibility:public"],
+)
+
+chrome_toolchain(
+    name = "chrome_macos_arm64_impl",
+    binary = "@chrome_headless_shell_mac_arm64//:chrome-headless-shell",
+    files = "@chrome_headless_shell_mac_arm64//:files",
+)
+
+toolchain(
+    name = "chrome_macos_arm64",
+    exec_compatible_with = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+    toolchain = ":chrome_macos_arm64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+chrome_toolchain(
+    name = "chrome_macos_x86_64_impl",
+    binary = "@chrome_headless_shell_mac_x64//:chrome-headless-shell",
+    files = "@chrome_headless_shell_mac_x64//:files",
+)
+
+toolchain(
+    name = "chrome_macos_x86_64",
+    exec_compatible_with = [
+        "@platforms//os:macos",
+        "@platforms//cpu:x86_64",
+    ],
+    toolchain = ":chrome_macos_x86_64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+chrome_toolchain(
+    name = "chrome_linux_x86_64_impl",
+    binary = "@chrome_headless_shell_linux64//:chrome-headless-shell",
+    files = "@chrome_headless_shell_linux64//:files",
+)
+
+toolchain(
+    name = "chrome_linux_x86_64",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    toolchain = ":chrome_linux_x86_64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+current_chrome_toolchain(
+    name = "current_chrome_toolchain",
+    visibility = ["//visibility:public"],
+)

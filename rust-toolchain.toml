@@ -1,0 +1,4 @@
+# rustup installs and uses this exact toolchain inside the repo.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]

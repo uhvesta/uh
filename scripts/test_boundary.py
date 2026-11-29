@@ -86,7 +86,7 @@ def run_dag_json(
     stdin_data: str | None = None,
     expect_rc: int | None = 0,
 ) -> dict[str, Any]:
-    args = ["dag", str(repo_dir), "--json"] + (extra_args or [])
+    args = ["graph", str(repo_dir), "--json"] + (extra_args or [])
     _, out, err = run_cli(bin_path, args, stdin_data=stdin_data, expect_rc=expect_rc)
     try:
         report = json.loads(out)
@@ -597,7 +597,7 @@ def test_strict_mode_and_error_resilience(bin_path: str, tmp: Path) -> None:
 
     # `--strict` returns non-zero
     rc, _, _ = run_cli(
-        bin_path, ["dag", str(tmp), "--strict", "--json"], expect_rc=None
+        bin_path, ["graph", str(tmp), "--strict", "--json"], expect_rc=None
     )
     assert rc != 0, "--strict must exit non-zero when unresolved_internal is non-empty"
 

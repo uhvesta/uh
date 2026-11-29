@@ -100,7 +100,7 @@ def measure_once(
     if profile_stages:
         env["UHDIFF_PROFILE"] = "1"
 
-    cmd = [bin_path, "dag", str(repo_dir), "--json", *extra_args]
+    cmd = [bin_path, "graph", str(repo_dir), "--json", *extra_args]
     is_macos = platform.system() == "Darwin"
     wrapped = ["/usr/bin/time", "-l", *cmd] if is_macos else cmd
 

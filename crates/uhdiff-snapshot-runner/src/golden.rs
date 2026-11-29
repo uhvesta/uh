@@ -1,5 +1,5 @@
 //! Golden-edge mode: checks a hand-curated `goldens/<repo>.edges` file against the DAGs
-//! `uhdiff dag` builds for the repository, and reports every directive that fails.
+//! `uh graph` builds for the repository, and reports every directive that fails.
 //!
 //! One directive per line, `<layer> <op> <from> -> <to>`, with `#` comment lines:
 //!
@@ -18,7 +18,7 @@ use core::fmt;
 
 use serde_json::Value;
 
-/// Which `uhdiff dag --layer` a directive is checked against.
+/// Which `uh graph --layer` a directive is checked against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Layer {
     /// The call DAG.
@@ -174,7 +174,7 @@ pub(crate) struct EdgeIndex {
 }
 
 impl EdgeIndex {
-    /// Indexes `dag` (the JSON of one `uhdiff dag` run).
+    /// Indexes `dag` (the JSON of one `uh graph` run).
     pub(crate) fn from_dag(dag: &Value) -> Self {
         let mut index = Self::default();
         for node in array(dag, "nodes") {

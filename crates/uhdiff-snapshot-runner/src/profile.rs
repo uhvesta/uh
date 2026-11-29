@@ -1,4 +1,4 @@
-//! CPU-profiling mode: runs `uhdiff dag` under the platform sampler (`/usr/bin/sample` on
+//! CPU-profiling mode: runs `uh graph` under the platform sampler (`/usr/bin/sample` on
 //! macOS, `perf` on Linux), folds the stacks, demangles Rust symbols, and writes
 //! `stacks.out` and `summary.txt`.
 
@@ -23,9 +23,9 @@ const SAMPLER_GRACE: Duration = Duration::from_secs(300);
 pub(crate) struct ProfileRequest<'req> {
     /// The `uhdiff` binary.
     pub uhdiff: &'req Path,
-    /// The repository passed to `uhdiff dag`.
+    /// The repository passed to `uh graph`.
     pub repo: &'req Path,
-    /// Extra arguments forwarded to `uhdiff dag`.
+    /// Extra arguments forwarded to `uh graph`.
     pub uhdiff_args: &'req [String],
     /// Profile name: the output directory is `profiles/<name>/`.
     pub name: &'req str,
@@ -36,7 +36,7 @@ pub(crate) struct ProfileRequest<'req> {
 /// Folded stacks: `frame;frame;...` mapped to its sample count.
 type Folded = BTreeMap<String, u64>;
 
-/// The smallest `uhdiff dag --json` output accepted as a real run.
+/// The smallest `uh graph --json` output accepted as a real run.
 const MIN_OUTPUT_BYTES: u64 = 64;
 
 /// What one profiled run produced.
@@ -55,13 +55,13 @@ struct RunRecord {
 /// The profiled repository and how many files it holds.
 #[derive(Debug)]
 struct Checkout {
-    /// The directory `uhdiff dag` is run on.
+    /// The directory `uh graph` is run on.
     path: PathBuf,
     /// Files under `path`, excluding `.git/`.
     files: usize,
 }
 
-/// Profiles `uhdiff dag` and writes the profile files, printing their paths and the summary.
+/// Profiles `uh graph` and writes the profile files, printing their paths and the summary.
 pub(crate) fn run_profile(req: &ProfileRequest<'_>) -> Result<(), String> {
     let out_dir = output_dir(req.name);
     fs::create_dir_all(&out_dir)
@@ -178,7 +178,7 @@ fn check_run_output(out_dir: &Path, wall: Duration) -> Result<RunRecord, String>
     let stdout_bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
     if stdout_bytes < MIN_OUTPUT_BYTES {
         return Err(format!(
-            "uhdiff dag printed only {stdout_bytes} bytes; stderr:\n{}",
+            "uh graph printed only {stdout_bytes} bytes; stderr:\n{}",
             stderr_tail(out_dir)
         ));
     }
@@ -186,7 +186,7 @@ fn check_run_output(out_dir: &Path, wall: Duration) -> Result<RunRecord, String>
         fs::File::open(&path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
     let dag: serde_json::Value = serde_json::from_reader(BufReader::new(file)).map_err(|err| {
         format!(
-            "uhdiff dag output is not valid JSON: {err}; stderr:\n{}",
+            "uh graph output is not valid JSON: {err}; stderr:\n{}",
             stderr_tail(out_dir)
         )
     })?;
@@ -200,7 +200,7 @@ fn check_run_output(out_dir: &Path, wall: Duration) -> Result<RunRecord, String>
     drop(fs::remove_file(&path));
     if nodes == 0 {
         return Err(format!(
-            "uhdiff dag printed a DAG with no nodes; stderr:\n{}",
+            "uh graph printed a DAG with no nodes; stderr:\n{}",
             stderr_tail(out_dir)
         ));
     }
@@ -212,10 +212,10 @@ fn check_run_output(out_dir: &Path, wall: Duration) -> Result<RunRecord, String>
     })
 }
 
-/// The `uhdiff dag` argument list.
+/// The `uh graph` argument list.
 fn dag_args(req: &ProfileRequest<'_>) -> Vec<String> {
     let mut args = vec![
-        "dag".to_owned(),
+        "graph".to_owned(),
         req.repo.display().to_string(),
         "--json".to_owned(),
     ];
@@ -265,7 +265,7 @@ fn profile_once_sample(
         drop(sampler.kill());
         drop(sampler.wait());
         return Err(format!(
-            "uhdiff dag exited with {:?}; stderr:\n{}",
+            "uh graph exited with {:?}; stderr:\n{}",
             status.code(),
             stderr_tail(out_dir)
         ));
@@ -331,7 +331,7 @@ fn profile_once_perf(
     Ok((wall, fold_lines(collapse_perf(&script_text).as_bytes())))
 }
 
-/// Spawns `uhdiff dag` with its stdout and stderr captured to files in `out_dir`.
+/// Spawns `uh graph` with its stdout and stderr captured to files in `out_dir`.
 fn spawn_uhdiff(req: &ProfileRequest<'_>, out_dir: &Path) -> Result<Child, String> {
     let (stdout_file, stderr_file) = capture_files(out_dir)?;
     Command::new(req.uhdiff)

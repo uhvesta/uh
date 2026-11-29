@@ -96,23 +96,23 @@ uh explore /path/to/repo --rev v2.0.0 --open
 uh explore https://github.com/owner/repo --open
 ```
 
-### Building on the DAG (`uh dag`)
+### Building on the Graph (`uh graph`)
 
-Use `uh dag` and `uh parse` to script or build tools on top of the static graphs:
+Use `uh graph` and `uh parse` to script or build tools on top of the static graphs:
 
 ```bash
 # call + type graphs as compact JSON (cached)
-uh dag --layer both --json --cache /path/to/repo > dag.json
+uh graph --layer both --json --cache /path/to/repo > graph.json
 
 # compact flat binary .uhdm (~5x smaller, zero-copy mmap-friendly)
-uh dag --binary --cache /path/to/repo > dag.uhdm
+uh graph --binary --cache /path/to/repo > graph.uhdm
 
-# diff DAG with selective bridges (e.g. drop BUILD.bazel -> source, keep rust <-> proto)
-uh dag --base main --head HEAD --bridges --bridge-exclude starlark --json .
-uh dag --base main --head HEAD --bridges --bridge-include rust:proto --json .
+# diff graph with selective bridges (e.g. drop BUILD.bazel -> source, keep rust <-> proto)
+uh graph --base main --head HEAD --bridges --bridge-exclude starlark --json .
+uh graph --base main --head HEAD --bridges --bridge-include rust:proto --json .
 
 # filter boundaries and fail CI on unresolved internal calls
-uh dag --layer calls --boundaries third-party --exclude-tests --strict .
+uh graph --layer calls --boundaries third-party --exclude-tests --strict .
 
 # inspect single-file HIR extraction
 uh parse path/to/file.rs
@@ -170,7 +170,7 @@ Cargo (`cargo build --release`, `cargo test --workspace`) is kept working alongs
 
 | Crate | Purpose |
 | :--- | :--- |
-| [`crates/uhdiff`](crates/uhdiff) | Top-level `uh` CLI binary (`review`, `queue`, `explore`, `dag`, `parse`, `config`, `install`). |
+| [`crates/uhdiff`](crates/uhdiff) | Top-level `uh` CLI binary (`review`, `queue`, `explore`, `graph`, `parse`, `config`, `install`). |
 | [`crates/uhdiff-review`](crates/uhdiff-review) | Diff extraction, move detection, local HTTP server, review queue, GitHub integration, and embedded web UI. |
 | [`crates/uhdiff-pipeline`](crates/uhdiff-pipeline) | Parallel discovery, parse/resolution caching (`.uhdm` packfiles & shards), incremental diff orchestration, and cross-language bridges. |
 | [`crates/uhdiff-hir`](crates/uhdiff-hir) | Language-agnostic High-level IR (`FileHir`, symbols, calls, types, imports, string interner) and adapter trait. |

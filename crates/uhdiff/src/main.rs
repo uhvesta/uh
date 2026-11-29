@@ -60,8 +60,8 @@ enum Command {
         #[arg(long)]
         pretty_json: bool,
     },
-    /// Build a condensed, topologically layered static call/type/diff DAG for a directory.
-    Dag(DagArgs),
+    /// Build a condensed, topologically layered static call/type/diff graph for a directory.
+    Graph(GraphArgs),
     /// Serve an interactive inline DAG diff review web UI for a git range, GitHub PR, or GitHub commit.
     Review(review_cli::ReviewArgs),
     /// Manage the persistent 2-list review queue and open the Review Home Page web UI.
@@ -100,10 +100,10 @@ impl ProgressArg {
     }
 }
 
-/// CLI arguments for `uhdiff dag`.
+/// CLI arguments for `uh graph`.
 #[derive(Debug, clap::Args)]
 #[expect(clippy::struct_excessive_bools, reason = "clap CLI flags")]
-struct DagArgs {
+struct GraphArgs {
     /// Root directory of the repository to analyze.
     path: PathBuf,
     /// Output format (`text`, `json`, `pretty-json`, or `bin`).
@@ -174,7 +174,7 @@ enum OutputFormat {
     PrettyJson,
 }
 
-/// Supported CLI output formats for `uhdiff dag`.
+/// Supported CLI output formats for `uh graph`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DagOutputFormat {
     /// Human-readable text summary.
@@ -187,7 +187,7 @@ enum DagOutputFormat {
     Bin,
 }
 
-impl DagArgs {
+impl GraphArgs {
     /// Resolves the effective output format from `--format`, `--binary`, `--pretty-json`, and `--json`.
     const fn effective_format(&self) -> DagOutputFormat {
         if let Some(fmt) = self.format {
@@ -303,7 +303,7 @@ fn run(cli: Cli, out: &mut impl io::Write) -> io::Result<()> {
             };
             run_parse(&path, effective, out)
         }
-        Command::Dag(args) => run_dag(&args, out),
+        Command::Graph(args) => run_graph(&args, out),
         Command::Review(args) => {
             let registry = build_registry();
             review_cli::run_review_with_languages(
@@ -347,7 +347,10 @@ fn resolve_progress_mode(
 }
 
 /// Builds [`DagOptions`] from CLI arguments and global configuration.
-fn build_dag_options(args: &DagArgs, global_cfg: &config::GlobalConfig) -> io::Result<DagOptions> {
+fn build_dag_options(
+    args: &GraphArgs,
+    global_cfg: &config::GlobalConfig,
+) -> io::Result<DagOptions> {
     let diff_input = if let Some(diff_src) = args.diff.as_deref() {
         let patch = if diff_src == "-" {
             let mut buf = String::new();
@@ -399,7 +402,7 @@ fn build_dag_options(args: &DagArgs, global_cfg: &config::GlobalConfig) -> io::R
 }
 
 /// Builds a multi-file DAG and writes it in the requested format.
-fn run_dag(args: &DagArgs, out: &mut impl io::Write) -> io::Result<()> {
+fn run_graph(args: &GraphArgs, out: &mut impl io::Write) -> io::Result<()> {
     let global_cfg = config::resolve_config_path(None)
         .and_then(|path| config::load_config(&path))
         .unwrap_or_default();

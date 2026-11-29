@@ -46,7 +46,7 @@ struct Cli {
     /// Optional path to a reference CLI binary for side-by-side parity/perf reporting.
     #[arg(long)]
     compare_bin: Option<PathBuf>,
-    /// Profile one `uhdiff dag` run with the platform sampler and write
+    /// Profile one `uh graph` run with the platform sampler and write
     /// `profiles/<profile-name>/{stacks.out,summary.txt}`.
     #[arg(long)]
     profile: bool,
@@ -57,10 +57,10 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     profile_runs: u32,
     /// Check the hand-curated golden edges in this `goldens/<repo>.edges` file (runs
-    /// `uhdiff dag --layer <layer>` once per layer the file names) instead of a snapshot.
+    /// `uh graph --layer <layer>` once per layer the file names) instead of a snapshot.
     #[arg(long)]
     golden: Option<PathBuf>,
-    /// Extra arguments forwarded to `uhdiff dag` (after `--`).
+    /// Extra arguments forwarded to `uh graph` (after `--`).
     #[arg(last = true)]
     uhdiff_args: Vec<String>,
 }
@@ -132,7 +132,7 @@ fn run(args: &Cli) -> Result<(), String> {
     result
 }
 
-/// Runs `uh dag`, validates invariants, optionally benchmarks or compares with a reference CLI,
+/// Runs `uh graph`, validates invariants, optionally benchmarks or compares with a reference CLI,
 /// and updates or verifies the snapshot.
 fn run_against_repo(args: &Cli, repo_path: &Path) -> Result<(), String> {
     if args.profile {
@@ -152,7 +152,7 @@ fn run_against_repo(args: &Cli, repo_path: &Path) -> Result<(), String> {
     }
 
     let output = Command::new(&args.uhdiff)
-        .arg("dag")
+        .arg("graph")
         .arg(repo_path)
         .arg("--pretty-json")
         .args(&args.uhdiff_args)
@@ -162,7 +162,7 @@ fn run_against_repo(args: &Cli, repo_path: &Path) -> Result<(), String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "uhdiff dag exited with {:?}:\n{stderr}",
+            "uh graph exited with {:?}:\n{stderr}",
             output.status.code()
         ));
     }
@@ -226,7 +226,7 @@ fn run_against_repo(args: &Cli, repo_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks every directive of the `goldens` file, one `uhdiff dag` run per layer it names,
+/// Checks every directive of the `goldens` file, one `uh graph` run per layer it names,
 /// and fails listing every directive that does not hold.
 fn run_golden(args: &Cli, repo_path: &Path, goldens: &Path) -> Result<(), String> {
     let name = goldens.display().to_string();
@@ -237,7 +237,7 @@ fn run_golden(args: &Cli, repo_path: &Path, goldens: &Path) -> Result<(), String
     let mut failures = Vec::new();
     for layer in layers {
         let output = Command::new(&args.uhdiff)
-            .arg("dag")
+            .arg("graph")
             .arg(repo_path)
             .arg("--json")
             .args(["--layer", layer.as_str()])
@@ -247,7 +247,7 @@ fn run_golden(args: &Cli, repo_path: &Path, goldens: &Path) -> Result<(), String
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
-                "uhdiff dag --layer {} exited with {:?}:\n{stderr}",
+                "uh graph --layer {} exited with {:?}:\n{stderr}",
                 layer.as_str(),
                 output.status.code()
             ));
@@ -490,7 +490,7 @@ fn flag_value<'arg>(args: &'arg [String], flag: &str) -> Option<&'arg str> {
 /// Builds standard `dag <repo> --json ...` CLI arguments.
 fn build_uhdiff_args(repo_path: &Path, extra_args: &[String]) -> Vec<String> {
     let mut cmd_args: Vec<String> = vec![
-        "dag".to_owned(),
+        "graph".to_owned(),
         repo_path.display().to_string(),
         "--json".to_owned(),
     ];

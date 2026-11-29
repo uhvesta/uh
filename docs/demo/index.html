@@ -130,6 +130,14 @@
         margin: 0 0 8px;
         font-size: 1.12rem;
       }
+      .card h2 a {
+        color: inherit;
+        text-decoration: none;
+      }
+      .card h2 a:hover {
+        color: var(--accent);
+        text-decoration: underline;
+      }
       .card p {
         margin: 0 0 14px;
         color: var(--muted);
@@ -236,7 +244,14 @@
         <article class="card">
           <div>
             <span class="tag">Rust &middot; MIT &middot; 5 files</span>
-            <h2>tokio-rs/tokio #8819</h2>
+            <h2>
+              <a
+                href="https://github.com/tokio-rs/tokio/pull/8819"
+                target="_blank"
+                rel="noopener noreferrer"
+                >tokio-rs/tokio #8819</a
+              >
+            </h2>
             <p>
               Preserve <code>Waker::clone()</code> vtable across
               <code>block_on</code> and <code>JoinSet</code> (+144 / -85).
@@ -257,7 +272,14 @@
         <article class="card">
           <div>
             <span class="tag">Go &middot; Apache-2.0 &middot; 4 files</span>
-            <h2>caddyserver/caddy #8400</h2>
+            <h2>
+              <a
+                href="https://github.com/caddyserver/caddy/pull/8400"
+                target="_blank"
+                rel="noopener noreferrer"
+                >caddyserver/caddy #8400</a
+              >
+            </h2>
             <p>
               Fix handler read deadline interaction with
               <code>read_body</code> (+81 / -2).
@@ -278,7 +300,14 @@
         <article class="card">
           <div>
             <span class="tag">Java &middot; Apache-2.0 &middot; 31 files</span>
-            <h2>bazelbuild/bazel #32604</h2>
+            <h2>
+              <a
+                href="https://github.com/bazelbuild/bazel/pull/32604"
+                target="_blank"
+                rel="noopener noreferrer"
+                >bazelbuild/bazel #32604</a
+              >
+            </h2>
             <p>
               <code>ensureInputsPresent</code> input chunking across a large
               Java monorepo (+708 / -235) with call-graph flow, structure, and

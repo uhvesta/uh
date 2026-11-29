@@ -18,8 +18,8 @@ use super::cli::LanguageProvider;
 use super::forge::{self, DraftReviewComment, ForgeReviewSubmission, ReviewEvent};
 use super::github;
 use super::model::{
-    DiffHunk, GhAuthState, PeekResponse, RepoLineLink, RepoSymbolIndex, ReviewPayload,
-    StaticExportData,
+    DiffHunk, GhAuthState, PeekResponse, RefsResponse, RepoLineLink, RepoSymbolIndex,
+    ReviewPayload, StaticExportData,
 };
 use super::queue::ReviewQueue;
 use super::settings::{self, Settings, UiSettings};
@@ -160,6 +160,8 @@ struct ServerState {
     links_cache: RwLock<HashMap<String, Arc<[u8]>>>,
     /// Cached serialized JSON responses (or `None` for 404) for `GET /api/peek?id=<symbol_id>`.
     peek_cache: RwLock<HashMap<String, Option<Arc<[u8]>>>>,
+    /// Cached serialized JSON responses (or `None` for 404) for `GET /api/refs?id=<symbol_id>`.
+    refs_cache: RwLock<HashMap<String, Option<Arc<[u8]>>>>,
     /// Cached serialized JSON responses for `GET /api/ast-diff`.
     ast_diff_cache: RwLock<HashMap<AstDiffCacheKey, Arc<[u8]>>>,
     /// Optional explicit settings file override path.
@@ -232,6 +234,7 @@ pub(crate) fn serve_with_queue(
         review_json_cache: RwLock::new(None),
         links_cache: RwLock::new(HashMap::new()),
         peek_cache: RwLock::new(HashMap::new()),
+        refs_cache: RwLock::new(HashMap::new()),
         ast_diff_cache: RwLock::new(HashMap::new()),
         settings_path,
         symbol_index: RwLock::new(Arc::new(symbol_index.unwrap_or_default())),
@@ -325,6 +328,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> io::Result<(
         ("POST", "/api/settings") => handle_settings_post(&mut stream, state, &body),
         ("GET", "/api/links") => handle_links_get(&mut stream, state, query),
         ("GET", "/api/peek") => handle_peek_get(&mut stream, state, query),
+        ("GET", "/api/refs") => handle_refs_get(&mut stream, state, query),
         ("GET", "/api/ast-diff") => handle_ast_diff_get(&mut stream, state, query),
         ("GET", "/favicon.ico") => write_response(&mut stream, "204 No Content", "text/plain", b""),
         _ => write_response(
@@ -364,6 +368,9 @@ fn activate_review(
         cache.clear();
     }
     if let Ok(mut cache) = state.peek_cache.write() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = state.refs_cache.write() {
         cache.clear();
     }
     if let Ok(mut cache) = state.ast_diff_cache.write() {
@@ -818,6 +825,64 @@ fn handle_peek_get(stream: &mut TcpStream, state: &ServerState, query: &str) -> 
     )
 }
 
+/// Serves `GET /api/refs?id=<url-encoded symbol_id>` with thread-safe response caching.
+fn handle_refs_get(stream: &mut TcpStream, state: &ServerState, query: &str) -> io::Result<()> {
+    let Some(symbol_id) = query_param(query, "id").filter(|val| !val.is_empty()) else {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":"missing id parameter"}"#,
+        );
+    };
+    if let Ok(cache) = state.refs_cache.read()
+        && let Some(cached) = cache.get(&symbol_id)
+    {
+        return match cached {
+            Some(bytes) => write_response(
+                stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                bytes.as_ref(),
+            ),
+            None => write_response(
+                stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                br#"{"error":"symbol not found"}"#,
+            ),
+        };
+    }
+    let refs_opt = {
+        let sym_guard = state
+            .symbol_index
+            .read()
+            .map_err(|_poison| io::Error::other("lock poisoned"))?;
+        sym_guard.peek_references(&symbol_id)
+    };
+    let Some(response) = refs_opt else {
+        if let Ok(mut cache) = state.refs_cache.write() {
+            drop(cache.insert(symbol_id, None));
+        }
+        return write_response(
+            stream,
+            "404 Not Found",
+            "application/json; charset=utf-8",
+            br#"{"error":"symbol not found"}"#,
+        );
+    };
+    let json: Arc<[u8]> = Arc::from(serde_json::to_vec(&response).map_err(io::Error::other)?);
+    if let Ok(mut cache) = state.refs_cache.write() {
+        drop(cache.insert(symbol_id, Some(Arc::clone(&json))));
+    }
+    write_response(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        json.as_ref(),
+    )
+}
+
 /// Serves `GET /api/ast-diff` with lazy structural AST diff computation and thread-safe caching.
 ///
 /// Accepts either `symbol_id=<id>` or explicit `file`, `old_start`, `old_end`, `new_start`,
@@ -964,8 +1029,8 @@ pub(crate) fn build_static_export_data(
     symbol_index: Option<&RepoSymbolIndex>,
     language_provider: Option<&LanguageProvider>,
 ) -> StaticExportData {
-    let (links, peeks) = symbol_index.map_or_else(
-        || (BTreeMap::new(), BTreeMap::new()),
+    let (links, peeks, refs) = symbol_index.map_or_else(
+        || (BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
         |sym_idx| collect_static_links_and_peeks(payload, sym_idx),
     );
     let ast_diffs = language_provider.map_or_else(BTreeMap::new, |provider| {
@@ -975,20 +1040,27 @@ pub(crate) fn build_static_export_data(
     StaticExportData {
         links,
         peeks,
+        refs,
         ast_diffs,
     }
 }
 
-/// Collects precomputed `/api/links` and `/api/peek` maps for all touched files and remote targets.
+/// Precomputed `/api/links`, `/api/peek`, and `/api/refs` maps for static HTML exports.
+type StaticLinksPeeksRefs = (
+    BTreeMap<String, Vec<RepoLineLink>>,
+    BTreeMap<String, PeekResponse>,
+    BTreeMap<String, RefsResponse>,
+);
+
+/// Collects precomputed `/api/links`, `/api/peek`, and `/api/refs` maps for all touched files and
+/// visible/remote symbols.
 fn collect_static_links_and_peeks(
     payload: &ReviewPayload,
     sym_idx: &RepoSymbolIndex,
-) -> (
-    BTreeMap<String, Vec<RepoLineLink>>,
-    BTreeMap<String, PeekResponse>,
-) {
+) -> StaticLinksPeeksRefs {
     let mut links: BTreeMap<String, Vec<RepoLineLink>> = BTreeMap::new();
     let mut peeks: BTreeMap<String, PeekResponse> = BTreeMap::new();
+    let mut refs: BTreeMap<String, RefsResponse> = BTreeMap::new();
 
     let mut files: BTreeSet<&str> = BTreeSet::new();
     for file in &payload.files {
@@ -1045,12 +1117,26 @@ fn collect_static_links_and_peeks(
             let _: bool = remote_ids.insert(edge.to.clone());
         }
     }
-    for sym_id in remote_ids {
-        if let Some(peek) = sym_idx.peek_symbol(&sym_id) {
-            drop(peeks.insert(sym_id, peek));
+    for sym_id in &remote_ids {
+        if let Some(peek) = sym_idx.peek_symbol(sym_id) {
+            drop(peeks.insert(sym_id.clone(), peek));
         }
     }
-    (links, peeks)
+    let mut ref_targets: BTreeSet<&str> = BTreeSet::new();
+    for id in existing_flow
+        .iter()
+        .chain(existing_types.iter())
+        .copied()
+        .chain(remote_ids.iter().map(String::as_str))
+    {
+        let _: bool = ref_targets.insert(id);
+    }
+    for sym_id in ref_targets {
+        if let Some(ref_resp) = sym_idx.peek_references(sym_id) {
+            drop(refs.insert(sym_id.to_owned(), ref_resp));
+        }
+    }
+    (links, peeks, refs)
 }
 
 /// Precomputes scoped AST diffs for every modified/moved node in the diff DAGs.
@@ -1350,8 +1436,8 @@ mod tests {
 
     use super::{percent_decode, query_param, serve};
     use crate::model::{
-        GhAuthState, LayerDag, REVIEW_SCHEMA_VERSION, RepoLineLink, RepoSymbol, RepoSymbolIndex,
-        ReviewPayload, ReviewSource,
+        GhAuthState, LayerDag, REVIEW_SCHEMA_VERSION, RepoLineLink, RepoReference, RepoSymbol,
+        RepoSymbolIndex, ReviewPayload, ReviewSource,
     };
 
     #[test]
@@ -1395,13 +1481,26 @@ mod tests {
             vec![RepoLineLink {
                 line: 2,
                 token: "compute".to_owned(),
-                target_id: sym_id,
+                target_id: sym_id.clone(),
                 lens: "flow".to_owned(),
                 kind: "callable".to_owned(),
                 qualified_name: "src/util.rs::compute".to_owned(),
                 file: "src/util.rs".to_owned(),
                 start_line: 5,
                 end_line: 7,
+            }],
+        ));
+        drop(index.refs_by_target.insert(
+            sym_id,
+            vec![RepoReference {
+                from_id: "src/main.rs::run".to_owned(),
+                from_name: "run".to_owned(),
+                from_qualified_name: "src/main.rs::run".to_owned(),
+                lens: "flow".to_owned(),
+                dispatch: "direct".to_owned(),
+                file: "src/main.rs".to_owned(),
+                line: 2,
+                snippet: String::new(),
             }],
         ));
 
@@ -1477,6 +1576,21 @@ mod tests {
         let missing_resp =
             fetch("GET /api/peek?id=nonexistent HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(missing_resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        let refs_resp = fetch(
+            "GET /api/refs?id=src%2Futil.rs%3A%3Acompute HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(refs_resp.starts_with("HTTP/1.1 200 OK"));
+        let refs_body = refs_resp.split_once("\r\n\r\n").expect("http split").1;
+        let refs_json: Value = serde_json::from_str(refs_body).expect("refs json");
+        assert_eq!(refs_json["target_name"], "compute");
+        assert_eq!(refs_json["total"], 1_i32);
+        assert_eq!(refs_json["references"][0]["from_name"], "run");
+        assert_eq!(refs_json["references"][0]["file"], "src/main.rs");
+
+        let missing_refs_resp =
+            fetch("GET /api/refs?id=nonexistent HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(missing_refs_resp.starts_with("HTTP/1.1 404 Not Found"));
     }
 
     #[test]

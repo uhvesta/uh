@@ -852,6 +852,150 @@ button {
   color: var(--orange);
 }
 
+/* ===== Inline Peek References Panel ===== */
+.inline-refs-panel {
+  margin: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-panel);
+  overflow: hidden;
+  font-size: 12px;
+}
+
+.inline-refs-panel.is-nested-refs {
+  margin: 0;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.inline-refs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.inline-refs-title {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.inline-refs-title strong {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.inline-refs-count {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.refs-empty {
+  padding: 10px 12px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.refs-list {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.refs-row-wrap {
+  border-bottom: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.15));
+}
+
+.refs-row-wrap:last-child {
+  border-bottom: none;
+}
+
+.refs-row {
+  padding: 6px 10px;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.refs-row:hover {
+  background: var(--bg-hover);
+}
+
+.refs-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.refs-row-chev {
+  display: inline-flex;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.refs-row-caller {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.refs-dispatch-tag {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px dashed var(--border);
+  color: var(--text-tertiary);
+}
+
+.refs-row-loc {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 45%;
+}
+
+.refs-follow-btn {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.refs-row-snippet {
+  margin-top: 3px;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.refs-nested-peek {
+  padding: 4px 10px 8px 18px;
+  background: var(--bg-canvas);
+}
+
 .rail-ref-badge {
   flex-shrink: 0;
   font-family: var(--font-mono);

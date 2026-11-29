@@ -58,6 +58,9 @@ pub(crate) struct StaticExportData {
     /// Precomputed `/api/peek` responses keyed by symbol ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peeks: BTreeMap<String, PeekResponse>,
+    /// Precomputed `/api/refs` responses keyed by target symbol ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refs: BTreeMap<String, RefsResponse>,
     /// Precomputed `/api/ast-diff` responses keyed by `file|old_file|oldStart:oldEnd|newStart:newEnd|lang`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ast_diffs: BTreeMap<String, uhdiff_ast_diff::AstDiffResult>,
@@ -535,6 +538,41 @@ pub(crate) struct PeekResponse {
     pub lines: Vec<DiffLine>,
 }
 
+/// One incoming reference (caller or type-usage site) to a repository symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RepoReference {
+    /// Referencing symbol ID (caller function/method or referencing type).
+    pub from_id: String,
+    /// Short display name of the referencing symbol.
+    pub from_name: String,
+    /// Qualified display name of the referencing symbol.
+    pub from_qualified_name: String,
+    /// Graph lens of the referencing symbol (`"flow"` or `"structure"`).
+    pub lens: String,
+    /// Edge dispatch / relationship kind (`"direct"`, `"dynamic_dispatch"`, `"function_ref"`, etc.).
+    pub dispatch: String,
+    /// Declaring file path of the referencing symbol.
+    pub file: String,
+    /// 1-based line number of the reference site.
+    pub line: u32,
+    /// Trimmed source snippet of the referencing line.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
+}
+
+/// JSON response for `GET /api/refs?id=<symbol_id>`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RefsResponse {
+    /// Target symbol ID.
+    pub target_id: String,
+    /// Target symbol short name.
+    pub target_name: String,
+    /// Total incoming references across the repository.
+    pub total: usize,
+    /// Sorted, deduplicated references (capped for UI responsiveness).
+    pub references: Vec<RepoReference>,
+}
+
 /// Read-only index of all head-revision repository symbols and line links for on-demand peeks.
 #[derive(Debug, Default)]
 pub(crate) struct RepoSymbolIndex {
@@ -550,6 +588,8 @@ pub(crate) struct RepoSymbolIndex {
     pub symbols: HashMap<String, RepoSymbol>,
     /// Edge-derived clickable links keyed by caller/source `file`.
     pub links_by_file: HashMap<String, Vec<RepoLineLink>>,
+    /// Incoming references keyed by target symbol ID across full `head_dag` calls + types.
+    pub refs_by_target: HashMap<String, Vec<RepoReference>>,
     /// All indexed repo type symbol IDs keyed by short type name (for identifier matching).
     pub types_by_short_name: HashMap<String, Vec<String>>,
 }

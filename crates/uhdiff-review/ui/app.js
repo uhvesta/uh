@@ -805,9 +805,14 @@
     // Inline code peeks: Map<peekKey, { lineKey, targetId, targetLens, anchorLine }>
     openPeeks: new Map(),
     collapsedPeeks: new Set(),
-    // On-demand repo-wide links & symbol peeks fetched from local server
+    // Inline references drawers: Set<panelKey> (e.g. "main:<nodeId>" or "peek:<peekKey>")
+    openRefsPanels: new Set(),
+    // Expanded caller previews inside a references drawer: Map<refRowKey, { targetId, targetLens }>
+    openRefPeeks: new Map(),
+    // On-demand repo-wide links, symbol peeks & references fetched from local server
     remoteLinksByFile: new Map(), // filePath -> { status: "loading"|"ready"|"err", links }
     remotePeeksById: new Map(), // nodeId -> { status: "loading"|"ready"|"err", node, lens, lines }
+    remoteRefsById: new Map(), // nodeId -> { status: "loading"|"ready"|"err", total, references }
     astDiffByKey: new Map(), // scopeKey -> { status: "loading"|"ready"|"err", fallback, fallbackReason, baseByLine, headByLine }
     // Breadcrumb trail: Array<{ lens, displayMode, nodeId, file, symbolId }>
     trail: [],
@@ -2493,6 +2498,19 @@
         });
       }
     }
+    if (sd.refs && typeof sd.refs === "object") {
+      for (const [symId, data] of Object.entries(sd.refs)) {
+        if (!data || typeof data !== "object") continue;
+        state.remoteRefsById.set(symId, {
+          status: "ready",
+          total:
+            typeof data.total === "number"
+              ? data.total
+              : (data.references || []).length,
+          references: Array.isArray(data.references) ? data.references : [],
+        });
+      }
+    }
     if (sd.ast_diffs && typeof sd.ast_diffs === "object") {
       for (const [key, data] of Object.entries(sd.ast_diffs)) {
         if (!data || typeof data !== "object") continue;
@@ -2553,6 +2571,181 @@
       .catch(() => {
         state.remoteLinksByFile.set(filePath, { status: "err", links: [] });
       });
+  }
+
+  function buildFallbackRefsFromDags(nodeId) {
+    const refs = [];
+    const seen = new Set();
+    for (const lens of ["flow", "structure"]) {
+      const dag = dagForLens(lens);
+      if (!dag || !dag.edges) continue;
+      const nodeMap = buildNodeMap(dag);
+      for (let i = 0; i < dag.edges.length; i++) {
+        const e = dag.edges[i];
+        if (e.to !== nodeId) continue;
+        const fromNode = nodeMap.get(e.from);
+        if (!fromNode) continue;
+        const lines =
+          e.call_lines && e.call_lines.length > 0
+            ? e.call_lines
+            : [fromNode.start_line || 1];
+        for (let li = 0; li < lines.length; li++) {
+          const ln = lines[li];
+          const k = `${fromNode.file}:${ln}:${fromNode.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          refs.push({
+            from_id: fromNode.id,
+            from_name: fromNode.name,
+            from_qualified_name: fromNode.qualified_name || fromNode.name,
+            lens,
+            dispatch: e.dispatch || "direct",
+            file: fromNode.file || "",
+            line: ln,
+            snippet: "",
+          });
+        }
+      }
+    }
+    return refs;
+  }
+
+  function ensureRemoteRefs(nodeId) {
+    if (!nodeId || state.remoteRefsById.has(nodeId)) return;
+    if (!canFetchRemoteApi()) {
+      const fallback = buildFallbackRefsFromDags(nodeId);
+      state.remoteRefsById.set(nodeId, {
+        status: "ready",
+        total: fallback.length,
+        references: fallback,
+      });
+      return;
+    }
+    state.remoteRefsById.set(nodeId, {
+      status: "loading",
+      total: 0,
+      references: [],
+    });
+    fetch("/api/refs?id=" + encodeURIComponent(nodeId))
+      .then((resp) => {
+        if (!resp.ok) {
+          const fallback = buildFallbackRefsFromDags(nodeId);
+          state.remoteRefsById.set(nodeId, {
+            status: "ready",
+            total: fallback.length,
+            references: fallback,
+          });
+          renderReaderOnly(true);
+          return null;
+        }
+        return resp.json();
+      })
+      .then((data) => {
+        if (!data || typeof data !== "object") return;
+        const list = Array.isArray(data.references) ? data.references : [];
+        state.remoteRefsById.set(nodeId, {
+          status: "ready",
+          total: typeof data.total === "number" ? data.total : list.length,
+          references: list,
+        });
+        renderReaderOnly(true);
+      })
+      .catch(() => {
+        const fallback = buildFallbackRefsFromDags(nodeId);
+        state.remoteRefsById.set(nodeId, {
+          status: "ready",
+          total: fallback.length,
+          references: fallback,
+        });
+        renderReaderOnly(true);
+      });
+  }
+
+  function formatRefsButtonLabel(nodeId) {
+    const cached = state.remoteRefsById.get(nodeId);
+    if (cached && cached.status === "ready") {
+      return `Refs (${cached.total})`;
+    }
+    return "Refs";
+  }
+
+  function renderReferencesPanelHtml(
+    panelKey,
+    symbolId,
+    symbolName,
+    depth = 0,
+  ) {
+    ensureRemoteRefs(symbolId);
+    const entry = state.remoteRefsById.get(symbolId);
+    let bodyHtml = "";
+    let countText = "";
+    if (!entry || entry.status === "loading") {
+      bodyHtml = `<div class="refs-empty">Loading references…</div>`;
+    } else if (!entry.references || entry.references.length === 0) {
+      countText = "0";
+      bodyHtml = `<div class="refs-empty">No references found in this repository.</div>`;
+    } else {
+      countText =
+        entry.total > entry.references.length
+          ? `${entry.references.length} of ${entry.total}`
+          : String(entry.total);
+      const rows = [];
+      for (let i = 0; i < entry.references.length; i++) {
+        const ref = entry.references[i];
+        const refRowKey = `${panelKey}::ref:${i}:${ref.from_id}:${ref.line}`;
+        const isOpen = state.openRefPeeks.has(refRowKey);
+        const dispatchTag =
+          ref.dispatch && ref.dispatch !== "direct"
+            ? `<span class="refs-dispatch-tag">${escapeHtml(ref.dispatch === "function_ref" ? "ref" : ref.dispatch.replace(/_/g, " "))}</span>`
+            : "";
+        const inDag = Boolean(
+          buildNodeMap(dagForLens(ref.lens || "flow")).get(ref.from_id),
+        );
+        const followHtml = inDag
+          ? `<button type="button" class="pill-btn refs-follow-btn" data-follow-peek="${escapeHtml(ref.lens || "flow")}|${escapeHtml(ref.from_id)}" title="Jump to ${escapeHtml(ref.from_name)} in review">Follow →</button>`
+          : "";
+        const snippetHtml = ref.snippet
+          ? `<div class="refs-row-snippet"><code>${escapeHtml(ref.snippet)}</code></div>`
+          : "";
+        const nestedPeekHtml = isOpen
+          ? `<div class="refs-nested-peek">${renderInlinePeekCard(
+              refRowKey,
+              {
+                lineKey: refRowKey,
+                targetId: ref.from_id,
+                targetLens: ref.lens || "flow",
+              },
+              depth + 1,
+              symbolId,
+            )}</div>`
+          : "";
+        rows.push(`
+          <div class="refs-row-wrap${isOpen ? " is-open" : ""}">
+            <div class="refs-row" data-toggle-ref-peek="${escapeHtml(refRowKey)}" data-ref-target="${escapeHtml(ref.from_id)}" data-ref-lens="${escapeHtml(ref.lens || "flow")}" title="Click to peek ${escapeHtml(ref.from_qualified_name)} inline">
+              <div class="refs-row-top">
+                <span class="refs-row-chev">${chevronSvg(!isOpen)}</span>
+                <span class="refs-row-caller">${escapeHtml(ref.from_name || ref.from_qualified_name)}</span>
+                ${dispatchTag}
+                <span class="refs-row-loc">${escapeHtml(ref.file)}${ref.line ? `:${ref.line}` : ""}</span>
+                ${followHtml}
+              </div>
+              ${snippetHtml}
+            </div>
+            ${nestedPeekHtml}
+          </div>
+        `);
+      }
+      bodyHtml = `<div class="refs-list">${rows.join("")}</div>`;
+    }
+    return `
+      <div class="inline-refs-panel${depth > 0 ? " is-nested-refs" : ""}" data-refs-panel="${escapeHtml(panelKey)}">
+        <div class="inline-refs-header">
+          <span class="inline-refs-title">References to <strong>${escapeHtml(symbolName)}</strong>${countText ? ` <span class="inline-refs-count">${escapeHtml(countText)}</span>` : ""}</span>
+          <button type="button" class="icon-btn" data-close-refs="${escapeHtml(panelKey)}" aria-label="Close references">✕</button>
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
   }
 
   function ensureRemotePeek(nodeId, fallbackLens) {
@@ -3679,6 +3872,18 @@
     const followBtnHtml = isRemoteNode
       ? ""
       : `<button type="button" class="pill-btn" data-follow-peek="${escapeHtml(peek.targetLens)}|${escapeHtml(peek.targetId)}">Follow →</button>`;
+    const peekRefsKey = `peek:${peekKey}`;
+    const isPeekRefsOpen = state.openRefsPanels.has(peekRefsKey);
+    const peekRefsBtnHtml = `<button type="button" class="pill-btn refs-toggle-btn${isPeekRefsOpen ? " is-on" : ""}" data-toggle-refs="${escapeHtml(peekRefsKey)}" data-refs-symbol="${escapeHtml(node.id)}" title="Peek all references to ${escapeHtml(displayQualName(node))} across the repo">${escapeHtml(formatRefsButtonLabel(node.id))}</button>`;
+    const peekRefsPanelHtml =
+      !isCollapsed && isPeekRefsOpen
+        ? renderReferencesPanelHtml(
+            peekRefsKey,
+            node.id,
+            displayQualName(node),
+            depth + 1,
+          )
+        : "";
     // The footer repeats the header's collapse + "looked" controls for peeks
     // tall enough that the header has scrolled away; a short peek has its
     // header in view, so a second action bar is only noise.
@@ -3709,11 +3914,13 @@
             <span class="inline-peek-file">${escapeHtml(loc)}</span>
           </div>
           <div class="inline-peek-actions">
+            ${peekRefsBtnHtml}
             ${lookBtnHtml}
             ${followBtnHtml}
             <button type="button" class="icon-btn" data-close-peek="${escapeHtml(peekKey)}" aria-label="Close peek">✕</button>
           </div>
         </div>
+        ${peekRefsPanelHtml}
         ${isCollapsed ? "" : `<div class="inline-peek-body${state.expandPeeksInline ? " is-expanded" : ""}">${bodyHtml}</div>`}
         ${footerHtml}
       </div>
@@ -6672,11 +6879,19 @@
         ? astContext.fallbackReason || "fallback"
         : null;
 
+    const mainRefsKey = `main:${node.id}`;
+    const isMainRefsOpen = state.openRefsPanels.has(mainRefsKey);
+    const mainRefsBtnHtml =
+      node.status === "removed"
+        ? ""
+        : `<button type="button" class="pill-btn refs-toggle-btn${isMainRefsOpen ? " is-on" : ""}" data-toggle-refs="${escapeHtml(mainRefsKey)}" data-refs-symbol="${escapeHtml(node.id)}" title="Peek all references to ${escapeHtml(displayQualName(node))} across the repo">${escapeHtml(formatRefsButtonLabel(node.id))}</button>`;
+
     codeHeaderEl.innerHTML = `
       <div class="code-header-left">
         ${trailBackBtn}
         <span class="code-header-file"><span class="code-header-dir">${escapeHtml(dir)}</span><strong>${escapeHtml(name || node.file)}</strong></span>
         ${stTag}
+        ${mainRefsBtnHtml}
       </div>
       ${renderCommonControls({ canWhole, canSymbolFullFile, canExploreFull, isFullFile: Boolean(showSymbolFullFile), lookTarget: node.changed, looked, astFallback })}
     `;
@@ -6708,13 +6923,23 @@
       !showSymbolFullFile && (!explore || !state.exploreFullFile)
         ? dedentSegments(segments)
         : segments;
-    viewportEl.innerHTML = renderDiffSegments(
-      node.file,
-      displaySegments,
-      linkMaps,
-      true,
-      astContext,
-    );
+    const mainRefsPanelHtml = isMainRefsOpen
+      ? renderReferencesPanelHtml(
+          mainRefsKey,
+          node.id,
+          displayQualName(node),
+          0,
+        )
+      : "";
+    viewportEl.innerHTML =
+      mainRefsPanelHtml +
+      renderDiffSegments(
+        node.file,
+        displaySegments,
+        linkMaps,
+        true,
+        astContext,
+      );
     refreshDiffNavigation(Boolean(showSymbolFullFile));
   }
 
@@ -10438,6 +10663,48 @@
         }
       }
       renderReaderOnly(true, anchor);
+      return;
+    }
+
+    const toggleRefsBtn = target.closest("[data-toggle-refs]");
+    if (toggleRefsBtn) {
+      const panelKey = toggleRefsBtn.dataset.toggleRefs;
+      const symId = toggleRefsBtn.dataset.refsSymbol || "";
+      if (state.openRefsPanels.has(panelKey)) {
+        state.openRefsPanels.delete(panelKey);
+        for (const rk of Array.from(state.openRefPeeks.keys())) {
+          if (rk.startsWith(`${panelKey}::`)) state.openRefPeeks.delete(rk);
+        }
+      } else {
+        state.openRefsPanels.add(panelKey);
+        if (symId) ensureRemoteRefs(symId);
+      }
+      renderReaderOnly(true);
+      return;
+    }
+
+    const closeRefsBtn = target.closest("[data-close-refs]");
+    if (closeRefsBtn) {
+      const panelKey = closeRefsBtn.dataset.closeRefs;
+      state.openRefsPanels.delete(panelKey);
+      for (const rk of Array.from(state.openRefPeeks.keys())) {
+        if (rk.startsWith(`${panelKey}::`)) state.openRefPeeks.delete(rk);
+      }
+      renderReaderOnly(true);
+      return;
+    }
+
+    const toggleRefPeek = target.closest("[data-toggle-ref-peek]");
+    if (toggleRefPeek && !target.closest("[data-follow-peek]")) {
+      const rk = toggleRefPeek.dataset.toggleRefPeek;
+      const tid = toggleRefPeek.dataset.refTarget || "";
+      const tlens = toggleRefPeek.dataset.refLens || "flow";
+      if (state.openRefPeeks.has(rk)) {
+        state.openRefPeeks.delete(rk);
+      } else {
+        state.openRefPeeks.set(rk, { targetId: tid, targetLens: tlens });
+      }
+      renderReaderOnly(true);
       return;
     }
 

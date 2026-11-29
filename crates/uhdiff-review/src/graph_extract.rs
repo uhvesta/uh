@@ -4,6 +4,7 @@ use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use core::num::NonZero;
+use core::slice;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, BufWriter, Read as _, Write as _};
@@ -22,9 +23,10 @@ use uhdiff_pipeline::pipeline::{self, BoundaryMode, DagLayer, DagOptions, DualDa
 use uhdiff_report::{Dag, DagEdge, DagNode, DagNodeKind, ExternalBoundary};
 
 use super::model::{
-    DiffHunk, DiffLine, LayerDag, LinksResponse, PeekNode, PeekResponse, RepoLineLink, RepoSymbol,
-    RepoSymbolIndex, ReviewDagEdge, ReviewDagNode, ReviewExternal, ReviewFile, ReviewInlayDiff,
-    ReviewInternalCall, ReviewMember, ReviewMemberDiff, ReviewUnresolved,
+    DiffHunk, DiffLine, LayerDag, LinksResponse, PeekNode, PeekResponse, RefsResponse,
+    RepoLineLink, RepoReference, RepoSymbol, RepoSymbolIndex, ReviewDagEdge, ReviewDagNode,
+    ReviewExternal, ReviewFile, ReviewInlayDiff, ReviewInternalCall, ReviewMember,
+    ReviewMemberDiff, ReviewUnresolved,
 };
 use super::patch::{classify_path, is_generated_path};
 
@@ -4014,6 +4016,7 @@ fn build_repo_symbol_index(
         file_text_cache: RwLock::new(HashMap::new()),
         symbols: HashMap::with_capacity(total_nodes),
         links_by_file: HashMap::new(),
+        refs_by_target: HashMap::new(),
         types_by_short_name: HashMap::new(),
     };
 
@@ -4031,6 +4034,21 @@ fn build_repo_symbol_index(
     }
     #[expect(
         clippy::iter_over_hash_type,
+        reason = "sorts and deduplicates each target symbol's reference list independently in place"
+    )]
+    for refs in index.refs_by_target.values_mut() {
+        refs.sort_by(|lhs, rhs| {
+            lhs.file
+                .cmp(&rhs.file)
+                .then_with(|| lhs.line.cmp(&rhs.line))
+                .then_with(|| lhs.from_id.cmp(&rhs.from_id))
+        });
+        refs.dedup_by(|lhs, rhs| {
+            lhs.file == rhs.file && lhs.line == rhs.line && lhs.from_id == rhs.from_id
+        });
+    }
+    #[expect(
+        clippy::iter_over_hash_type,
         reason = "sorts and deduplicates each type name's candidate list independently in place"
     )]
     for ids in index.types_by_short_name.values_mut() {
@@ -4042,6 +4060,10 @@ fn build_repo_symbol_index(
 }
 
 /// Indexes all nodes and edges of one full head-revision [`Dag`] layer into `index`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass indexing of repo symbols, outgoing file links, and incoming references"
+)]
 fn index_dag_layer(
     dag: &Dag,
     is_types: bool,
@@ -4091,7 +4113,7 @@ fn index_dag_layer(
     }
 
     for edge in dag.edges.iter().chain(&dag.intra_scc_edges) {
-        if ext_ids.contains(edge.to.as_str()) || edge.call_lines.is_empty() {
+        if ext_ids.contains(edge.to.as_str()) {
             continue;
         }
         let Some(&from_node) = node_by_id.get(edge.from.as_str()) else {
@@ -4103,6 +4125,34 @@ fn index_dag_layer(
         let Some(target_sym) = index.symbols.get(&edge.to) else {
             continue;
         };
+
+        // Record incoming reference(s) for `GET /api/refs?id=<target_id>`.
+        let dispatch_label = dispatch_str(edge.dispatch);
+        let ref_lines: &[u32] = if edge.call_lines.is_empty() {
+            slice::from_ref(&from_node.start_line)
+        } else {
+            edge.call_lines.as_slice()
+        };
+        let target_refs = index.refs_by_target.entry(edge.to.clone()).or_default();
+        for &ref_line in ref_lines {
+            if ref_line == 0 {
+                continue;
+            }
+            target_refs.push(RepoReference {
+                from_id: from_node.id.clone(),
+                from_name: from_node.name.clone(),
+                from_qualified_name: from_node.qualified_name.clone(),
+                lens: lens.to_owned(),
+                dispatch: dispatch_label.to_owned(),
+                file: from_node.file.clone(),
+                line: ref_line,
+                snippet: String::new(),
+            });
+        }
+
+        if edge.call_lines.is_empty() {
+            continue;
+        }
         let token = if target_sym.kind == "recursive_group"
             && let Some(member) = edge.to_member.as_deref()
         {
@@ -4454,6 +4504,50 @@ impl RepoSymbolIndex {
             },
             lens: sym.lens.clone(),
             lines,
+        })
+    }
+
+    /// Returns incoming references across the repository for `symbol_id`, populating a trimmed
+    /// source-line snippet for each reference site on demand.
+    pub(crate) fn peek_references(&self, symbol_id: &str) -> Option<RefsResponse> {
+        let sym = self.symbols.get(symbol_id)?;
+        let raw_refs = self
+            .refs_by_target
+            .get(symbol_id)
+            .map_or(&[][..], Vec::as_slice);
+        let total = raw_refs.len();
+        let max_refs: usize = 200;
+        let mut references = Vec::with_capacity(total.min(max_refs));
+        let mut file_cache: HashMap<&str, Option<Arc<str>>> = HashMap::new();
+
+        for item in raw_refs.iter().take(max_refs) {
+            let source_opt = file_cache
+                .entry(item.file.as_str())
+                .or_insert_with(|| self.read_file_text_arc(&item.file));
+            let snippet = source_opt
+                .as_deref()
+                .and_then(|src| {
+                    let idx = usize::try_from(item.line.saturating_sub(1)).ok()?;
+                    src.lines().nth(idx)
+                })
+                .map_or_else(String::new, |line_text| line_text.trim().to_owned());
+            references.push(RepoReference {
+                from_id: item.from_id.clone(),
+                from_name: item.from_name.clone(),
+                from_qualified_name: item.from_qualified_name.clone(),
+                lens: item.lens.clone(),
+                dispatch: item.dispatch.clone(),
+                file: item.file.clone(),
+                line: item.line,
+                snippet,
+            });
+        }
+
+        Some(RefsResponse {
+            target_id: sym.id.clone(),
+            target_name: sym.name.clone(),
+            total,
+            references,
         })
     }
 }

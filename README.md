@@ -43,6 +43,14 @@ See [examples/README.md](examples/README.md) for the full breakdown and local ra
 
 ## Install
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install uhvesta/tap/uh
+```
+
+### Prebuilt Binary or Source
+
 Download a prebuilt single `uh` binary from [GitHub Releases](https://github.com/uhvesta/uh/releases) (`darwin_arm64`, `linux_amd64`, `linux_arm64`), or build from source with Bazel (`bazel build -c opt //:uh`) or Cargo (`cargo build --release`).
 
 ```bash

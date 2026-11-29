@@ -321,6 +321,10 @@ pub(crate) struct ReviewInlayDiff {
     /// Lens (`"flow"` or `"structure"`) for `target_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_lens: Option<String>,
+    /// Placement anchor relative to `token`: `"before_dot"`, `"after_binding"`, `"after_field"`,
+    /// or `None` (default: right after `token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
 }
 
 /// One field, embedded type, or implemented interface entry on a type node.

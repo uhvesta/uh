@@ -3204,38 +3204,61 @@
         const findInlayOffset = (inlay) => {
           const tok = inlay.token || "";
           if (!tok) return text.length;
-          let bestIdx = -1;
-          let searchFrom = 0;
-          while (searchFrom <= text.length - tok.length) {
-            const idx = text.indexOf(tok, searchFrom);
-            if (idx === -1) break;
-            const prevCh = idx > 0 ? text[idx - 1] : "";
-            const nextCh =
-              idx + tok.length < text.length ? text[idx + tok.length] : "";
-            if (!isIdentCh(prevCh) && !isIdentCh(nextCh)) {
-              const afterRest = text.slice(idx + tok.length).trimStart();
-              const looksLikeCall =
-                afterRest.startsWith("(") ||
-                afterRest.startsWith("::<") ||
-                afterRest.startsWith("<");
-              if (looksLikeCall) {
-                bestIdx = idx;
-                break;
+          const anchor =
+            inlay.anchor ||
+            (inlay.kind === "type" ? "after_token" : "after_token");
+          const findMatchingToken = (predicate) => {
+            let fallback = -1;
+            let searchFrom = 0;
+            while (searchFrom <= text.length - tok.length) {
+              const idx = text.indexOf(tok, searchFrom);
+              if (idx === -1) break;
+              const prevCh = idx > 0 ? text[idx - 1] : "";
+              const nextCh =
+                idx + tok.length < text.length ? text[idx + tok.length] : "";
+              if (!isIdentCh(prevCh) && !isIdentCh(nextCh)) {
+                if (predicate(idx)) return idx;
+                if (fallback === -1) fallback = idx;
               }
-              if (bestIdx === -1) bestIdx = idx;
+              searchFrom = idx + 1;
             }
-            searchFrom = idx + 1;
+            return fallback;
+          };
+
+          if (anchor === "after_binding") {
+            const eqIdx = text.indexOf("=");
+            const idx = findMatchingToken((i) => eqIdx === -1 || i < eqIdx);
+            return idx === -1 ? text.length : idx + tok.length;
           }
-          if (bestIdx === -1) return text.length;
-          if (inlay.kind === "type") {
-            if (bestIdx >= 2 && text.slice(bestIdx - 2, bestIdx) === "->") {
-              return bestIdx - 2;
-            }
-            if (bestIdx >= 1 && text[bestIdx - 1] === ".") {
-              return bestIdx - 1;
-            }
+          if (anchor === "after_field") {
+            const idx = findMatchingToken((i) => {
+              const dot = i >= 1 && text[i - 1] === ".";
+              const arrow = i >= 2 && text.slice(i - 2, i) === "->";
+              const after = text.slice(i + tok.length).trimStart();
+              return (dot || arrow) && !after.startsWith("(");
+            });
+            return idx === -1 ? text.length : idx + tok.length;
           }
-          return bestIdx + tok.length;
+          if (anchor === "before_dot") {
+            const idx = findMatchingToken((i) => {
+              const dot = i >= 1 && text[i - 1] === ".";
+              const arrow = i >= 2 && text.slice(i - 2, i) === "->";
+              return dot || arrow;
+            });
+            if (idx === -1) return text.length;
+            if (idx >= 2 && text.slice(idx - 2, idx) === "->") return idx - 2;
+            if (idx >= 1 && text[idx - 1] === ".") return idx - 1;
+            return idx + tok.length;
+          }
+          const idx = findMatchingToken((i) => {
+            const after = text.slice(i + tok.length).trimStart();
+            return (
+              after.startsWith("(") ||
+              after.startsWith("::<") ||
+              after.startsWith("<")
+            );
+          });
+          return idx === -1 ? text.length : idx + tok.length;
         };
         for (const inlay of inlays) {
           const prefix = inlay.kind === "type" ? ":" : "→";

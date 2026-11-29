@@ -277,6 +277,166 @@ struct DiffContext<'ctx> {
     head_lines_by_path: &'ctx HashMap<&'ctx str, &'ctx [String]>,
     /// Loaded base-side source lines keyed by base file path (for moved-symbol detection).
     base_lines_by_path: &'ctx HashMap<String, Vec<String>>,
+    /// Precomputed Base -> Head return-type, field-type, and type-alias diffs for inline inlays.
+    inlay_index: &'ctx ChangedTypeInlayIndex,
+}
+
+/// Precomputed language-agnostic diffs of callable return types, struct/class field types, and
+/// type-alias targets between Base and Head HIR for inline LSP-style diff inlays.
+struct ChangedTypeInlayIndex {
+    /// `(head_file, callable_name) -> (old_return_type, new_return_type)`.
+    returns: BTreeMap<(String, String), (String, String)>,
+    /// Unambiguous `field_name -> (old_field_type, new_field_type)`.
+    fields: BTreeMap<String, (String, String)>,
+    /// Unambiguous `alias_name -> (old_alias_target, new_alias_target)`.
+    aliases: BTreeMap<String, (String, String)>,
+}
+
+impl ChangedTypeInlayIndex {
+    /// Builds the inlay diff lookup tables in a single pass over Base and Head HIR.
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "results are stored in deterministic BTreeMaps with unambiguous conflict handling"
+    )]
+    fn build(
+        base_hir: &HirLookupIndex<'_>,
+        head_hir: &HirLookupIndex<'_>,
+        old_paths: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut returns: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+        let mut field_candidates: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+        let mut alias_candidates: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+
+        for (&head_file, head_idx) in &head_hir.by_file {
+            let base_file = old_paths.get(head_file).map_or(head_file, String::as_str);
+            let Some(base_idx) = base_hir.by_file.get(base_file) else {
+                continue;
+            };
+
+            // 1. Callable return-type diffs.
+            for (&cb_name, head_cbs) in &head_idx.callables_by_name {
+                let Some(base_cbs) = base_idx.callables_by_name.get(cb_name) else {
+                    continue;
+                };
+                if head_cbs.len() != 1 || base_cbs.len() != 1 {
+                    continue;
+                }
+                let (Some(h_cb), Some(b_cb)) = (head_cbs.first(), base_cbs.first()) else {
+                    continue;
+                };
+                let old_ret = format_return_types(&b_cb.return_types);
+                let new_ret = format_return_types(&h_cb.return_types);
+                if !old_ret.is_empty() && !new_ret.is_empty() && old_ret != new_ret {
+                    drop(returns.insert(
+                        (head_file.to_owned(), cb_name.to_owned()),
+                        (old_ret, new_ret),
+                    ));
+                }
+            }
+
+            // 2. Field-type diffs and type-alias target diffs.
+            for (&ty_name, head_tys) in &head_idx.types_by_name {
+                let Some(base_tys) = base_idx.types_by_name.get(ty_name) else {
+                    continue;
+                };
+                if head_tys.len() != 1 || base_tys.len() != 1 {
+                    continue;
+                }
+                let (Some(h_ty), Some(b_ty)) = (head_tys.first(), base_tys.first()) else {
+                    continue;
+                };
+
+                // Type alias target change (`type UserId = i32` -> `type UserId = u64`).
+                if h_ty.kind == TypeKind::Alias
+                    && b_ty.kind == TypeKind::Alias
+                    && let (Some(old_t), Some(new_t)) = (&b_ty.alias_target, &h_ty.alias_target)
+                {
+                    let ot = old_t.trim();
+                    let nt = new_t.trim();
+                    if !ot.is_empty() && !nt.is_empty() && ot != nt {
+                        record_unambiguous(
+                            &mut alias_candidates,
+                            ty_name,
+                            (ot.to_owned(), nt.to_owned()),
+                        );
+                    }
+                }
+
+                // Struct/class field type change (`client: HttpClient` -> `client: GrpcClient`).
+                for h_fld in &h_ty.fields {
+                    let Some(fname) = h_fld.name.as_deref() else {
+                        continue;
+                    };
+                    if fname.len() < 2 || h_fld.type_name.trim().is_empty() {
+                        continue;
+                    }
+                    let Some(b_fld) = b_ty
+                        .fields
+                        .iter()
+                        .find(|bf| bf.name.as_deref() == Some(fname))
+                    else {
+                        continue;
+                    };
+                    let ot = b_fld.type_name.trim();
+                    let nt = h_fld.type_name.trim();
+                    if !ot.is_empty() && ot != nt {
+                        record_unambiguous(
+                            &mut field_candidates,
+                            fname,
+                            (ot.to_owned(), nt.to_owned()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let fields = field_candidates
+            .into_iter()
+            .filter_map(|(key, val)| val.map(|pair| (key, pair)))
+            .collect();
+        let aliases = alias_candidates
+            .into_iter()
+            .filter_map(|(key, val)| val.map(|pair| (key, pair)))
+            .collect();
+        Self {
+            returns,
+            fields,
+            aliases,
+        }
+    }
+}
+
+/// Inserts `(old, new)` into `map` if unambiguous; marks `None` on conflicting diffs for the same key.
+fn record_unambiguous(
+    map: &mut BTreeMap<String, Option<(String, String)>>,
+    key: &str,
+    pair: (String, String),
+) {
+    match map.get_mut(key) {
+        None => {
+            drop(map.insert(key.to_owned(), Some(pair)));
+        }
+        Some(Some(existing)) if *existing == pair => {}
+        Some(slot) => {
+            *slot = None;
+        }
+    }
+}
+
+/// Formats a callable's return types into a compact deduplicated display label.
+fn format_return_types(types: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for raw in types {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !unique.contains(&trimmed) {
+            unique.push(trimmed);
+        }
+    }
+    match unique.as_slice() {
+        [] => String::new(),
+        [single] => (*single).to_owned(),
+        many => format!("({})", many.join(", ")),
+    }
 }
 
 /// Result of matching nodes between `base_dag` and `head_dag`.
@@ -356,6 +516,7 @@ pub(crate) fn build_diff_layers(
         })
         .collect();
 
+    let inlay_index = ChangedTypeInlayIndex::build(&base_hir, &head_hir, &old_paths);
     let fn_ctx = DiffContext {
         is_types: false,
         registry,
@@ -367,6 +528,7 @@ pub(crate) fn build_diff_layers(
         base_hir: &base_hir,
         head_lines_by_path: &head_lines_by_path,
         base_lines_by_path: &base_lines_by_path,
+        inlay_index: &inlay_index,
     };
     let ty_ctx = DiffContext {
         is_types: true,
@@ -1527,9 +1689,32 @@ fn build_node_inlay_diffs(
                 new_label: display_new_label,
                 target_id: Some(edge.to.clone()),
                 target_lens: Some("flow".to_owned()),
+                anchor: (kind == "type").then(|| "before_dot".to_owned()),
             });
         }
     }
+
+    collect_return_type_inlays(
+        head_node,
+        base_node,
+        status,
+        outgoing_diff_edges,
+        head_lines,
+        base_lines,
+        ctx.inlay_index,
+        &mut seen,
+        &mut out,
+    );
+    collect_field_and_alias_inlays(
+        head_node,
+        base_node,
+        status,
+        head_lines,
+        base_lines,
+        ctx.inlay_index,
+        &mut seen,
+        &mut out,
+    );
 
     out.sort_by(|lhs, rhs| {
         lhs.line
@@ -1537,6 +1722,273 @@ fn build_node_inlay_diffs(
             .then_with(|| lhs.token.cmp(&rhs.token))
     });
     out
+}
+
+/// Emits `: -OldRet +NewRet` inlays beside the bound variable on unedited assignment lines
+/// (`let x = foo()`, `x := foo()`, `const x = foo()`, `x = foo()`) when `foo`'s return type changed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches unedited call lines against precomputed return-type diffs"
+)]
+fn collect_return_type_inlays(
+    head_node: &DagNode,
+    base_node: &DagNode,
+    status: &str,
+    outgoing_diff_edges: &[&ReviewDagEdge],
+    head_lines: Option<&[String]>,
+    base_lines: Option<&Vec<String>>,
+    inlay_index: &ChangedTypeInlayIndex,
+    seen: &mut HashSet<(u32, String, String)>,
+    out: &mut Vec<ReviewInlayDiff>,
+) {
+    if inlay_index.returns.is_empty() {
+        return;
+    }
+    let Some(h_lines) = head_lines else {
+        return;
+    };
+    for edge in outgoing_diff_edges {
+        if edge.dispatch == "bridge" || edge.status == "removed" {
+            continue;
+        }
+        let Some((target_file, target_sym)) = edge.to.split_once("::") else {
+            continue;
+        };
+        let target_name = target_sym.split('#').next().unwrap_or(target_sym);
+        let Some((old_ret, new_ret)) = inlay_index
+            .returns
+            .get(&(target_file.to_owned(), target_name.to_owned()))
+            .or_else(|| {
+                inlay_index
+                    .returns
+                    .get(&(target_file.to_owned(), callee_tail(target_name).to_owned()))
+            })
+        else {
+            continue;
+        };
+        for &head_line in &edge.call_lines {
+            if head_line < head_node.start_line || head_line > head_node.end_line {
+                continue;
+            }
+            if map_unchanged_head_to_base_line(
+                head_line, head_node, base_node, status, head_lines, base_lines,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            let Some(line_text) = usize::try_from(head_line.saturating_sub(1))
+                .ok()
+                .and_then(|idx| h_lines.get(idx))
+            else {
+                continue;
+            };
+            let Some(var_name) = extract_lhs_binding_var(line_text) else {
+                continue;
+            };
+            if !seen.insert((head_line, var_name.clone(), new_ret.clone())) {
+                continue;
+            }
+            out.push(ReviewInlayDiff {
+                line: head_line,
+                token: var_name,
+                kind: "type".to_owned(),
+                old_label: old_ret.clone(),
+                new_label: new_ret.clone(),
+                target_id: Some(edge.to.clone()),
+                target_lens: Some("flow".to_owned()),
+                anchor: Some("after_binding".to_owned()),
+            });
+        }
+    }
+}
+
+/// Emits `: -OldField +NewField` inlays after `.field` / `->field` accesses and `: -OldAlias +NewAlias`
+/// inlays after type-alias uses on unedited lines inside `head_node`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scans unedited lines of one node for changed field accesses and type-alias uses"
+)]
+fn collect_field_and_alias_inlays(
+    head_node: &DagNode,
+    base_node: &DagNode,
+    status: &str,
+    head_lines: Option<&[String]>,
+    base_lines: Option<&Vec<String>>,
+    inlay_index: &ChangedTypeInlayIndex,
+    seen: &mut HashSet<(u32, String, String)>,
+    out: &mut Vec<ReviewInlayDiff>,
+) {
+    if inlay_index.fields.is_empty() && inlay_index.aliases.is_empty() {
+        return;
+    }
+    let Some(h_lines) = head_lines else {
+        return;
+    };
+    for head_line in head_node.start_line..=head_node.end_line {
+        if map_unchanged_head_to_base_line(
+            head_line, head_node, base_node, status, head_lines, base_lines,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        let Some(line_text) = usize::try_from(head_line.saturating_sub(1))
+            .ok()
+            .and_then(|idx| h_lines.get(idx))
+        else {
+            continue;
+        };
+        let trimmed = line_text.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Field-type changes: `.field` or `->field` not followed by `(`.
+        for (fname, (old_ty, new_ty)) in &inlay_index.fields {
+            if has_field_access(line_text, fname)
+                && seen.insert((head_line, fname.clone(), new_ty.clone()))
+            {
+                out.push(ReviewInlayDiff {
+                    line: head_line,
+                    token: fname.clone(),
+                    kind: "type".to_owned(),
+                    old_label: old_ty.clone(),
+                    new_label: new_ty.clone(),
+                    target_id: None,
+                    target_lens: None,
+                    anchor: Some("after_field".to_owned()),
+                });
+            }
+        }
+
+        // Type-alias target changes: standalone identifier `alias_name` (skipping `type X = ...`).
+        for (alias_name, (old_t, new_t)) in &inlay_index.aliases {
+            if !trimmed.starts_with("type ")
+                && !trimmed.starts_with("pub type ")
+                && !trimmed.starts_with("typealias ")
+                && !trimmed.starts_with("using ")
+                && has_standalone_ident(line_text, alias_name)
+                && seen.insert((head_line, alias_name.clone(), new_t.clone()))
+            {
+                out.push(ReviewInlayDiff {
+                    line: head_line,
+                    token: alias_name.clone(),
+                    kind: "type".to_owned(),
+                    old_label: old_t.clone(),
+                    new_label: new_t.clone(),
+                    target_id: None,
+                    target_lens: None,
+                    anchor: None,
+                });
+            }
+        }
+    }
+}
+
+/// Extracts the bound variable identifier from an unannotated assignment line across languages
+/// (`let [mut] x = ...`, `const x = ...`, `var x = ...`, `auto x = ...`, `x := ...`, `x = ...`).
+fn extract_lhs_binding_var(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    // Split on `:=` first (Go), else single `=` (excluding `==`, `!=`, `<=`, `>=`, `=>`).
+    let lhs = if let Some((left, _)) = trimmed.split_once(":=") {
+        left.trim()
+    } else {
+        let eq_pos = find_single_equals(trimmed)?;
+        trimmed.get(..eq_pos)?.trim()
+    };
+    // Skip lines that already have an explicit type annotation (`let x: Foo = ...`).
+    if lhs.contains(':') {
+        return None;
+    }
+    let rest = lhs
+        .strip_prefix("let mut ")
+        .or_else(|| lhs.strip_prefix("let "))
+        .or_else(|| lhs.strip_prefix("const "))
+        .or_else(|| lhs.strip_prefix("var "))
+        .or_else(|| lhs.strip_prefix("val "))
+        .or_else(|| lhs.strip_prefix("auto "))
+        .or_else(|| lhs.strip_prefix("final var "))
+        .unwrap_or(lhs)
+        .trim();
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        || rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+/// Finds the byte offset of the first standalone `=` assignment operator in `text`.
+fn find_single_equals(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte != b'=' {
+            continue;
+        }
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|prev_idx| bytes.get(prev_idx))
+            .copied();
+        let next = bytes.get(idx.saturating_add(1)).copied();
+        if matches!(prev, Some(b'=' | b'!' | b'<' | b'>' | b':'))
+            || matches!(next, Some(b'=' | b'>'))
+        {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+/// Returns `true` if `line` contains `.field` or `->field` (with identifier boundary and not a call).
+fn has_field_access(line: &str, field: &str) -> bool {
+    let bytes = line.as_bytes();
+    let flen = field.len();
+    let mut start = 0;
+    while let Some(rel) = line.get(start..).and_then(|sub| sub.find(field)) {
+        let idx = start.saturating_add(rel);
+        let preceded_by_dot = idx >= 1 && bytes.get(idx.saturating_sub(1)) == Some(&b'.');
+        let preceded_by_arrow = idx >= 2
+            && bytes.get(idx.saturating_sub(2)) == Some(&b'-')
+            && bytes.get(idx.saturating_sub(1)) == Some(&b'>');
+        let after_idx = idx.saturating_add(flen);
+        let after_byte = bytes.get(after_idx).copied();
+        let ident_end = !after_byte.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
+        let not_call = line
+            .get(after_idx..)
+            .is_none_or(|rest| !rest.trim_start().starts_with('('));
+        if (preceded_by_dot || preceded_by_arrow) && ident_end && not_call {
+            return true;
+        }
+        start = idx.saturating_add(1);
+    }
+    false
+}
+
+/// Returns `true` if `line` contains `ident` at word boundaries.
+fn has_standalone_ident(line: &str, ident: &str) -> bool {
+    let bytes = line.as_bytes();
+    let ilen = ident.len();
+    let mut start = 0;
+    while let Some(rel) = line.get(start..).and_then(|sub| sub.find(ident)) {
+        let idx = start.saturating_add(rel);
+        let prev_ok = idx == 0
+            || !bytes
+                .get(idx.saturating_sub(1))
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == b'_');
+        let next_ok = !bytes
+            .get(idx.saturating_add(ilen))
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx.saturating_add(1);
+    }
+    false
 }
 
 /// Maps `head_line` to its matching `base_line` only when the line's source text is identical
@@ -5691,6 +6143,323 @@ def bzl_shifted_edit(x):
                 "{reorder_edit} genuinely reordered past siblings and must have moved == true"
             );
         }
+
+        drop(fs::remove_dir_all(&repo));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-language fixture testing return-type, field-type, and alias-target inlays"
+    )]
+    fn inline_return_field_and_alias_inlays_work_across_languages() {
+        let repo = make_temp_repo("inlay_ret_field_alias");
+
+        // --- BASE COMMIT ---
+        write_file(
+            &repo,
+            "rust/src/lib.rs",
+            "\
+pub type UserId = i32;
+
+pub struct HttpClient;
+pub struct GrpcClient;
+
+pub struct App {
+    pub client: HttpClient,
+}
+
+pub fn next_id() -> i32 {
+    1
+}
+
+pub fn run_app(app: &App, id: UserId) {
+    let assigned = next_id();
+    let _ = (&app.client, assigned, id);
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "go/app.go",
+            "\
+package app
+
+type OrderId = int32
+
+type OldTransport struct{}
+type NewTransport struct{}
+
+type Worker struct {
+    transport OldTransport
+}
+
+func FetchCode() int32 {
+    return 1
+}
+
+func RunWorker(w *Worker, oid OrderId) {
+    code := FetchCode()
+    _ = w.transport
+    _ = code
+    _ = oid
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "py/app.py",
+            "\
+def compute_score() -> int:
+    return 1
+
+def run_py():
+    score = compute_score()
+    return score
+",
+        );
+
+        write_file(
+            &repo,
+            "cpp/app.cpp",
+            "\
+struct OldToken {};
+struct NewToken {};
+
+struct Holder {
+    OldToken token;
+};
+
+OldToken make_token() {
+    return OldToken{};
+}
+
+void cpp_runner(Holder holder) {
+    auto tok = make_token();
+    (void)tok;
+    (void)holder.token;
+}
+",
+        );
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+
+        // --- HEAD COMMIT ---
+        // Change return types, field types, and type-alias targets WITHOUT editing the callers!
+        write_file(
+            &repo,
+            "rust/src/lib.rs",
+            "\
+pub type UserId = u64;
+
+pub struct HttpClient;
+pub struct GrpcClient;
+
+pub struct App {
+    pub client: GrpcClient,
+}
+
+pub fn next_id() -> u64 {
+    1
+}
+
+pub fn run_app(app: &App, id: UserId) {
+    let assigned = next_id();
+    let _ = (&app.client, assigned, id);
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "go/app.go",
+            "\
+package app
+
+type OrderId = int64
+
+type OldTransport struct{}
+type NewTransport struct{}
+
+type Worker struct {
+    transport NewTransport
+}
+
+func FetchCode() int64 {
+    return 1
+}
+
+func RunWorker(w *Worker, oid OrderId) {
+    code := FetchCode()
+    _ = w.transport
+    _ = code
+    _ = oid
+}
+",
+        );
+
+        write_file(
+            &repo,
+            "py/app.py",
+            "\
+def compute_score() -> float:
+    return 1.0
+
+def run_py():
+    score = compute_score()
+    return score
+",
+        );
+
+        write_file(
+            &repo,
+            "cpp/app.cpp",
+            "\
+struct OldToken {};
+struct NewToken {};
+
+struct Holder {
+    NewToken token;
+};
+
+NewToken make_token() {
+    return NewToken{};
+}
+
+void cpp_runner(Holder holder) {
+    auto tok = make_token();
+    (void)tok;
+    (void)holder.token;
+}
+",
+        );
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "head"]);
+
+        let registry = test_registry();
+        let patch_text = git_diff_u3(&repo, "HEAD~1", "HEAD").expect("git diff");
+        let mut files = patch::parse_unified_diff(&patch_text, &registry);
+        let out = build_diff_layers(
+            &repo,
+            &registry,
+            &patch_text,
+            &mut files,
+            Some("HEAD"),
+            Some("HEAD~1"),
+            None,
+            None,
+        )
+        .expect("build_diff_layers");
+
+        let find_fn = |name: &str| {
+            out.functions_dag
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap_or_else(|| panic!("expected function node '{name}'"))
+        };
+
+        // 1. Rust: return type on `assigned`, field type on `client`, alias target on `UserId`.
+        let run_app = find_fn("run_app");
+        assert!(
+            run_app.inlay_diffs.iter().any(|i| {
+                i.token == "assigned"
+                    && i.old_label == "i32"
+                    && i.new_label == "u64"
+                    && i.anchor.as_deref() == Some("after_binding")
+            }),
+            "Rust return-type inlay missing: {:?}",
+            run_app.inlay_diffs
+        );
+        assert!(
+            run_app.inlay_diffs.iter().any(|i| {
+                i.token == "client"
+                    && i.old_label == "HttpClient"
+                    && i.new_label == "GrpcClient"
+                    && i.anchor.as_deref() == Some("after_field")
+            }),
+            "Rust field-type inlay missing: {:?}",
+            run_app.inlay_diffs
+        );
+        assert!(
+            run_app
+                .inlay_diffs
+                .iter()
+                .any(|i| i.token == "UserId" && i.old_label == "i32" && i.new_label == "u64"),
+            "Rust alias-target inlay missing: {:?}",
+            run_app.inlay_diffs
+        );
+
+        // 2. Go: return type on `code`, field type on `transport`, alias target on `OrderId`.
+        let run_worker = find_fn("RunWorker");
+        assert!(
+            run_worker.inlay_diffs.iter().any(|i| {
+                i.token == "code"
+                    && i.old_label == "int32"
+                    && i.new_label == "int64"
+                    && i.anchor.as_deref() == Some("after_binding")
+            }),
+            "Go return-type inlay missing: {:?}",
+            run_worker.inlay_diffs
+        );
+        assert!(
+            run_worker.inlay_diffs.iter().any(|i| {
+                i.token == "transport"
+                    && i.old_label == "OldTransport"
+                    && i.new_label == "NewTransport"
+                    && i.anchor.as_deref() == Some("after_field")
+            }),
+            "Go field-type inlay missing: {:?}",
+            run_worker.inlay_diffs
+        );
+        assert!(
+            run_worker
+                .inlay_diffs
+                .iter()
+                .any(|i| i.token == "OrderId" && i.old_label == "int32" && i.new_label == "int64"),
+            "Go alias-target inlay missing: {:?}",
+            run_worker.inlay_diffs
+        );
+
+        // 3. Python: return type on `score`.
+        let run_py = find_fn("run_py");
+        assert!(
+            run_py.inlay_diffs.iter().any(|i| {
+                i.token == "score"
+                    && i.old_label == "int"
+                    && i.new_label == "float"
+                    && i.anchor.as_deref() == Some("after_binding")
+            }),
+            "Python return-type inlay missing: {:?}",
+            run_py.inlay_diffs
+        );
+
+        // 4. C++: return type on `tok` and field type on `token`.
+        let cpp_runner = find_fn("cpp_runner");
+        assert!(
+            cpp_runner.inlay_diffs.iter().any(|i| {
+                i.token == "tok"
+                    && i.old_label == "OldToken"
+                    && i.new_label == "NewToken"
+                    && i.anchor.as_deref() == Some("after_binding")
+            }),
+            "C++ return-type inlay missing: {:?}",
+            cpp_runner.inlay_diffs
+        );
+        assert!(
+            cpp_runner.inlay_diffs.iter().any(|i| {
+                i.token == "token"
+                    && i.old_label == "OldToken"
+                    && i.new_label == "NewToken"
+                    && i.anchor.as_deref() == Some("after_field")
+            }),
+            "C++ field-type inlay missing: {:?}",
+            cpp_runner.inlay_diffs
+        );
 
         drop(fs::remove_dir_all(&repo));
     }

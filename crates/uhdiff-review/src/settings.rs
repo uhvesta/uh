@@ -33,6 +33,9 @@ pub(crate) struct UiSettings {
     /// Whether to open the review in Classic flat file-order diff mode with inline peeks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classic: Option<bool>,
+    /// Whether opt-in inline LSP-style type/call diff inlays are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inlay_diffs: Option<bool>,
 }
 
 impl UiSettings {
@@ -45,6 +48,7 @@ impl UiSettings {
             && self.show_internals_bar.is_none()
             && self.ast_diff.is_none()
             && self.classic.is_none()
+            && self.inlay_diffs.is_none()
     }
 
     /// Merges any `Some(...)` fields from `update` into `self`, normalizing untouched defaults
@@ -74,6 +78,9 @@ impl UiSettings {
         }
         if let Some(val) = update.classic {
             self.classic = val.then_some(true);
+        }
+        if let Some(val) = update.inlay_diffs {
+            self.inlay_diffs = (!val).then_some(false);
         }
     }
 }
@@ -170,6 +177,7 @@ mod tests {
                 show_internals_bar: None,
                 ast_diff: Some(true),
                 classic: None,
+                inlay_diffs: None,
             },
         };
         save_settings(&path, &updated).expect("save settings");

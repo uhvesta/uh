@@ -765,6 +765,7 @@
     drawerWidth: null,
     diffMode: "unified", // "unified" | "split"
     astDiff: false,
+    inlayDiffs: true,
     wrapLines: isMobileViewport(),
     wholeBody: true,
     symbolFullFile: false,
@@ -902,6 +903,8 @@
       if (typeof uiCfg.show_internals_bar === "boolean")
         state.showInternalsBar = uiCfg.show_internals_bar;
       if (typeof uiCfg.ast_diff === "boolean") state.astDiff = uiCfg.ast_diff;
+      if (typeof uiCfg.inlay_diffs === "boolean")
+        state.inlayDiffs = uiCfg.inlay_diffs;
     }
   }
 
@@ -2647,6 +2650,39 @@
     return transitive;
   }
 
+  const _inlayDiffsByFile = (() => {
+    const byFile = new Map();
+    const nodes = (DATA.functions_dag && DATA.functions_dag.nodes) || [];
+    for (const node of nodes) {
+      if (!node || !node.file || !Array.isArray(node.inlay_diffs)) continue;
+      if (node.inlay_diffs.length === 0) continue;
+      let lineMap = byFile.get(node.file);
+      if (!lineMap) {
+        lineMap = new Map();
+        byFile.set(node.file, lineMap);
+      }
+      for (const inlay of node.inlay_diffs) {
+        if (!inlay || !inlay.line) continue;
+        let arr = lineMap.get(inlay.line);
+        if (!arr) {
+          arr = [];
+          lineMap.set(inlay.line, arr);
+        }
+        if (
+          !arr.some(
+            (x) =>
+              x.token === inlay.token &&
+              x.old_label === inlay.old_label &&
+              x.new_label === inlay.new_label,
+          )
+        ) {
+          arr.push(inlay);
+        }
+      }
+    }
+    return byFile;
+  })();
+
   const _jumpLinksCache = new Map();
   let _jumpTargetTable = [];
 
@@ -2834,6 +2870,7 @@
       byContextMerged: new Map(),
       byDelMerged: new Map(),
       fileTypeByToken,
+      inlaysByLine: filePath ? _inlayDiffsByFile.get(filePath) || null : null,
     };
     if (_jumpLinksCache.size >= 256) _jumpLinksCache.clear();
     _jumpLinksCache.set(cacheKey, res);
@@ -3153,11 +3190,88 @@
       }
     }
 
+    const inlayInsertions = [];
+    if (
+      state.inlayDiffs &&
+      lineKind !== "del" &&
+      newLineNo &&
+      linkMaps &&
+      linkMaps.inlaysByLine
+    ) {
+      const inlays = linkMaps.inlaysByLine.get(newLineNo);
+      if (inlays && inlays.length > 0) {
+        const isIdentCh = (ch) => Boolean(ch) && /[A-Za-z0-9_$]/.test(ch);
+        const findInlayOffset = (inlay) => {
+          const tok = inlay.token || "";
+          if (!tok) return text.length;
+          let bestIdx = -1;
+          let searchFrom = 0;
+          while (searchFrom <= text.length - tok.length) {
+            const idx = text.indexOf(tok, searchFrom);
+            if (idx === -1) break;
+            const prevCh = idx > 0 ? text[idx - 1] : "";
+            const nextCh =
+              idx + tok.length < text.length ? text[idx + tok.length] : "";
+            if (!isIdentCh(prevCh) && !isIdentCh(nextCh)) {
+              const afterRest = text.slice(idx + tok.length).trimStart();
+              const looksLikeCall =
+                afterRest.startsWith("(") ||
+                afterRest.startsWith("::<") ||
+                afterRest.startsWith("<");
+              if (looksLikeCall) {
+                bestIdx = idx;
+                break;
+              }
+              if (bestIdx === -1) bestIdx = idx;
+            }
+            searchFrom = idx + 1;
+          }
+          if (bestIdx === -1) return text.length;
+          if (inlay.kind === "type") {
+            if (bestIdx >= 2 && text.slice(bestIdx - 2, bestIdx) === "->") {
+              return bestIdx - 2;
+            }
+            if (bestIdx >= 1 && text[bestIdx - 1] === ".") {
+              return bestIdx - 1;
+            }
+          }
+          return bestIdx + tok.length;
+        };
+        for (const inlay of inlays) {
+          const prefix = inlay.kind === "type" ? ":" : "→";
+          const title =
+            inlay.kind === "type"
+              ? `Type changed on unchanged line: ${inlay.old_label} → ${inlay.new_label}`
+              : `Call target rebound on unchanged line: ${inlay.old_label} → ${inlay.new_label}`;
+          const newHtml = inlay.target_id
+            ? `<button type="button" class="inlay-new" data-inlay-target="${escapeHtml(inlay.target_id)}" data-inlay-lens="${escapeHtml(inlay.target_lens || "flow")}" title="Jump to ${escapeHtml(inlay.new_label)}">+${escapeHtml(inlay.new_label)}</button>`
+            : `<span class="inlay-new">+${escapeHtml(inlay.new_label)}</span>`;
+          const html = `<span class="inlay-diff-pill" title="${escapeHtml(title)}"><span class="inlay-prefix">${prefix}</span><span class="inlay-old">−${escapeHtml(inlay.old_label)}</span>${newHtml}</span>`;
+          inlayInsertions.push({ offset: findInlayOffset(inlay), html });
+        }
+        inlayInsertions.sort((a, b) => a.offset - b.offset);
+      }
+    }
+
     const parts = [];
     let pos = 0;
+    let inlayCursor = 0;
+    const emitInlaysUpTo = (limit, inclusive) => {
+      while (inlayCursor < inlayInsertions.length) {
+        const ins = inlayInsertions[inlayCursor];
+        if (inclusive ? ins.offset > limit : ins.offset >= limit) break;
+        if (ins.offset > pos) {
+          parts.push(renderGap(pos, ins.offset));
+          pos = ins.offset;
+        }
+        parts.push(ins.html);
+        inlayCursor++;
+      }
+    };
     const escLineKey = escapeHtml(lineKey);
     for (let si = 0; si < nonOverlapping.length; si++) {
       const sp = nonOverlapping[si];
+      emitInlaysUpTo(sp.start, true);
       if (sp.start > pos) parts.push(renderGap(pos, sp.start));
       const targets = sp.targets;
       let allRemote = true;
@@ -3216,8 +3330,11 @@
         `<span class="${cls}" data-jump-idx="${jumpIdx}" data-peek-line-key="${escLineKey}" title="${escapeHtml(title)}">${symInner}</span>`,
       );
       pos = sp.end;
+      emitInlaysUpTo(sp.end, true);
     }
+    emitInlaysUpTo(text.length, false);
     if (pos < text.length) parts.push(renderGap(pos, text.length));
+    emitInlaysUpTo(text.length, true);
     return parts.join("");
   }
 
@@ -6239,6 +6356,10 @@
             showAstCtrl
               ? `<button type="button" class="pill-btn ast-diff-btn${state.astDiff ? " is-on" : ""}" id="toggle-ast-diff-btn" aria-pressed="${state.astDiff}" title="Toggle opt-in structural AST token diff">AST Diff</button>${opts.astFallback ? `<span class="ast-fallback-badge" title="Structural AST diff fell back to line diff (${escapeHtml(opts.astFallback)})">Line fallback</span>` : ""}`
               : ""
+          }${
+            !explore
+              ? `<button type="button" class="pill-btn inlay-diff-btn${state.inlayDiffs ? " is-on" : ""}" id="toggle-inlay-diffs-btn" aria-pressed="${state.inlayDiffs}" title="Toggle opt-in inline LSP-style type & call-target diff inlays">Inlays</button>`
+              : ""
           }`;
       const wrapCtrl = `<div class="segmented-control" role="group" aria-label="Line wrapping">
           <button type="button" class="seg-btn ${state.wrapLines ? "is-active" : ""}" data-wrap="true">Wrap</button>
@@ -8952,6 +9073,7 @@
             <button type="button" class="seg-btn ${state.diffMode === "unified" ? "is-active" : ""}" data-diff-mode="unified">Unified</button>
             <button type="button" class="seg-btn ${state.diffMode === "split" ? "is-active" : ""}" data-diff-mode="split">Split</button>
           </div>
+          <button type="button" class="pill-btn inlay-diff-btn${state.inlayDiffs ? " is-on" : ""}" id="toggle-inlay-diffs-btn" aria-pressed="${state.inlayDiffs}" title="Toggle opt-in inline LSP-style type & call-target diff inlays">Inlays</button>
           <button type="button" class="pill-btn" data-classic-expand-all="1">Expand all</button>
           <button type="button" class="pill-btn" data-classic-collapse-all="1">Collapse all</button>
         </div>
@@ -10073,6 +10195,23 @@
       savePersisted();
       saveUiSettingsRemote({ ast_diff: state.astDiff });
       renderReaderOnly(true);
+      return;
+    }
+
+    if (target.closest("#toggle-inlay-diffs-btn")) {
+      state.inlayDiffs = !state.inlayDiffs;
+      savePersisted();
+      saveUiSettingsRemote({ inlay_diffs: state.inlayDiffs });
+      renderReaderOnly(true);
+      return;
+    }
+
+    const inlayBtn = target.closest("[data-inlay-target]");
+    if (inlayBtn) {
+      ev.stopPropagation();
+      const tid = inlayBtn.dataset.inlayTarget;
+      const tlens = inlayBtn.dataset.inlayLens || "flow";
+      if (tid) navigateToNode(tlens, tid, { displayMode: "reader" });
       return;
     }
 

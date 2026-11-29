@@ -87,6 +87,9 @@ pub struct ReviewArgs {
     /// Open in classic flat file-order PR diff mode with inline definition peeks.
     #[arg(long)]
     pub classic: bool,
+    /// Enable opt-in inline LSP-style type/call diff inlays by default in the review UI.
+    #[arg(long)]
+    pub inlay_diffs: bool,
 }
 
 /// CLI arguments for `uhdiff explore` (and `uhdiff view`).
@@ -170,6 +173,9 @@ where
     }
     if args.classic {
         cfg.ui.classic = Some(true);
+    }
+    if args.inlay_diffs {
+        cfg.ui.inlay_diffs = Some(true);
     }
 
     let global_cfg = config::load_config(&resolved_settings_path).unwrap_or_default();
@@ -1366,6 +1372,7 @@ def helper(val):
             settings_path: Some(settings_file),
             ast_diff: false,
             classic: false,
+            inlay_diffs: false,
         };
         let mut json_buf = Vec::new();
         run_review(&review_args, &registry, &mut json_buf).expect("run_review --json");

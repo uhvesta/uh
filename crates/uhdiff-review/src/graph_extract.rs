@@ -13,7 +13,7 @@ use std::sync::RwLock;
 use std::thread;
 
 use uhdiff_hir::edge::{DispatchKind, ExternalKind, PossibleReason, UnresolvedCall};
-use uhdiff_hir::hir::{Callable, TypeDecl};
+use uhdiff_hir::hir::{Callable, TypeDecl, TypeKind};
 use uhdiff_hir::language::Registry;
 use uhdiff_hir::parse::discover;
 use uhdiff_index::ExtractedFile;
@@ -23,8 +23,8 @@ use uhdiff_report::{Dag, DagEdge, DagNode, DagNodeKind, ExternalBoundary};
 
 use super::model::{
     DiffHunk, DiffLine, LayerDag, LinksResponse, PeekNode, PeekResponse, RepoLineLink, RepoSymbol,
-    RepoSymbolIndex, ReviewDagEdge, ReviewDagNode, ReviewExternal, ReviewFile, ReviewInternalCall,
-    ReviewMember, ReviewMemberDiff, ReviewUnresolved,
+    RepoSymbolIndex, ReviewDagEdge, ReviewDagNode, ReviewExternal, ReviewFile, ReviewInlayDiff,
+    ReviewInternalCall, ReviewMember, ReviewMemberDiff, ReviewUnresolved,
 };
 use super::patch::{classify_path, is_generated_path};
 
@@ -1437,7 +1437,22 @@ fn build_single_diff_node(
     } else {
         Vec::new()
     };
-    to_review_node(
+    let inlay_diffs = if ctx.is_types {
+        Vec::new()
+    } else if let (Some(hn), Some(bn)) = (head_node, base_node) {
+        build_node_inlay_diffs(
+            hn,
+            bn,
+            &status,
+            outgoing_diff_edges,
+            display_names,
+            base_indices,
+            ctx,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut node = to_review_node(
         primary_node,
         ctx.is_types,
         Some(primary_hir),
@@ -1451,7 +1466,222 @@ fn build_single_diff_node(
         signature,
         internal_fields,
         internal_calls,
-    )
+    );
+    node.inlay_diffs = inlay_diffs;
+    node
+}
+
+/// Builds inline LSP-style diff inlays for unedited lines inside a matched callable whose
+/// resolved call target or owner type changed between Base and Head.
+fn build_node_inlay_diffs(
+    head_node: &DagNode,
+    base_node: &DagNode,
+    status: &str,
+    outgoing_diff_edges: &[&ReviewDagEdge],
+    display_names: &HashMap<String, String>,
+    base_indices: Option<&DagNodeIndices<'_>>,
+    ctx: &DiffContext<'_>,
+) -> Vec<ReviewInlayDiff> {
+    let head_lines = ctx.head_lines_by_path.get(head_node.file.as_str()).copied();
+    let base_lines = ctx.base_lines_by_path.get(&base_node.file);
+    let mut seen: HashSet<(u32, String, String)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for edge in outgoing_diff_edges {
+        if edge.status != "added" || edge.dispatch == "bridge" {
+            continue;
+        }
+        let new_label = short_display_target(&edge.to, display_names);
+        let token = callee_tail(&new_label).to_owned();
+        if token.is_empty() {
+            continue;
+        }
+        for &head_line in &edge.call_lines {
+            if head_line < head_node.start_line || head_line > head_node.end_line {
+                continue;
+            }
+            let Some(base_line) = map_unchanged_head_to_base_line(
+                head_line, head_node, base_node, status, head_lines, base_lines,
+            ) else {
+                continue;
+            };
+            if !seen.insert((head_line, token.clone(), new_label.clone())) {
+                continue;
+            }
+            let (kind, old_label, display_new_label) = resolve_rebind_old_label(
+                base_node,
+                base_line,
+                &token,
+                &edge.to,
+                &new_label,
+                outgoing_diff_edges,
+                display_names,
+                base_indices,
+                ctx.base_hir,
+            );
+            out.push(ReviewInlayDiff {
+                line: head_line,
+                token: token.clone(),
+                kind: kind.to_owned(),
+                old_label,
+                new_label: display_new_label,
+                target_id: Some(edge.to.clone()),
+                target_lens: Some("flow".to_owned()),
+            });
+        }
+    }
+
+    out.sort_by(|lhs, rhs| {
+        lhs.line
+            .cmp(&rhs.line)
+            .then_with(|| lhs.token.cmp(&rhs.token))
+    });
+    out
+}
+
+/// Maps `head_line` to its matching `base_line` only when the line's source text is identical
+/// between Base and Head (so inlays only appear on unedited lines).
+fn map_unchanged_head_to_base_line(
+    head_line: u32,
+    head_node: &DagNode,
+    base_node: &DagNode,
+    status: &str,
+    head_lines: Option<&[String]>,
+    base_lines: Option<&Vec<String>>,
+) -> Option<u32> {
+    let head_text = head_lines
+        .and_then(|lines| lines.get(usize::try_from(head_line.checked_sub(1)?).ok()?))
+        .map(|ln| ln.trim());
+
+    if status == "unchanged" || status == "moved" {
+        let offset = head_line.checked_sub(head_node.start_line)?;
+        let base_line = base_node.start_line.checked_add(offset)?;
+        if base_line > base_node.end_line {
+            return None;
+        }
+        if let (Some(ht), Some(bl)) = (head_text, base_lines) {
+            let bt = bl
+                .get(usize::try_from(base_line.checked_sub(1)?).ok()?)
+                .map(|ln| ln.trim())?;
+            if ht != bt {
+                return None;
+            }
+        }
+        return Some(base_line);
+    }
+
+    // For modified nodes, only map if the exact trimmed line text exists in the base node span.
+    let (ht, bl) = (head_text?, base_lines?);
+    if ht.is_empty() {
+        return None;
+    }
+    let slice = line_slice(bl, base_node.start_line, base_node.end_line)?;
+    let (idx, _) = slice.iter().enumerate().find(|(_, ln)| ln.trim() == ht)?;
+    let off = u32::try_from(idx).ok()?;
+    base_node.start_line.checked_add(off)
+}
+
+/// Resolves the Base-side `(kind, old_label)` for a rebound call on `base_line`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks removed internal edges, base type aliases, and external boundaries"
+)]
+fn resolve_rebind_old_label(
+    base_node: &DagNode,
+    base_line: u32,
+    token: &str,
+    new_target_id: &str,
+    new_label: &str,
+    outgoing_diff_edges: &[&ReviewDagEdge],
+    display_names: &HashMap<String, String>,
+    base_indices: Option<&DagNodeIndices<'_>>,
+    base_hir: &HirLookupIndex<'_>,
+) -> (&'static str, String, String) {
+    // 1. Rebound from a removed internal edge on the same aligned line.
+    for rem in outgoing_diff_edges {
+        if rem.status == "removed"
+            && rem.dispatch != "bridge"
+            && rem.old_call_lines.contains(&base_line)
+        {
+            let rem_label = short_display_target(&rem.to, display_names);
+            if callee_tail(&rem_label) == token {
+                return ("call", rem_label, new_label.to_owned());
+            }
+        }
+    }
+
+    // 2. Owner type changed from a type alias (e.g. `type Lists<T> = Mutex<ListsInner<T>>` -> `struct Lists<T>`).
+    if let Some((owner, _)) = new_label.rsplit_once('.') {
+        let target_file = new_target_id.split("::").next().unwrap_or("");
+        if let Some(alias_target) = find_base_type_alias_target(base_hir, target_file, owner) {
+            return ("type", alias_target, owner.to_owned());
+        }
+    }
+
+    // 3. Rebound from a Base external boundary on the same aligned line.
+    if let Some(b_idx) = base_indices
+        && let Some(ext_edges) = b_idx.ext_edges_by_from.get(base_node.id.as_str())
+    {
+        for &(ext, edge) in ext_edges {
+            if edge.call_lines.contains(&base_line)
+                && (ext.target == token
+                    || ext.target.ends_with(&format!(".{token}"))
+                    || ext.target.ends_with(&format!("::{token}")))
+            {
+                let label = if ext.origin.is_empty() {
+                    ext.target.clone()
+                } else {
+                    format!("{}::{}", ext.origin, ext.target)
+                };
+                return ("call", label, new_label.to_owned());
+            }
+        }
+    }
+
+    ("call", "external".to_owned(), new_label.to_owned())
+}
+
+/// Finds a Base-side `TypeKind::Alias` declaration for `owner` and returns its underlying target text.
+fn find_base_type_alias_target(
+    base_hir: &HirLookupIndex<'_>,
+    preferred_file: &str,
+    owner: &str,
+) -> Option<String> {
+    if let Some(file_idx) = base_hir.by_file.get(preferred_file)
+        && let Some(decls) = file_idx.types_by_name.get(owner)
+        && let Some(target) = decls.iter().find_map(|ty| {
+            (ty.kind == TypeKind::Alias)
+                .then(|| ty.alias_target.clone())
+                .flatten()
+        })
+    {
+        return Some(target);
+    }
+    base_hir.by_file.values().find_map(|file_idx| {
+        let decls = file_idx.types_by_name.get(owner)?;
+        decls.iter().find_map(|ty| {
+            (ty.kind == TypeKind::Alias)
+                .then(|| ty.alias_target.clone())
+                .flatten()
+        })
+    })
+}
+
+/// Returns a concise human-readable symbol name for a target node ID (e.g. `Lists.lock`).
+fn short_display_target(id: &str, display_names: &HashMap<String, String>) -> String {
+    let raw = display_names.get(id).map_or(id, String::as_str);
+    raw.rsplit("::")
+        .next()
+        .unwrap_or(raw)
+        .split('#')
+        .next()
+        .unwrap_or(raw)
+        .to_owned()
+}
+
+/// Extracts the trailing method/function identifier from a short display name (`Lists.lock` -> `lock`).
+fn callee_tail(short_name: &str) -> &str {
+    short_name.rsplit('.').next().unwrap_or(short_name)
 }
 
 /// Collects changed node IDs and synthesizes bridge edges for the head-only diff fallback.
@@ -3138,6 +3368,7 @@ fn to_review_node(
         signature,
         internal_fields,
         internal_calls,
+        inlay_diffs: Vec::new(),
     }
 }
 
@@ -5393,13 +5624,14 @@ def bzl_shifted_edit(x):
         };
 
         // 1. Unedited callers whose callees rebound to newly added symbols stay "unchanged"
-        //    with moved == false (never fake "modified" + "moved" with zero text edits).
-        for edge_only in [
-            "drop_set",
-            "py_edge_only",
-            "GoEdgeOnly",
-            "javaEdgeOnly",
-            "bzl_edge_only",
+        //    with moved == false (never fake "modified" + "moved" with zero text edits), AND
+        //    emit inline LSP diff inlays explaining the rebound call/type.
+        for (edge_only, expected_token, expected_kind) in [
+            ("drop_set", "lock", "type"),
+            ("py_edge_only", "py_hook", "call"),
+            ("GoEdgeOnly", "goHook", "call"),
+            ("javaEdgeOnly", "javaHook", "call"),
+            ("bzl_edge_only", "bzl_hook", "call"),
         ] {
             let node = find_fn(edge_only);
             assert_eq!(
@@ -5408,6 +5640,21 @@ def bzl_shifted_edit(x):
             );
             assert!(!node.changed, "{edge_only} must have changed == false");
             assert!(!node.moved, "{edge_only} must have moved == false");
+            let inlay = node
+                .inlay_diffs
+                .iter()
+                .find(|inlay| inlay.token == expected_token)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{edge_only} should emit inlay diff for '{expected_token}', got: {:?}",
+                        node.inlay_diffs
+                    )
+                });
+            assert_eq!(inlay.kind, expected_kind, "{edge_only} inlay kind mismatch");
+            assert!(
+                !inlay.old_label.is_empty() && !inlay.new_label.is_empty(),
+                "{edge_only} inlay labels must be non-empty"
+            );
         }
 
         // 2. Edited functions merely shifted down by insertions above stay "modified" with

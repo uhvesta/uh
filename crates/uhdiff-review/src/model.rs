@@ -296,6 +296,31 @@ pub(crate) struct ReviewDagNode {
     /// Ordered outgoing calls (internal edges, externals, and unresolved) inside this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internal_calls: Vec<ReviewInternalCall>,
+    /// Inline LSP-style diff inlays for lines whose resolved call target or owner type changed
+    /// between Base and Head (opt-in in the review UI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inlay_diffs: Vec<ReviewInlayDiff>,
+}
+
+/// One inline LSP-style diff inlay (`: -Old +New` or `-> -Old +New`) attached to a token on a line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ReviewInlayDiff {
+    /// 1-based head line number where the inlay attaches.
+    pub line: u32,
+    /// Callee or receiver identifier token on `line` to attach the inlay after.
+    pub token: String,
+    /// `"type"` (renders `: -Old +New`) or `"call"` (renders `→ -Old +New`).
+    pub kind: String,
+    /// Base-side resolved symbol or type label.
+    pub old_label: String,
+    /// Head-side resolved symbol or type label.
+    pub new_label: String,
+    /// Canonical node ID of the new target/type so clicking the inlay peeks it inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// Lens (`"flow"` or `"structure"`) for `target_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_lens: Option<String>,
 }
 
 /// One field, embedded type, or implemented interface entry on a type node.

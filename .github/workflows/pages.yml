@@ -42,9 +42,9 @@ jobs:
           mkdir -p _site
           cp docs/demo/index.html _site/index.html
           bin="bazel-bin/crates/uhdiff/uh"
-          "${bin}" review . 0773669^..0773669 --dump-html _site/pr1.html
-          "${bin}" review . 6d967c4^..6d967c4 --ast-diff --dump-html _site/pr2.html
-          "${bin}" review . 6ae7c80^..6ae7c80 --dump-html _site/pr3.html
+          "${bin}" review . 437cec2^..437cec2 --dump-html _site/pr1.html
+          "${bin}" review . 1237ec6^..1237ec6 --ast-diff --dump-html _site/pr2.html
+          "${bin}" review . b8a237c^..b8a237c --dump-html _site/pr3.html
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

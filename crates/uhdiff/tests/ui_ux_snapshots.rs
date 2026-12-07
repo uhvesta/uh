@@ -1,6 +1,6 @@
 //! Hermetic native Rust UI/UX snapshot runner and test suite for `uhdiff`.
 //!
-//! Captures 1440x920 (2x DPR) PNG screenshots and verifies DOM assertions for all 13
+//! Captures 1440x920 (2x DPR) PNG screenshots and verifies DOM assertions for all 16
 //! screens and UX flows across `uhdiff queue`, `uhdiff review`, and `uhdiff explore`,
 //! backed by `//tools/chrome:chrome_headless_shell` and `//crates/uhdiff:uhdiff`.
 
@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 const MIN_PNG_BYTES: usize = 10_000;
 /// Standard 8-byte PNG file signature.
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-/// Ordered list of the 13 expected UI/UX snapshot filenames.
-const EXPECTED_SHOTS: [&str; 13] = [
+/// Ordered list of the 16 expected UI/UX snapshot filenames.
+const EXPECTED_SHOTS: [&str; 16] = [
     "01_queue_home_2col.png",
     "02_queue_overview_tab.png",
     "03_diff_flow_reader_dark_split.png",
@@ -47,6 +47,9 @@ const EXPECTED_SHOTS: [&str; 13] = [
     "11_diff_command_palette.png",
     "12_diff_settings_modal.png",
     "13_explore_graph_canvas.png",
+    "14_simple_files.png",
+    "15_simple_symbols.png",
+    "16_simple_file_graph.png",
 ];
 
 /// String-erased result type used throughout the snapshot harness.
@@ -1982,6 +1985,111 @@ fn run_review_flows(
     Ok(())
 }
 
+/// Execute the simple review screen flows: the Files picker, the Symbols picker and one
+/// file's graph (screenshots 14 through 16).
+fn run_simple_flows(
+    browser: &mut HeadlessBrowser,
+    review_url: &str,
+    screenshots_dir: &Path,
+    results: &mut BTreeMap<String, Value>,
+) -> DynResult<()> {
+    browser.connect_page(review_url)?;
+    browser.wait_for("document.querySelectorAll('#sr-main .sr-file').length > 0")?;
+    if browser
+        .eval("return document.documentElement.getAttribute('data-theme');")?
+        .as_str()
+        != Some("dark")
+    {
+        browser.click("[data-sr-theme]")?;
+    }
+    browser.wait_for("document.documentElement.getAttribute('data-theme') === 'dark'")?;
+
+    // 14. Files picker beside the stacked diff
+    let files_snap = browser.eval(
+        "const bar = document.getElementById('sr-bar');\n\
+         return {\n\
+           mode: window.__UHDIFF_APP.state.displayMode,\n\
+           oldTopBarHidden: getComputedStyle(document.getElementById('top-bar')).display === 'none',\n\
+           tab: document.querySelector('.sr-tab.is-active')?.dataset.srTab || '',\n\
+           fileRows: document.querySelectorAll('#sr-list button[data-sr-pick-file]').length,\n\
+           fileCards: document.querySelectorAll('#sr-main .sr-file').length,\n\
+           diffLines: document.querySelectorAll('#sr-main .diff-line').length,\n\
+           namesBothRefs: bar.textContent.includes('main') && bar.textContent.includes('feat/billing-pipeline'),\n\
+         };",
+    )?;
+    require_str_eq(&files_snap, "mode", "simple", "14_simple_files")?;
+    require_bool(&files_snap, "oldTopBarHidden", "14_simple_files")?;
+    require_str_eq(&files_snap, "tab", "files", "14_simple_files")?;
+    require_u64_ge(&files_snap, "fileRows", 2, "14_simple_files")?;
+    require_u64_ge(&files_snap, "fileCards", 2, "14_simple_files")?;
+    require_u64_ge(&files_snap, "diffLines", 1, "14_simple_files")?;
+    require_bool(&files_snap, "namesBothRefs", "14_simple_files")?;
+    let size_14 = browser.screenshot(&screenshots_dir.join("14_simple_files.png"))?;
+    record_shot(results, "14_simple_files.png", size_14, files_snap)?;
+
+    // 15. Symbols picker: a click jumps to that symbol's change
+    browser.click("[data-sr-tab=\"symbols\"]")?;
+    browser.wait_for("document.querySelectorAll('#sr-list [data-sr-symbol]').length > 0")?;
+    let picked = browser.eval(
+        "const rows = Array.from(document.querySelectorAll('#sr-list [data-sr-symbol]'));\n\
+         const row = rows.find(r => r.textContent.includes('entry_pipeline'));\n\
+         if (!row) return false;\n\
+         row.click();\n\
+         return true;",
+    )?;
+    if picked.as_bool() != Some(true) {
+        return Err("could not find entry_pipeline in the Symbols picker".to_owned());
+    }
+    browser.wait_for("!!document.querySelector('#sr-list [data-sr-symbol].is-current')")?;
+    let symbols_snap = browser.eval(
+        "const current = document.querySelector('#sr-list [data-sr-symbol].is-current');\n\
+         return {\n\
+           tab: document.querySelector('.sr-tab.is-active')?.dataset.srTab || '',\n\
+           symbolRows: document.querySelectorAll('#sr-list [data-sr-symbol]').length,\n\
+           currentSymbol: current ? current.textContent.replace(/\\s+/g, ' ').trim() : '',\n\
+           currentFile: window.__UHDIFF_APP.simple.current || '',\n\
+         };",
+    )?;
+    require_str_eq(&symbols_snap, "tab", "symbols", "15_simple_symbols")?;
+    require_u64_ge(&symbols_snap, "symbolRows", 2, "15_simple_symbols")?;
+    require_str_eq(
+        &symbols_snap,
+        "currentFile",
+        "src/engine.rs",
+        "15_simple_symbols",
+    )?;
+    let size_15 = browser.screenshot(&screenshots_dir.join("15_simple_symbols.png"))?;
+    record_shot(results, "15_simple_symbols.png", size_15, symbols_snap)?;
+
+    // 16. One file's graph, opened on demand and fitted to its pane
+    browser.click("[data-sr-graph=\"src/engine.rs\"]")?;
+    browser.wait_for("document.querySelectorAll('.sr-graph .sr-gnode').length > 0")?;
+    let graph_snap = browser.eval(
+        "const graph = document.querySelector('.sr-graph');\n\
+         const scroll = graph.querySelector('.sr-graph-scroll');\n\
+         graph.closest('.sr-file').scrollIntoView();\n\
+         const changed = graph.querySelectorAll('.sr-gnode.sr-g-added, .sr-gnode.sr-g-modified, .sr-gnode.sr-g-removed').length;\n\
+         return {\n\
+           file: graph.dataset.srGraphOf,\n\
+           nodes: graph.querySelectorAll('.sr-gnode').length,\n\
+           edges: graph.querySelectorAll('.sr-gedge').length,\n\
+           changedNodes: changed,\n\
+           fitsWidth: scroll.scrollWidth <= scroll.clientWidth + 1,\n\
+           fitsHeight: scroll.getBoundingClientRect().height <= window.innerHeight * 0.4 + 2,\n\
+         };",
+    )?;
+    require_str_eq(&graph_snap, "file", "src/engine.rs", "16_simple_file_graph")?;
+    require_u64_ge(&graph_snap, "nodes", 2, "16_simple_file_graph")?;
+    require_u64_ge(&graph_snap, "edges", 1, "16_simple_file_graph")?;
+    require_u64_ge(&graph_snap, "changedNodes", 1, "16_simple_file_graph")?;
+    require_bool(&graph_snap, "fitsWidth", "16_simple_file_graph")?;
+    require_bool(&graph_snap, "fitsHeight", "16_simple_file_graph")?;
+    let size_16 = browser.screenshot(&screenshots_dir.join("16_simple_file_graph.png"))?;
+    record_shot(results, "16_simple_file_graph.png", size_16, graph_snap)?;
+
+    Ok(())
+}
+
 /// Execute whole-repo Explore UI graph canvas flow (screenshot 13).
 fn run_explore_flows(
     browser: &mut HeadlessBrowser,
@@ -2046,7 +2154,7 @@ fn resolve_env_bin(var_name: &str) -> DynResult<PathBuf> {
     Ok(resolved)
 }
 
-/// Run all 13 UI/UX snapshot flows against an isolated synthetic repo and write PNGs to `screenshots_dir`.
+/// Run all 16 UI/UX snapshot flows against an isolated synthetic repo and write PNGs to `screenshots_dir`.
 fn run_all_snapshots(screenshots_dir: &Path) -> DynResult<BTreeMap<String, Value>> {
     let uhdiff_bin = resolve_env_bin("UHDIFF_BIN")?;
     let chrome_bin = resolve_env_bin("CHROME_BIN")?;
@@ -2103,6 +2211,7 @@ fn run_all_snapshots(screenshots_dir: &Path) -> DynResult<BTreeMap<String, Value
                 "review".to_owned(),
                 repo_dir.display().to_string(),
                 "main..feat/billing-pipeline".to_owned(),
+                "--advanced".to_owned(),
                 "--port".to_owned(),
                 "0".to_owned(),
                 "--settings-path".to_owned(),
@@ -2113,6 +2222,29 @@ fn run_all_snapshots(screenshots_dir: &Path) -> DynResult<BTreeMap<String, Value
         run_review_flows(
             &mut browser,
             review_srv.url(),
+            screenshots_dir,
+            &mut results,
+        )?;
+    }
+
+    // Phase B2: the simple review screen, which `uh review` opens by default
+    {
+        let simple_srv = ServerProcess::start(
+            &uhdiff_bin,
+            &[
+                "review".to_owned(),
+                repo_dir.display().to_string(),
+                "main..feat/billing-pipeline".to_owned(),
+                "--port".to_owned(),
+                "0".to_owned(),
+                "--settings-path".to_owned(),
+                settings_file.display().to_string(),
+            ],
+            &env_vars,
+        )?;
+        run_simple_flows(
+            &mut browser,
+            simple_srv.url(),
             screenshots_dir,
             &mut results,
         )?;
@@ -2207,7 +2339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ui_ux_snapshots_all_13_flows() {
+    fn ui_ux_snapshots_all_16_flows() {
         let tmp =
             TempDirGuard::create("uhdiff_ui_ux_test_shots_").unwrap_or_else(|err| panic!("{err}"));
         let results = run_all_snapshots(tmp.path()).unwrap_or_else(|err| panic!("{err}"));

@@ -1,0 +1,681 @@
+{
+  "name": "uh-call-graph",
+  "displayName": "uh",
+  "description": "Review a pull request or local changes with VS Code's own diff editors, a Changes view of files or symbols, and the static call graph from `uh`.",
+  "version": "0.1.0",
+  "publisher": "uh",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "code review",
+    "pull request",
+    "diff",
+    "call graph",
+    "callers",
+    "callees",
+    "tree-sitter",
+    "uh"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onWebviewPanel:uh.callGraph",
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "onLanguage:go",
+    "onLanguage:java",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "onLanguage:proto",
+    "onLanguage:proto3",
+    "onLanguage:python",
+    "onLanguage:rust",
+    "onLanguage:starlark",
+    "onLanguage:swift",
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:zig"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "uh.path and uh.extraArgs are ignored from workspace settings in untrusted workspaces, because they choose what program runs.",
+      "restrictedConfigurations": [
+        "uh.path",
+        "uh.extraArgs"
+      ]
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "uh.review",
+        "title": "Review…",
+        "category": "uh",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "uh.reviewUncommitted",
+        "title": "Review Uncommitted Changes",
+        "category": "uh",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "uh.reviewBranch",
+        "title": "Review Current Branch vs Default Branch",
+        "category": "uh",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "uh.reviewRefs",
+        "title": "Review: Compare Two Refs…",
+        "category": "uh",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "uh.reviewPullRequest",
+        "title": "Review Pull Request…",
+        "category": "uh",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "uh.reviewRefresh",
+        "title": "Refresh Review",
+        "category": "uh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "uh.reviewClose",
+        "title": "Close Review",
+        "category": "uh",
+        "icon": "$(close)"
+      },
+      {
+        "command": "uh.changes.showFiles",
+        "title": "Show Changed Files",
+        "category": "uh",
+        "icon": "$(files)"
+      },
+      {
+        "command": "uh.changes.showSymbols",
+        "title": "Show Changed Symbols",
+        "category": "uh",
+        "icon": "$(symbol-class)"
+      },
+      {
+        "command": "uh.changes.viewAsTree",
+        "title": "View as Tree",
+        "category": "uh",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "uh.changes.viewAsList",
+        "title": "View as List",
+        "category": "uh",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "uh.changes.openAll",
+        "title": "Open All Changes",
+        "category": "uh",
+        "icon": "$(diff-multiple)"
+      },
+      {
+        "command": "uh.changes.openFile",
+        "title": "Open File",
+        "category": "uh",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "uh.showFileGraph",
+        "title": "Show File Graph",
+        "category": "uh",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "uh.comments.add",
+        "title": "Add Draft Comment",
+        "category": "uh"
+      },
+      {
+        "command": "uh.comments.delete",
+        "title": "Delete Draft Comment",
+        "category": "uh",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "uh.comments.copy",
+        "title": "Copy Draft Comments as Markdown",
+        "category": "uh",
+        "icon": "$(clippy)"
+      },
+      {
+        "command": "uh.showCallGraph",
+        "title": "Show Call Graph",
+        "category": "uh",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "uh.showCallGraphForSymbol",
+        "title": "Show Call Graph for Symbol at Cursor",
+        "category": "uh",
+        "icon": "$(target)"
+      },
+      {
+        "command": "uh.focusSymbol",
+        "title": "Focus Call Graph on Symbol…",
+        "category": "uh",
+        "icon": "$(search)"
+      },
+      {
+        "command": "uh.showGaps",
+        "title": "Show Unresolved Calls and Boundaries",
+        "category": "uh",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "uh.refresh",
+        "title": "Refresh Call Graph",
+        "category": "uh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "uh.toggleFollowCursor",
+        "title": "Toggle Follow Cursor",
+        "category": "uh",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "uh.followCursorOn",
+        "title": "Follow Cursor",
+        "category": "uh",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "uh.followCursorOff",
+        "title": "Stop Following Cursor",
+        "category": "uh",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "uh.focusNode",
+        "title": "Focus in Call Graph",
+        "category": "uh",
+        "icon": "$(target)"
+      },
+      {
+        "command": "uh.revealNode",
+        "title": "Go to Definition",
+        "category": "uh",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "uh.openLocation",
+        "title": "Open Location",
+        "category": "uh"
+      },
+      {
+        "command": "uh.showOutput",
+        "title": "Show Output",
+        "category": "uh",
+        "icon": "$(output)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "uh.review",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r",
+        "when": "!filesExplorerFocus && !findInputFocussed && !terminalFocus"
+      },
+      {
+        "command": "uh.changes.openAll",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "focusedView == uh.changes && uh.reviewActive"
+      },
+      {
+        "command": "uh.showFileGraph",
+        "key": "ctrl+alt+shift+g",
+        "mac": "cmd+alt+shift+g",
+        "when": "uh.fileInReview || editorTextFocus"
+      },
+      {
+        "command": "uh.showCallGraphForSymbol",
+        "key": "ctrl+alt+g",
+        "mac": "cmd+alt+g",
+        "when": "editorTextFocus"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "uh.showCallGraphForSymbol",
+          "when": "editorIsOpen"
+        },
+        {
+          "command": "uh.followCursorOn",
+          "when": "false"
+        },
+        {
+          "command": "uh.followCursorOff",
+          "when": "false"
+        },
+        {
+          "command": "uh.focusNode",
+          "when": "false"
+        },
+        {
+          "command": "uh.revealNode",
+          "when": "false"
+        },
+        {
+          "command": "uh.openLocation",
+          "when": "false"
+        },
+        {
+          "command": "uh.changes.showFiles",
+          "when": "false"
+        },
+        {
+          "command": "uh.changes.showSymbols",
+          "when": "false"
+        },
+        {
+          "command": "uh.changes.viewAsTree",
+          "when": "false"
+        },
+        {
+          "command": "uh.changes.viewAsList",
+          "when": "false"
+        },
+        {
+          "command": "uh.changes.openFile",
+          "when": "false"
+        },
+        {
+          "command": "uh.comments.add",
+          "when": "false"
+        },
+        {
+          "command": "uh.comments.delete",
+          "when": "false"
+        },
+        {
+          "command": "uh.reviewRefresh",
+          "when": "uh.reviewActive"
+        },
+        {
+          "command": "uh.reviewClose",
+          "when": "uh.reviewActive"
+        },
+        {
+          "command": "uh.changes.openAll",
+          "when": "uh.reviewActive"
+        },
+        {
+          "command": "uh.comments.copy",
+          "when": "uh.reviewActive"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "uh.showCallGraphForSymbol",
+          "when": "editorTextFocus && resourceScheme == file",
+          "group": "navigation@99"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "uh.showFileGraph",
+          "when": "uh.fileInReview && activeWebviewPanelId != uh.callGraph",
+          "group": "navigation@90"
+        },
+        {
+          "command": "uh.showCallGraphForSymbol",
+          "when": "activeWebviewPanelId == uh.callGraph",
+          "group": "navigation@1"
+        },
+        {
+          "command": "uh.followCursorOn",
+          "when": "activeWebviewPanelId == uh.callGraph && !config.uh.followCursor",
+          "group": "navigation@2"
+        },
+        {
+          "command": "uh.followCursorOff",
+          "when": "activeWebviewPanelId == uh.callGraph && config.uh.followCursor",
+          "group": "navigation@2"
+        },
+        {
+          "command": "uh.refresh",
+          "when": "activeWebviewPanelId == uh.callGraph",
+          "group": "navigation@3"
+        },
+        {
+          "command": "uh.focusSymbol",
+          "when": "activeWebviewPanelId == uh.callGraph",
+          "group": "1_uh@1"
+        },
+        {
+          "command": "uh.showOutput",
+          "when": "activeWebviewPanelId == uh.callGraph",
+          "group": "1_uh@2"
+        },
+        {
+          "command": "uh.showGaps",
+          "when": "activeWebviewPanelId == uh.callGraph",
+          "group": "1_uh@1.5"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "uh.changes.showSymbols",
+          "when": "view == uh.changes && uh.reviewActive && uh.changesView == files",
+          "group": "navigation@1"
+        },
+        {
+          "command": "uh.changes.showFiles",
+          "when": "view == uh.changes && uh.reviewActive && uh.changesView == symbols",
+          "group": "navigation@1"
+        },
+        {
+          "command": "uh.changes.viewAsList",
+          "when": "view == uh.changes && uh.reviewActive && uh.changesView == files && uh.changesLayout == tree",
+          "group": "navigation@2"
+        },
+        {
+          "command": "uh.changes.viewAsTree",
+          "when": "view == uh.changes && uh.reviewActive && uh.changesView == files && uh.changesLayout == list",
+          "group": "navigation@2"
+        },
+        {
+          "command": "uh.changes.openAll",
+          "when": "view == uh.changes && uh.reviewActive",
+          "group": "navigation@3"
+        },
+        {
+          "command": "uh.reviewRefresh",
+          "when": "view == uh.changes && uh.reviewActive",
+          "group": "navigation@4"
+        },
+        {
+          "command": "uh.review",
+          "when": "view == uh.changes",
+          "group": "navigation@5"
+        },
+        {
+          "command": "uh.comments.copy",
+          "when": "view == uh.changes && uh.reviewActive",
+          "group": "1_review@1"
+        },
+        {
+          "command": "uh.reviewClose",
+          "when": "view == uh.changes && uh.reviewActive",
+          "group": "1_review@2"
+        },
+        {
+          "command": "uh.showCallGraphForSymbol",
+          "when": "view == uh.hierarchy",
+          "group": "navigation@1"
+        },
+        {
+          "command": "uh.focusSymbol",
+          "when": "view == uh.hierarchy",
+          "group": "navigation@2"
+        },
+        {
+          "command": "uh.refresh",
+          "when": "view == uh.hierarchy || view == uh.unresolved",
+          "group": "navigation@3"
+        },
+        {
+          "command": "uh.followCursorOn",
+          "when": "view == uh.hierarchy && !config.uh.followCursor",
+          "group": "1_uh@1"
+        },
+        {
+          "command": "uh.followCursorOff",
+          "when": "view == uh.hierarchy && config.uh.followCursor",
+          "group": "1_uh@1"
+        },
+        {
+          "command": "uh.showCallGraph",
+          "when": "view == uh.hierarchy",
+          "group": "1_uh@2"
+        },
+        {
+          "command": "uh.showGaps",
+          "when": "view == uh.unresolved",
+          "group": "navigation@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "uh.showFileGraph",
+          "when": "view == uh.changes && viewItem =~ /^(file|removedFile)$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "uh.changes.openFile",
+          "when": "view == uh.changes && viewItem == file",
+          "group": "inline@2"
+        },
+        {
+          "command": "uh.showFileGraph",
+          "when": "view == uh.changes && viewItem =~ /^(file|removedFile)$/",
+          "group": "navigation@1"
+        },
+        {
+          "command": "uh.changes.openFile",
+          "when": "view == uh.changes && viewItem == file",
+          "group": "navigation@2"
+        },
+        {
+          "command": "uh.focusNode",
+          "when": "view == uh.hierarchy && viewItem == node",
+          "group": "inline"
+        },
+        {
+          "command": "uh.focusNode",
+          "when": "view == uh.hierarchy && viewItem == node",
+          "group": "navigation@1"
+        },
+        {
+          "command": "uh.revealNode",
+          "when": "view == uh.hierarchy && viewItem == node",
+          "group": "navigation@2"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "uh.comments.add",
+          "group": "inline",
+          "when": "commentController == uh.review"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "uh.comments.delete",
+          "group": "navigation",
+          "when": "commentController == uh.review && !commentThreadIsEmpty"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "uh",
+          "title": "uh",
+          "icon": "media/uh.svg"
+        }
+      ]
+    },
+    "views": {
+      "uh": [
+        {
+          "id": "uh.changes",
+          "name": "Changes",
+          "icon": "media/uh.svg",
+          "contextualTitle": "uh Review"
+        },
+        {
+          "id": "uh.hierarchy",
+          "name": "Call Hierarchy",
+          "icon": "media/uh.svg",
+          "visibility": "collapsed"
+        },
+        {
+          "id": "uh.unresolved",
+          "name": "Unresolved Calls",
+          "icon": "media/uh.svg",
+          "visibility": "collapsed"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "uh.changes",
+        "contents": "Review a pull request or a local set of changes. Files open in the diff editor; the whole change opens as one scroll with Open All Changes.\n[Review Uncommitted Changes](command:uh.reviewUncommitted)\n[Review Current Branch](command:uh.reviewBranch)\n[Compare Two Refs…](command:uh.reviewRefs)\n[Review Pull Request…](command:uh.reviewPullRequest)\nOr pick from recent reviews with [uh: Review…](command:uh.review).",
+        "when": "!uh.reviewActive && uh.reviewState != loading && uh.reviewState != error"
+      },
+      {
+        "view": "uh.changes",
+        "contents": "Running uh review…",
+        "when": "!uh.reviewActive && uh.reviewState == loading"
+      },
+      {
+        "view": "uh.changes",
+        "contents": "uh review failed.\n[Show Output](command:uh.showOutput)\n[Review Something Else…](command:uh.review)",
+        "when": "!uh.reviewActive && uh.reviewState == error"
+      },
+      {
+        "view": "uh.hierarchy",
+        "contents": "Build the static call graph of this workspace with `uh graph`.\n[Show Call Graph](command:uh.showCallGraph)",
+        "when": "uh.state == idle || !uh.state"
+      },
+      {
+        "view": "uh.hierarchy",
+        "contents": "Building the call graph…",
+        "when": "uh.state == loading"
+      },
+      {
+        "view": "uh.hierarchy",
+        "contents": "uh graph failed.\n[Show Output](command:uh.showOutput)\n[Retry](command:uh.refresh)",
+        "when": "uh.state == error"
+      },
+      {
+        "view": "uh.hierarchy",
+        "contents": "uh found no callables in this folder. Check the `uh.graphRoot` setting.",
+        "when": "uh.state == empty"
+      },
+      {
+        "view": "uh.hierarchy",
+        "contents": "Put the cursor in a function and show its callers and callees.\n[Show Call Graph for Symbol at Cursor](command:uh.showCallGraphForSymbol)\n[Pick a Symbol](command:uh.focusSymbol)",
+        "when": "uh.state == ready && !uh.hasFocus"
+      },
+      {
+        "view": "uh.unresolved",
+        "contents": "No unresolved calls, or no graph yet.\n[Refresh Call Graph](command:uh.refresh)"
+      }
+    ],
+    "configuration": {
+      "title": "uh",
+      "properties": {
+        "uh.path": {
+          "type": "string",
+          "default": "uh",
+          "markdownDescription": "Path to the `uh` binary. A bare name is looked up on `PATH`; a relative path is resolved against the graph root. `${workspaceFolder}` is expanded.",
+          "scope": "machine-overridable"
+        },
+        "uh.graphRoot": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Directory passed to `uh graph`, relative to the workspace folder (or absolute). Empty means the workspace folder of the active editor."
+        },
+        "uh.excludeTests": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Pass `--exclude-tests` to `uh graph`."
+        },
+        "uh.boundaries": {
+          "type": "string",
+          "enum": [
+            "all",
+            "third-party",
+            "none"
+          ],
+          "default": "all",
+          "markdownDescription": "`--boundaries` for `uh graph`: which external boundary leaves to keep."
+        },
+        "uh.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Extra arguments appended to `uh graph <root> --json`, for example `[\"--no-cache\"]`."
+        },
+        "uh.refreshOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Rebuild the graph after a file under the graph root is saved, and re-run a review of uncommitted changes."
+        },
+        "uh.refreshDelay": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 0,
+          "description": "Milliseconds to wait after the last save before rebuilding."
+        },
+        "uh.followCursor": {
+          "type": "boolean",
+          "default": false,
+          "description": "Re-focus the call graph on the callable under the cursor as you move. In a review's file graph: follow the file being read."
+        },
+        "uh.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show caller and callee counts above each callable in the graph, and above changed functions of a review."
+        },
+        "uh.graph.callerDepth": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0,
+          "maximum": 9,
+          "description": "Caller hops shown left of the focused symbol."
+        },
+        "uh.graph.calleeDepth": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 9,
+          "description": "Callee hops shown right of the focused symbol."
+        },
+        "uh.graph.maxNodes": {
+          "type": "number",
+          "default": 160,
+          "minimum": 10,
+          "description": "Most nodes drawn in focus mode. Extra neighbours collapse into \"+N more\" stubs."
+        },
+        "uh.graph.fanout": {
+          "type": "number",
+          "default": 10,
+          "minimum": 1,
+          "description": "Neighbours shown per node and direction on the first hop (half that on later hops) before the rest collapse."
+        },
+        "uh.callHierarchy": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Answer VS Code's built-in Call Hierarchy (Show / Peek Call Hierarchy) from the `uh` graph. Turn it off if a language extension's own call hierarchy should be used instead. Takes effect after a window reload."
+        }
+      }
+    }
+  }
+}

@@ -12,6 +12,7 @@ mod json;
 mod types;
 
 pub use self::types::{
-    BorrowedDag, BorrowedDagEdge, BorrowedDagNode, BorrowedExternalBoundary, BorrowedLines,
-    BorrowedMembers, Dag, DagEdge, DagNode, DagNodeKind, DagStats, ExternalBoundary,
+    BorrowedDag, BorrowedDagEdge, BorrowedDagMember, BorrowedDagNode, BorrowedExternalBoundary,
+    BorrowedLines, BorrowedMembers, Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats,
+    ExternalBoundary,
 };

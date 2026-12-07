@@ -565,6 +565,8 @@ pub(crate) struct JavaKindIds {
     pub(crate) pattern: u16,
     /// Cached `record_declaration` kind ID.
     pub(crate) record_declaration: u16,
+    /// Cached `return_statement` kind ID.
+    pub(crate) return_statement: u16,
     /// Cached `record_pattern` kind ID.
     pub(crate) record_pattern: u16,
     /// Cached `record_pattern_body` kind ID.
@@ -710,6 +712,7 @@ impl JavaKindIds {
             parenthesized_expression: id("parenthesized_expression"),
             pattern: opt_id("pattern"),
             record_declaration: id("record_declaration"),
+            return_statement: id("return_statement"),
             record_pattern: id("record_pattern"),
             record_pattern_body: id("record_pattern_body"),
             record_pattern_component: id("record_pattern_component"),
@@ -1003,6 +1006,7 @@ mod tests {
             ("record_pattern_body", ks.record_pattern_body),
             ("record_pattern_component", ks.record_pattern_component),
             ("resource", ks.resource),
+            ("return_statement", ks.return_statement),
             ("scoped_identifier", ks.scoped_identifier),
             ("scoped_type_identifier", ks.scoped_type_identifier),
             ("spread_parameter", ks.spread_parameter),

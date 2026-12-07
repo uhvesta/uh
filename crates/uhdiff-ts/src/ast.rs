@@ -346,6 +346,20 @@ pub(crate) struct TsKindIds {
     pub(crate) class_declaration: u16,
     /// Cached `class_heritage` kind ID.
     pub(crate) class_heritage: u16,
+    /// Cached `class_static_block` kind ID.
+    pub(crate) class_static_block: u16,
+    /// Cached `decorator` kind ID.
+    pub(crate) decorator: u16,
+    /// Cached `jsx_opening_element` kind ID (TSX only; `u16::MAX` in plain TS).
+    pub(crate) jsx_opening_element: u16,
+    /// Cached `jsx_self_closing_element` kind ID (TSX only; `u16::MAX` in plain TS).
+    pub(crate) jsx_self_closing_element: u16,
+    /// Cached `jsx_expression` kind ID (TSX only; `u16::MAX` in plain TS).
+    pub(crate) jsx_expression: u16,
+    /// Cached `unary_expression` kind ID.
+    pub(crate) unary_expression: u16,
+    /// Cached `import` keyword kind ID (the callee of a dynamic `import("..")`).
+    pub(crate) import_kw: u16,
     /// Cached `comment` kind ID.
     pub(crate) comment: u16,
     /// Cached `conditional_type` kind ID.
@@ -592,6 +606,13 @@ impl TsKindIds {
             class: id("class"),
             class_declaration: id("class_declaration"),
             class_heritage: id("class_heritage"),
+            class_static_block: id("class_static_block"),
+            decorator: id("decorator"),
+            jsx_opening_element: opt_id("jsx_opening_element"),
+            jsx_self_closing_element: opt_id("jsx_self_closing_element"),
+            jsx_expression: opt_id("jsx_expression"),
+            unary_expression: id("unary_expression"),
+            import_kw: id("import"),
             comment: id("comment"),
             conditional_type: id("conditional_type"),
             constraint: id("constraint"),
@@ -762,6 +783,10 @@ pub(crate) struct TsFieldIds {
     pub(crate) alternative: u16,
     /// Cached `arguments` field ID.
     pub(crate) arguments: u16,
+    /// Cached `argument` field ID (`unary_expression`).
+    pub(crate) argument: u16,
+    /// Cached `index` field ID (`subscript_expression`).
+    pub(crate) index: u16,
     /// Cached `body` field ID.
     pub(crate) body: u16,
     /// Cached `condition` field ID.
@@ -818,6 +843,8 @@ impl TsFieldIds {
             alias: field("alias"),
             alternative: field("alternative"),
             arguments: field("arguments"),
+            argument: field("argument"),
+            index: field("index"),
             body: field("body"),
             condition: field("condition"),
             consequence: field("consequence"),
@@ -908,6 +935,10 @@ mod tests {
                 ("class", ks.class),
                 ("class_declaration", ks.class_declaration),
                 ("class_heritage", ks.class_heritage),
+                ("class_static_block", ks.class_static_block),
+                ("decorator", ks.decorator),
+                ("unary_expression", ks.unary_expression),
+                ("import", ks.import_kw),
                 ("comment", ks.comment),
                 ("conditional_type", ks.conditional_type),
                 ("constraint", ks.constraint),
@@ -1039,6 +1070,8 @@ mod tests {
                 ("alias", fs.alias),
                 ("alternative", fs.alternative),
                 ("arguments", fs.arguments),
+                ("argument", fs.argument),
+                ("index", fs.index),
                 ("body", fs.body),
                 ("condition", fs.condition),
                 ("consequence", fs.consequence),

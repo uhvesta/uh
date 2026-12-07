@@ -500,6 +500,7 @@ dependencies = [
  "uhdiff-rust",
  "uhdiff-starlark",
  "uhdiff-swift",
+ "uhdiff-test-harness",
  "uhdiff-ts",
  "uhdiff-zig",
 ]
@@ -586,9 +587,17 @@ dependencies = [
 name = "uhdiff-proto"
 version = "0.1.0"
 dependencies = [
+ "uhdiff-cpp",
+ "uhdiff-go",
  "uhdiff-hir",
+ "uhdiff-java",
+ "uhdiff-python",
  "uhdiff-report",
+ "uhdiff-rust",
+ "uhdiff-starlark",
+ "uhdiff-swift",
  "uhdiff-test-harness",
+ "uhdiff-ts",
 ]
 
 [[package]]
@@ -642,6 +651,9 @@ dependencies = [
  "uhdiff-report",
  "uhdiff-rust",
  "uhdiff-starlark",
+ "uhdiff-swift",
+ "uhdiff-ts",
+ "uhdiff-zig",
 ]
 
 [[package]]
@@ -651,9 +663,13 @@ dependencies = [
  "seated-tree",
  "tree-sitter",
  "tree-sitter-rust",
+ "uhdiff-cpp",
+ "uhdiff-go",
  "uhdiff-hir",
+ "uhdiff-python",
  "uhdiff-report",
  "uhdiff-test-harness",
+ "uhdiff-ts",
 ]
 
 [[package]]
@@ -694,8 +710,10 @@ name = "uhdiff-test-harness"
 version = "0.1.0"
 dependencies = [
  "uhdiff-hir",
+ "uhdiff-index",
  "uhdiff-pipeline",
  "uhdiff-report",
+ "uhdiff-resolve",
 ]
 
 [[package]]

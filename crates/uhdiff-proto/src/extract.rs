@@ -229,6 +229,12 @@ struct Parser<'src> {
     map_keys: Vec<&'src str>,
     /// File-level `option name = value;` statements.
     options: generated::Options,
+    /// Every rpc parsed, with its streaming kind.
+    rpcs: Vec<generated::Rpc>,
+    /// Enumerator names per enum dotted path, for Go enum constant modeling.
+    enum_values: Vec<(String, Vec<String>)>,
+    /// `(enclosing_message_path, field_name)` for fields inside a `oneof`.
+    oneofs: Vec<(String, String)>,
 }
 
 /// Parses `.proto` source text directly into a [`hir::File`].
@@ -242,10 +248,19 @@ pub fn file(source: &str) -> hir::File {
         pending: Vec::new(),
         map_keys: Vec::new(),
         options: generated::Options::new(),
+        rpcs: Vec::new(),
+        enum_values: Vec::new(),
+        oneofs: Vec::new(),
     };
     parser.parse_top_level();
     parser.resolve_pending();
-    parser.hir.generated = generated::names(&parser.hir, &parser.options);
+    parser.hir.generated = generated::names_with_members(
+        &parser.hir,
+        &parser.options,
+        &parser.rpcs,
+        &parser.enum_values,
+        &parser.oneofs,
+    );
     parser.hir
 }
 
@@ -476,12 +491,12 @@ impl<'src> Parser<'src> {
     fn parse_message(&mut self, first: Token<'_>, name: &str, scope: &[String]) {
         let (path, idx) = self.declare(name, scope, TypeKind::Struct, self.span_from(first));
         let _: bool = self.eat("{");
-        self.parse_message_body(idx, &path);
+        self.parse_message_body(idx, &path, false);
         self.finish_span(idx, first);
     }
 
     /// Parses message-body statements until the closing `}` (consumed).
-    fn parse_message_body(&mut self, idx: usize, path: &[String]) {
+    fn parse_message_body(&mut self, idx: usize, path: &[String], in_oneof: bool) {
         while let Some(tok) = self.peek() {
             match tok.text {
                 "}" => {
@@ -498,16 +513,16 @@ impl<'src> Parser<'src> {
                 {
                     self.pos = self.pos.saturating_add(3);
                     // A oneof's fields belong to the enclosing message.
-                    self.parse_message_body(idx, path);
+                    self.parse_message_body(idx, path, true);
                 }
                 "option" | "reserved" | "extensions" => self.skip_statement(),
-                _ => self.parse_field(idx, path),
+                _ => self.parse_field(idx, path, in_oneof),
             }
         }
     }
 
     /// Parses one field, map field or group into message `idx`.
-    fn parse_field(&mut self, idx: usize, path: &[String]) {
+    fn parse_field(&mut self, idx: usize, path: &[String], in_oneof: bool) {
         let first = self.peek();
         let start = self.pos;
         let _: bool = self.eat("repeated") || self.eat("optional") || self.eat("required");
@@ -521,7 +536,7 @@ impl<'src> Parser<'src> {
                 .is_some_and(|tok| tok.kind == TokKind::Ident)
             && self.peek_at(2).is_some_and(|tok| tok.text == "=")
         {
-            self.parse_group(idx, path, first);
+            self.parse_group(idx, path, first, in_oneof);
             return;
         }
         let (Some(ty), Some(name)) = (self.ident(), self.ident()) else {
@@ -536,6 +551,9 @@ impl<'src> Parser<'src> {
         }
         self.skip_statement();
         let span = first.map_or(EMPTY_SPAN, |tok| self.span_from(tok));
+        if in_oneof {
+            self.oneofs.push((path.join("."), name.text.to_owned()));
+        }
         self.push_field(idx, path, name.text, ty.text, None, span);
     }
 
@@ -562,7 +580,13 @@ impl<'src> Parser<'src> {
     }
 
     /// Parses `[label] group Name = N { ... }`: a nested message plus a field of its type.
-    fn parse_group(&mut self, idx: usize, path: &[String], first: Option<Token<'_>>) {
+    fn parse_group(
+        &mut self,
+        idx: usize,
+        path: &[String],
+        first: Option<Token<'_>>,
+        in_oneof: bool,
+    ) {
         let _: bool = self.eat("group");
         let Some(name) = self.ident() else {
             return;
@@ -583,11 +607,14 @@ impl<'src> Parser<'src> {
         }
         let span = first.map_or(EMPTY_SPAN, |tok| self.span_from(tok));
         let (group_path, group_idx) = self.declare(name.text, path, TypeKind::Struct, span);
-        self.parse_message_body(group_idx, &group_path);
+        self.parse_message_body(group_idx, &group_path, false);
         if let Some(tok) = first {
             self.finish_span(group_idx, tok);
         }
         let field_name = name.text.to_ascii_lowercase();
+        if in_oneof {
+            self.oneofs.push((path.join("."), field_name.clone()));
+        }
         self.push_field(idx, path, &field_name, name.text, None, span);
     }
 
@@ -645,10 +672,33 @@ impl<'src> Parser<'src> {
         });
     }
 
-    /// Parses an enum body; enum values carry no type references.
+    /// Parses an enum body, recording its enumerator names for generated-code modeling.
     fn parse_enum(&mut self, first: Token<'_>, name: &str, scope: &[String]) {
-        let (_, idx) = self.declare(name, scope, TypeKind::Enum, self.span_from(first));
-        self.skip_block();
+        let (path, idx) = self.declare(name, scope, TypeKind::Enum, self.span_from(first));
+        if self.eat("{") {
+            let mut values = Vec::new();
+            while let Some(tok) = self.peek() {
+                if tok.text == "}" {
+                    self.pos = self.pos.saturating_add(1);
+                    break;
+                }
+                if tok.text == ";" {
+                    self.pos = self.pos.saturating_add(1);
+                    continue;
+                }
+                if tok.kind == TokKind::Ident
+                    && self.peek_at(1).is_some_and(|next| next.text == "=")
+                {
+                    values.push(tok.text.to_owned());
+                }
+                self.skip_statement();
+            }
+            if !values.is_empty() {
+                self.enum_values.push((path.join("."), values));
+            }
+        } else {
+            self.skip_block();
+        }
         self.finish_span(idx, first);
     }
 
@@ -679,23 +729,24 @@ impl<'src> Parser<'src> {
         self.finish_span(idx, first);
     }
 
-    /// Parses one `( [stream] Type )` group of an rpc signature.
-    fn parse_rpc_type(&mut self) -> Option<Token<'src>> {
+    /// Parses one `( [stream] Type )` group of an rpc signature: the type and whether it is
+    /// streamed.
+    fn parse_rpc_type(&mut self) -> Option<(Token<'src>, bool)> {
         if !self.eat("(") {
             return None;
         }
-        if self.at("stream")
+        let streamed = self.at("stream")
             && self
                 .peek_at(1)
-                .is_some_and(|tok| tok.kind == TokKind::Ident)
-        {
+                .is_some_and(|tok| tok.kind == TokKind::Ident);
+        if streamed {
             self.pos = self.pos.saturating_add(1);
         }
         let ty = self.ident();
         if !self.eat(")") {
             return None;
         }
-        ty
+        ty.map(|tok| (tok, streamed))
     }
 
     /// Parses `rpc Name (Req) returns (Resp) (; | { options })`.
@@ -711,10 +762,20 @@ impl<'src> Parser<'src> {
         } else {
             self.skip_statement();
         }
-        let (Some(rpc), Some(req), true, Some(resp)) = (name, request, returns, response) else {
+        let (Some(rpc), Some((req, client_streaming)), true, Some((resp, server_streaming))) =
+            (name, request, returns, response)
+        else {
             return;
         };
         let span = self.span_from(first);
+        self.rpcs.push(generated::Rpc {
+            service: service.to_owned(),
+            name: rpc.text.to_owned(),
+            request: req.text.trim_start_matches('.').to_owned(),
+            response: resp.text.trim_start_matches('.').to_owned(),
+            client_streaming,
+            server_streaming,
+        });
         if let Some(svc) = self.hir.types.get_mut(svc_idx) {
             svc.methods.push(rpc.text.to_owned());
         }
@@ -1093,6 +1154,35 @@ mod tests {
                 "Inner",
                 "",
             ]
+        );
+    }
+
+    #[test]
+    fn resolves_types_and_oneof_enums_without_package_statement() {
+        let hir = file(concat!(
+            "syntax = \"proto3\";\n",
+            "option go_package = \"kvtest\";\n",
+            "enum Mode { MODE_UNSPECIFIED = 0; MODE_FAST = 1; }\n",
+            "message Outer {\n",
+            "  message Inner { Mode mode = 1; }\n",
+            "  oneof choice {\n",
+            "    Inner inner = 1;\n",
+            "    other.Remote remote = 2;\n",
+            "  }\n",
+            "}\n",
+        ));
+        assert_eq!(hir.package, None);
+        assert_eq!(field_types(&hir, 1), ["Outer.Inner", "other.Remote"]);
+        assert_eq!(field_types(&hir, 2), ["Mode"]);
+        assert!(
+            hir.generated
+                .iter()
+                .any(|entry| entry.language == "go" && entry.name == "Outer_Inner")
+        );
+        assert!(
+            hir.generated
+                .iter()
+                .any(|entry| entry.language == "go" && entry.name == "Mode_MODE_FAST")
         );
     }
 }

@@ -20,7 +20,7 @@ use uhdiff_hir::parse::discover;
 use uhdiff_index::ExtractedFile;
 use uhdiff_pipeline::diff as core_diff;
 use uhdiff_pipeline::pipeline::{self, BoundaryMode, DagLayer, DagOptions, DualDagRequest};
-use uhdiff_report::{Dag, DagEdge, DagNode, DagNodeKind, ExternalBoundary};
+use uhdiff_report::{Dag, DagEdge, DagMember, DagNode, DagNodeKind, ExternalBoundary};
 
 use super::model::{
     DiffHunk, DiffLine, LayerDag, LinksResponse, PeekNode, PeekResponse, RefsResponse,
@@ -269,8 +269,9 @@ struct DiffContext<'ctx> {
     base_touched_paths: &'ctx BTreeSet<String>,
     /// Map of `head_path -> base_path` for renamed files.
     old_paths: &'ctx BTreeMap<String, String>,
-    /// Deleted 1-based base-side line numbers keyed by base file path.
-    del_lines_by_base: &'ctx BTreeMap<String, Vec<u32>>,
+    /// Ids of this layer's base nodes containing a deleted line (every member of a recursive
+    /// group counts; an initializer only for lines outside the file's other callables).
+    base_touched_ids: &'ctx HashSet<String>,
     /// Pre-indexed head HIR lookup.
     head_hir: &'ctx HirLookupIndex<'ctx>,
     /// Pre-indexed base HIR lookup.
@@ -519,25 +520,71 @@ pub(crate) fn build_diff_layers(
         });
     }
 
-    // Mark hunk-touched nodes on head_dag and its companion types_dag.
+    // Mark hunk-touched nodes on head_dag and its companion types_dag, as `uh graph --diff`
+    // does: a comment or blank line between two functions is no change to the file's
+    // initializer, and the comment directly above a declaration is part of it.
     let head_changed_lines = core_diff::parse_unified_patch(patch_text);
-    core_diff::apply_diff_to_dag(&mut dual.head, &head_changed_lines, false);
+    let head_touched: Vec<&ExtractedFile> = dual.head_files.values().collect();
+    let head_detail = core_diff::SourceDetail::from_files(&head_touched, |path| {
+        head_lines_by_path.get(path).map(|lines| lines.join("\n"))
+    });
+    let every_bridge = core_diff::BridgeFilter::default();
+    core_diff::apply_diff_to_dag_with_code(
+        &mut dual.head,
+        &head_changed_lines,
+        false,
+        None,
+        &every_bridge,
+        Some(&head_detail),
+    );
     if let Some(head_types) = dual.head.companion_types_dag.as_deref_mut() {
-        core_diff::apply_diff_to_dag(head_types, &head_changed_lines, false);
+        core_diff::apply_diff_to_dag_with_code(
+            head_types,
+            &head_changed_lines,
+            false,
+            None,
+            &every_bridge,
+            Some(&head_detail),
+        );
     }
+    let base_touched: Vec<&ExtractedFile> = dual.base_files.values().collect();
+    let base_detail = core_diff::SourceDetail::from_files(&base_touched, |path| {
+        base_lines_by_path.get(path).map(|lines| lines.join("\n"))
+    });
 
     let del_lines_by_base = collect_deleted_lines(files);
     let head_hir = HirLookupIndex::build(&dual.head_files);
     let base_hir = HirLookupIndex::build(&dual.base_files);
 
     let inlay_index = ChangedTypeInlayIndex::build(&base_hir, &head_hir, &old_paths);
+    let touched_ids = |dag: Option<&Dag>| -> HashSet<String> {
+        dag.map_or_else(HashSet::new, |base_dag| {
+            base_dag
+                .nodes
+                .iter()
+                .zip(core_diff::changed_node_flags_with_code(
+                    base_dag,
+                    &del_lines_by_base,
+                    Some(&base_detail),
+                ))
+                .filter(|&(_, touched)| touched)
+                .map(|(node, _)| node.id.clone())
+                .collect()
+        })
+    };
+    let base_fn_touched = touched_ids(dual.base.as_ref());
+    let base_ty_touched = touched_ids(
+        dual.base
+            .as_ref()
+            .and_then(|base_dag| base_dag.companion_types_dag.as_deref()),
+    );
     let fn_ctx = DiffContext {
         is_types: false,
         registry,
         changed_paths: &changed_paths,
         base_touched_paths: &base_touched_paths,
         old_paths: &old_paths,
-        del_lines_by_base: &del_lines_by_base,
+        base_touched_ids: &base_fn_touched,
         head_hir: &head_hir,
         base_hir: &base_hir,
         head_lines_by_path: &head_lines_by_path,
@@ -546,6 +593,7 @@ pub(crate) fn build_diff_layers(
     };
     let ty_ctx = DiffContext {
         is_types: true,
+        base_touched_ids: &base_ty_touched,
         ..fn_ctx
     };
     let base_types = dual
@@ -1002,6 +1050,8 @@ fn load_explore_file_slice(
             added: 0,
             removed: 0,
             binary: false,
+            old_mode: None,
+            new_mode: None,
             hunks: Vec::new(),
             new_lines,
         });
@@ -1158,8 +1208,7 @@ fn compute_reordered_head_ids(
             }
             // For mutual swaps where both siblings were hunk-touched with identical bodies,
             // mark the in-LNDS partner as reordered too.
-            let hunk_touched =
-                head_node.changed || is_base_node_hunk_touched(base_node, ctx.del_lines_by_base);
+            let hunk_touched = head_node.changed || is_base_node_hunk_touched(base_node, ctx);
             if !hunk_touched {
                 continue;
             }
@@ -1263,8 +1312,7 @@ fn classify_diff_nodes(
     for head_node in &head_dag.nodes {
         let status = if let Some(base_id) = alignment.head_to_base.get(&head_node.id) {
             let base_node = base_node_by_id.get(base_id.as_str()).copied();
-            let base_touched =
-                base_node.is_some_and(|bn| is_base_node_hunk_touched(bn, ctx.del_lines_by_base));
+            let base_touched = base_node.is_some_and(|bn| is_base_node_hunk_touched(bn, ctx));
             if head_node.changed || base_touched {
                 let classified = base_node.map_or("modified", |bn| {
                     classify_matched_hunk_touched_node(
@@ -1279,6 +1327,10 @@ fn classify_diff_nodes(
                     changed_order.push(head_node.id.clone());
                 }
                 classified
+            } else if reordered_head_ids.contains(&head_node.id) {
+                // Untouched by any hunk, but its order among its siblings changed (a sibling
+                // was cut and pasted around it).
+                "moved"
             } else {
                 "unchanged"
             }
@@ -1309,6 +1361,9 @@ fn classify_matched_hunk_touched_node(
     file_meta: &mut FileMetaCache<'_>,
     ctx: &DiffContext<'_>,
 ) -> &'static str {
+    if !head_node.member_spans.is_empty() || !base_node.member_spans.is_empty() {
+        return classify_matched_group(head_node, base_node, is_reordered, ctx);
+    }
     let cross_file = head_node.file != base_node.file;
     let Some(base_lines) = ctx.base_lines_by_path.get(&base_node.file) else {
         return "modified";
@@ -1349,6 +1404,72 @@ fn classify_matched_hunk_touched_node(
     }
 
     "modified"
+}
+
+/// `(id, file, start_line, end_line)` of every callable a node stands for: each member of a
+/// recursive group, or the node itself.
+fn located_members(node: &DagNode) -> Vec<(&str, &str, u32, u32)> {
+    if node.member_spans.is_empty() {
+        return vec![(
+            node.id.as_str(),
+            node.file.as_str(),
+            node.start_line,
+            node.end_line,
+        )];
+    }
+    node.member_spans
+        .iter()
+        .map(|member| {
+            (
+                member.id.as_str(),
+                member.file.as_str(),
+                member.start_line,
+                member.end_line,
+            )
+        })
+        .collect()
+}
+
+/// [`classify_matched_hunk_touched_node`] for a recursive group: `"modified"` unless both sides
+/// have the same members and every member's body text is identical (a file not loaded on either
+/// side was not touched by the diff).
+fn classify_matched_group(
+    head_node: &DagNode,
+    base_node: &DagNode,
+    is_reordered: bool,
+    ctx: &DiffContext<'_>,
+) -> &'static str {
+    let mut head_members = located_members(head_node);
+    let mut base_members = located_members(base_node);
+    head_members.sort_unstable();
+    base_members.sort_unstable();
+    if head_members.len() != base_members.len()
+        || head_members
+            .iter()
+            .zip(&base_members)
+            .any(|(head, base)| head.0 != base.0)
+    {
+        return "modified";
+    }
+    let mut moved = is_reordered;
+    for (&(_, head_file, head_start, head_end), &(_, base_file, base_start, base_end)) in
+        head_members.iter().zip(&base_members)
+    {
+        moved |= head_file != base_file || head_start != base_start;
+        let head_lines = ctx.head_lines_by_path.get(head_file).copied();
+        let base_lines = ctx.base_lines_by_path.get(base_file).map(Vec::as_slice);
+        let identical = match (head_lines, base_lines) {
+            (None, None) => true,
+            (Some(head), Some(base)) => {
+                slices_body_identical(base, base_start, base_end, head, head_start, head_end)
+            }
+            _ => false,
+        };
+        if !identical {
+            return "modified";
+        }
+    }
+    if moved { "moved" } else { "unchanged" }
 }
 
 /// Returns `true` when reordering fields inside a type definition changes ABI memory layout.
@@ -2436,8 +2557,8 @@ fn align_nodes(base: &Dag, head: &Dag, ctx: &DiffContext<'_>) -> NodeAlignment {
         if matched_base.contains(bnode.id.as_str()) {
             continue;
         }
-        let in_touched_file = ctx.base_touched_paths.contains(&bnode.file)
-            || is_base_node_hunk_touched(bnode, ctx.del_lines_by_base);
+        let in_touched_file =
+            ctx.base_touched_paths.contains(&bnode.file) || is_base_node_hunk_touched(bnode, ctx);
         if in_touched_file && removed_base_ids.insert(bnode.id.clone()) {
             removed_base_order.push(bnode.id.clone());
         }
@@ -2516,8 +2637,8 @@ fn align_cross_file_same_fqn<'dag>(
         {
             continue;
         }
-        let in_touched = ctx.base_touched_paths.contains(&bnode.file)
-            || is_base_node_hunk_touched(bnode, ctx.del_lines_by_base);
+        let in_touched =
+            ctx.base_touched_paths.contains(&bnode.file) || is_base_node_hunk_touched(bnode, ctx);
         if !in_touched {
             continue;
         }
@@ -3461,15 +3582,10 @@ fn merge_referenced_external_boundaries(
     out
 }
 
-/// Returns `true` if any deleted old-side line falls within `bnode`'s span.
-fn is_base_node_hunk_touched(
-    bnode: &DagNode,
-    del_lines_by_base: &BTreeMap<String, Vec<u32>>,
-) -> bool {
-    del_lines_by_base.get(&bnode.file).is_some_and(|lines| {
-        let idx = lines.partition_point(|&ln| ln < bnode.start_line);
-        lines.get(idx).is_some_and(|&ln| ln <= bnode.end_line)
-    })
+/// Returns `true` if any deleted old-side line falls within `bnode`'s span (any member's span
+/// for a recursive group), per [`DiffContext::base_touched_ids`].
+fn is_base_node_hunk_touched(bnode: &DagNode, ctx: &DiffContext<'_>) -> bool {
+    ctx.base_touched_ids.contains(&bnode.id)
 }
 
 /// Collects sorted, deduplicated 1-based old-side line numbers of deleted lines keyed by base path.
@@ -3792,15 +3908,26 @@ fn to_review_node(
             .iter()
             .map(|member_id| {
                 let member_node = node_by_id.get(member_id.as_str()).copied();
+                // A member's own location comes from the group's `member_spans`.
+                let own_span = node.member_spans.iter().find(|span| span.id == *member_id);
                 ReviewMember {
                     id: member_id.clone(),
                     name: member_node
                         .map_or_else(|| short_symbol(member_id), |item| item.name.clone()),
                     qualified_name: member_node
                         .map_or_else(|| member_id.clone(), |item| item.qualified_name.clone()),
-                    file: member_node.map_or_else(|| node.file.clone(), |item| item.file.clone()),
-                    start_line: member_node.map_or(node.start_line, |item| item.start_line),
-                    end_line: member_node.map_or(node.end_line, |item| item.end_line),
+                    file: own_span.map_or_else(
+                        || member_node.map_or_else(|| node.file.clone(), |item| item.file.clone()),
+                        |span| span.file.clone(),
+                    ),
+                    start_line: own_span.map_or_else(
+                        || member_node.map_or(node.start_line, |item| item.start_line),
+                        |span| span.start_line,
+                    ),
+                    end_line: own_span.map_or_else(
+                        || member_node.map_or(node.end_line, |item| item.end_line),
+                        |span| span.end_line,
+                    ),
                     changed: node.changed,
                 }
             })
@@ -3824,6 +3951,7 @@ fn to_review_node(
         old_end_line: old_span.map(|(_, end)| end),
         topo_layer: node.topo_layer,
         is_test: node.is_test,
+        is_initializer: node.is_initializer,
         is_generated,
         changed: node.changed,
         moved: status == "moved",
@@ -3953,6 +4081,7 @@ const fn reason_str(reason: PossibleReason) -> &'static str {
         PossibleReason::DecoratorWrapped => "decorator-wrapped",
         PossibleReason::ExternalShadowing => "external-shadowing",
         PossibleReason::UnionMember => "union-member",
+        PossibleReason::ExternalPassthrough => "external-passthrough",
     }
 }
 
@@ -4082,8 +4211,39 @@ fn index_dag_layer(
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect();
+    // Every member of a recursive group, located on its own: the caller of an edge with a
+    // `from_member` (and of every intra-group edge) and the target of a `to_member`.
+    let member_by_id: HashMap<&str, &DagMember> = dag
+        .nodes
+        .iter()
+        .flat_map(|node| &node.member_spans)
+        .map(|member| (member.id.as_str(), member))
+        .collect();
 
     for node in &dag.nodes {
+        for member in &node.member_spans {
+            if member.file.is_empty() || member.start_line == 0 {
+                continue;
+            }
+            let kind = if is_types {
+                "type"
+            } else if member.kind == DagNodeKind::Declaration {
+                "declaration"
+            } else {
+                "callable"
+            };
+            let sym = RepoSymbol {
+                id: member.id.clone(),
+                name: short_symbol(&member.id),
+                qualified_name: member.id.clone(),
+                kind: kind.to_owned(),
+                lens: lens.to_owned(),
+                file: member.file.clone(),
+                start_line: member.start_line,
+                end_line: member.end_line.max(member.start_line),
+            };
+            drop(index.symbols.insert(member.id.clone(), sym));
+        }
         if node.file.is_empty() || node.start_line == 0 {
             continue;
         }
@@ -4116,60 +4276,89 @@ fn index_dag_layer(
         if ext_ids.contains(edge.to.as_str()) {
             continue;
         }
-        let Some(&from_node) = node_by_id.get(edge.from.as_str()) else {
+        // The caller as located in the source: the calling member of a recursive group (named by
+        // `from_member`, or by `from` itself on an intra-group edge), else the node.
+        let from_loc = if let Some(member) = edge
+            .from_member
+            .as_deref()
+            .or(Some(edge.from.as_str()))
+            .and_then(|name| member_by_id.get(name))
+        {
+            (
+                member.id.clone(),
+                short_symbol(&member.id),
+                member.id.clone(),
+                member.file.as_str(),
+                member.start_line,
+            )
+        } else if let Some(&from_node) = node_by_id.get(edge.from.as_str()) {
+            (
+                from_node.id.clone(),
+                from_node.name.clone(),
+                from_node.qualified_name.clone(),
+                from_node.file.as_str(),
+                from_node.start_line,
+            )
+        } else {
             continue;
         };
-        if from_node.file.is_empty() {
+        let (from_id, from_name, from_qualified_name, from_file, from_start) = from_loc;
+        if from_file.is_empty() {
             continue;
         }
-        let Some(target_sym) = index.symbols.get(&edge.to) else {
+        // The callee as located in the source: the called member when `to_member` names one.
+        let target_key = edge
+            .to_member
+            .as_deref()
+            .filter(|member| index.symbols.contains_key(*member))
+            .unwrap_or(edge.to.as_str())
+            .to_owned();
+        let Some(target_sym) = index.symbols.get(&target_key).cloned() else {
             continue;
         };
 
-        // Record incoming reference(s) for `GET /api/refs?id=<target_id>`.
+        // Record incoming reference(s) for `GET /api/refs?id=<target_id>`, under the node id and,
+        // for a group member, under the member's own id too.
         let dispatch_label = dispatch_str(edge.dispatch);
         let ref_lines: &[u32] = if edge.call_lines.is_empty() {
-            slice::from_ref(&from_node.start_line)
+            slice::from_ref(&from_start)
         } else {
             edge.call_lines.as_slice()
         };
-        let target_refs = index.refs_by_target.entry(edge.to.clone()).or_default();
-        for &ref_line in ref_lines {
-            if ref_line == 0 {
-                continue;
+        let mut ref_keys = vec![edge.to.clone()];
+        if target_key != edge.to {
+            ref_keys.push(target_key);
+        }
+        for key in ref_keys {
+            let target_refs = index.refs_by_target.entry(key).or_default();
+            for &ref_line in ref_lines {
+                if ref_line == 0 {
+                    continue;
+                }
+                target_refs.push(RepoReference {
+                    from_id: from_id.clone(),
+                    from_name: from_name.clone(),
+                    from_qualified_name: from_qualified_name.clone(),
+                    lens: lens.to_owned(),
+                    dispatch: dispatch_label.to_owned(),
+                    file: from_file.to_owned(),
+                    line: ref_line,
+                    snippet: String::new(),
+                });
             }
-            target_refs.push(RepoReference {
-                from_id: from_node.id.clone(),
-                from_name: from_node.name.clone(),
-                from_qualified_name: from_node.qualified_name.clone(),
-                lens: lens.to_owned(),
-                dispatch: dispatch_label.to_owned(),
-                file: from_node.file.clone(),
-                line: ref_line,
-                snippet: String::new(),
-            });
         }
 
         if edge.call_lines.is_empty() {
             continue;
         }
-        let token = if target_sym.kind == "recursive_group"
-            && let Some(member) = edge.to_member.as_deref()
-        {
-            Cow::Owned(short_symbol(member))
-        } else {
-            Cow::Borrowed(target_sym.name.as_str())
-        };
+        let token = target_sym.name.as_str();
         if token.is_empty() {
             continue;
         }
-        let entry = if let Some(existing) = index.links_by_file.get_mut(&from_node.file) {
+        let entry = if let Some(existing) = index.links_by_file.get_mut(from_file) {
             existing
         } else {
-            index
-                .links_by_file
-                .entry(from_node.file.clone())
-                .or_default()
+            index.links_by_file.entry(from_file.to_owned()).or_default()
         };
         for &line in &edge.call_lines {
             if line == 0 {
@@ -4177,7 +4366,7 @@ fn index_dag_layer(
             }
             entry.push(RepoLineLink {
                 line,
-                token: token.as_ref().to_owned(),
+                token: token.to_owned(),
                 target_id: target_sym.id.clone(),
                 lens: target_sym.lens.clone(),
                 kind: target_sym.kind.clone(),
@@ -4577,7 +4766,10 @@ mod tests {
     use uhdiff_ts::TsAdapter;
     use uhdiff_zig::ZigAdapter;
 
-    use super::{LayerDag, build_diff_layers, git_diff_u3};
+    use super::{
+        BoundaryMode, DagOptions, LayerDag, build_diff_layers, build_repo_symbol_index,
+        git_diff_u3, pipeline,
+    };
     use crate::patch;
 
     fn test_registry() -> Registry {
@@ -4963,6 +5155,137 @@ func Run(s Store) int {
         );
 
         drop(fs::remove_dir_all(&dir));
+    }
+
+    /// Writes the PIPE-3 fixture into `repo` and indexes it: `omega` (`a_first.py` L4-7) and
+    /// `zeta` (`z_second.py` L12-14) call each other, so they form one recursive group spread
+    /// over two files; `zeta` calls `leaf` at `z_second.py:13` and `caller` calls `zeta` at
+    /// `z_second.py:18`.
+    fn index_cross_file_recursive_group(repo: &Path) -> super::RepoSymbolIndex {
+        write_file(
+            repo,
+            "a_first.py",
+            "from z_second import zeta\n\n\ndef omega(n):\n    if n:\n        return zeta(n - 1)\n    return 0\n",
+        );
+        write_file(
+            repo,
+            "z_second.py",
+            "from a_first import omega\n\n\ndef pad1():\n    return 0\n\n\ndef leaf(x):\n    return x\n\n\ndef zeta(n):\n    leaf(n)\n    return omega(n)\n\n\ndef caller():\n    return zeta(3)\n",
+        );
+        let mut registry = Registry::new();
+        registry.register(PythonAdapter::default());
+        let mut opts = DagOptions::new(false);
+        opts.boundaries = BoundaryMode::All;
+        let dag = pipeline::build_dag(repo, &registry, &opts).expect("build dag");
+        assert!(
+            dag.nodes.iter().any(|node| node.member_spans.len() == 2),
+            "expected omega and zeta in one recursive group: {:?}",
+            dag.nodes.iter().map(|node| &node.id).collect::<Vec<_>>()
+        );
+        build_repo_symbol_index(&dag, None, None, None, Some(repo.to_path_buf()), None, None)
+    }
+
+    /// PIPE-3: members of a recursive group spread over two files are each indexed with their
+    /// own file and lines; calls into, out of and between members link and reference the member
+    /// that makes or receives the call, never the group's representative file.
+    #[test]
+    fn repo_symbol_index_locates_recursive_group_members_in_their_own_files() {
+        let repo = env::temp_dir().join(format!("uhdiff_review_scc_members_{}", process::id()));
+        drop(fs::remove_dir_all(&repo));
+        let index = index_cross_file_recursive_group(&repo);
+
+        // Each member is a symbol of its own, at its own file and lines.
+        let omega = index
+            .peek_symbol("a_first.py::omega")
+            .expect("omega symbol");
+        assert_eq!(
+            (
+                omega.node.file.as_str(),
+                omega.node.start_line,
+                omega.node.end_line
+            ),
+            ("a_first.py", 4, 7)
+        );
+        let zeta = index.peek_symbol("z_second.py::zeta").expect("zeta symbol");
+        assert_eq!(
+            (
+                zeta.node.file.as_str(),
+                zeta.node.start_line,
+                zeta.node.end_line
+            ),
+            ("z_second.py", 12, 14)
+        );
+        assert!(zeta.lines.iter().any(|line| line.text.contains("leaf(n)")));
+
+        let link_at = |file: &str, line: u32, token: &str| {
+            index
+                .links_for_file(file)
+                .links
+                .into_iter()
+                .find(|link| link.line == line && link.token == token)
+                .unwrap_or_else(|| panic!("no `{token}` link at {file}:{line}"))
+        };
+        // Into the group: `caller` -> `zeta` targets zeta itself, not the group representative.
+        let into = link_at("z_second.py", 18, "zeta");
+        assert_eq!(
+            (into.file.as_str(), into.start_line, into.end_line),
+            ("z_second.py", 12, 14)
+        );
+        // Out of the group, from the member in the other file: `zeta` -> `leaf`.
+        let out = link_at("z_second.py", 13, "leaf");
+        assert_eq!(out.file, "z_second.py");
+        // Between members, in both directions, each to the right member.
+        let to_omega = link_at("z_second.py", 14, "omega");
+        assert_eq!(
+            (
+                to_omega.target_id.as_str(),
+                to_omega.file.as_str(),
+                to_omega.start_line
+            ),
+            ("a_first.py::omega", "a_first.py", 4)
+        );
+        let to_zeta = link_at("a_first.py", 6, "zeta");
+        assert_eq!(
+            (
+                to_zeta.target_id.as_str(),
+                to_zeta.file.as_str(),
+                to_zeta.start_line
+            ),
+            ("z_second.py::zeta", "z_second.py", 12)
+        );
+        // No link of a_first.py lies past its last line (a call of z_second.py misfiled).
+        let first_links = index.links_for_file("a_first.py").links;
+        assert!(
+            first_links.iter().all(|link| link.line <= 7),
+            "{first_links:?}"
+        );
+
+        // References: each recorded in the calling member's file at the call line.
+        let refs_of = |id: &str| {
+            let mut sites: Vec<(String, u32)> = index
+                .peek_references(id)
+                .unwrap_or_else(|| panic!("no symbol `{id}`"))
+                .references
+                .into_iter()
+                .map(|reference| (reference.file, reference.line))
+                .collect();
+            sites.sort();
+            sites
+        };
+        assert_eq!(
+            refs_of("z_second.py::leaf"),
+            vec![("z_second.py".to_owned(), 13)]
+        );
+        assert_eq!(
+            refs_of("z_second.py::zeta"),
+            vec![("a_first.py".to_owned(), 6), ("z_second.py".to_owned(), 18)]
+        );
+        assert_eq!(
+            refs_of("a_first.py::omega"),
+            vec![("z_second.py".to_owned(), 14)]
+        );
+
+        drop(fs::remove_dir_all(&repo));
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub(crate) struct Flags {
     setters: bool,
     /// `@Value` (every field is final).
     value: bool,
+    /// `@With` (a `withX(x)` copy method for every instance field).
+    with: bool,
     /// `@Builder` or `@SuperBuilder`.
     builder: bool,
     /// `@Builder(toBuilder = true)`.
@@ -34,6 +36,16 @@ pub(crate) struct Flags {
     fluent: bool,
     /// `@Accessors(chain = true)` or fluent (setters return `this`).
     chain: bool,
+    /// `@AllArgsConstructor` (a constructor taking every instance field).
+    all_args_ctor: bool,
+    /// `@RequiredArgsConstructor` (a constructor taking the final fields that have no
+    /// initializer).
+    required_args_ctor: bool,
+    /// `@NoArgsConstructor`.
+    no_args_ctor: bool,
+    /// The constructor `@Value` or `@Builder` (all arguments: `Some(true)`) or `@Data`
+    /// (required arguments: `Some(false)`) generate when the class declares none.
+    implied_ctor: Option<bool>,
 }
 
 impl Flags {
@@ -58,9 +70,17 @@ struct FieldFlags {
     setter: bool,
     /// `@Setter(AccessLevel.NONE)` on the field.
     no_setter: bool,
+    /// `@With` on the field.
+    with: bool,
+    /// `@With(AccessLevel.NONE)` on the field.
+    no_with: bool,
 }
 
 /// One instance field of a Lombok-annotated class.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-field Lombok facts, not a state machine"
+)]
 struct LombokField {
     /// Field name.
     name: String,
@@ -72,6 +92,11 @@ struct LombokField {
     setter: bool,
     /// Whether a getter is generated.
     getter: bool,
+    /// Whether a `withX(x)` copy method is generated.
+    with: bool,
+    /// Whether the field is final or `@NonNull` and has no initializer (a required
+    /// constructor argument).
+    required: bool,
     /// Span of the declarator.
     span: Span,
 }
@@ -164,7 +189,8 @@ impl<'src> Lowerer<'src> {
                 .hir
                 .imports
                 .iter()
-                .any(|import| import.is_glob && import.path.starts_with("lombok"));
+                .any(|import| import.is_glob && import.path.starts_with("lombok"))
+            || !self.lombok_annotations(node).is_empty();
         let kind = node.kind_id();
         if !uses_lombok || (kind != ks.class_declaration && kind != ks.enum_declaration) {
             return flags;
@@ -179,15 +205,22 @@ impl<'src> Lowerer<'src> {
                 "Data" => {
                     flags.getters = true;
                     flags.setters = true;
+                    flags.implied_ctor = flags.implied_ctor.or(Some(false));
                 }
                 "Value" => {
                     flags.getters = true;
                     flags.value = true;
+                    flags.implied_ctor = Some(true);
                 }
+                "AllArgsConstructor" => flags.all_args_ctor = true,
+                "RequiredArgsConstructor" => flags.required_args_ctor = true,
+                "NoArgsConstructor" => flags.no_args_ctor = true,
                 "Getter" => flags.getters = flags.getters || !args.contains("NONE"),
                 "Setter" => flags.setters = flags.setters || !args.contains("NONE"),
+                "With" | "Wither" => flags.with = flags.with || !args.contains("NONE"),
                 "Builder" | "SuperBuilder" => {
                     flags.builder = true;
+                    flags.implied_ctor = Some(true);
                     flags.to_builder = sets_true(args, "toBuilder");
                 }
                 "Accessors" => {
@@ -214,10 +247,39 @@ impl<'src> Lowerer<'src> {
                     flags.setter = !disabled;
                     flags.no_setter = disabled;
                 }
+                "With" | "Wither" => {
+                    flags.with = !disabled;
+                    flags.no_with = disabled;
+                }
                 _ => {}
             }
         }
         flags
+    }
+
+    /// Whether a field declaration carries a non-null annotation (`@NonNull`, whichever
+    /// library's: Lombok goes by the name): `@RequiredArgsConstructor` then takes the field
+    /// as an argument like a final one.
+    fn has_non_null(&self, node: AstNode<'_>) -> bool {
+        let ks = kinds();
+        let fs = fields();
+        let mut found = false;
+        for_each_named_child(node, |mods| {
+            if mods.kind_id() != ks.modifiers {
+                return;
+            }
+            for_each_named_child(mods, |ann| {
+                let ann_kind = ann.kind_id();
+                if (ann_kind == ks.marker_annotation || ann_kind == ks.annotation)
+                    && let Some(name_node) = ann.child_by_field_id(fs.name)
+                {
+                    let name = self.text(name_node);
+                    let simple = name.rsplit('.').next().unwrap_or(name);
+                    found |= simple.eq_ignore_ascii_case("nonnull");
+                }
+            });
+        });
+        found
     }
 
     /// Returns the instance fields of a class body with their generated accessors.
@@ -240,10 +302,12 @@ impl<'src> Lowerer<'src> {
             };
             let field_flags = self.lombok_field_flags(member);
             let is_final = flags.value || has_modifier(member, self.source, "final");
+            let non_null = self.has_non_null(member);
             for_each_named_child(member, |decl| {
                 if decl.kind_id() == ks.variable_declarator
                     && let Some(name) = decl.child_by_field_id(fs.name)
                 {
+                    let initialized = decl.child_by_field_id(fs.value).is_some();
                     out.push((
                         LombokField {
                             name: self.text(name).to_owned(),
@@ -253,6 +317,11 @@ impl<'src> Lowerer<'src> {
                             setter: !is_final
                                 && !field_flags.no_setter
                                 && (flags.setters || field_flags.setter),
+                            // A field with an initializer that is final takes no new value.
+                            with: (!is_final || !initialized)
+                                && !field_flags.no_with
+                                && (flags.with || field_flags.with),
+                            required: (is_final || non_null) && !initialized,
                             span: decl.span(),
                         },
                         ty,
@@ -279,6 +348,9 @@ impl<'src> Lowerer<'src> {
                 }
                 if field.setter {
                     let _setter = members.methods.insert(setter_name(&field, &flags));
+                }
+                if field.with {
+                    let _with = members.methods.insert(with_name(&field));
                 }
             }
         }
@@ -344,9 +416,137 @@ impl<'src> Lowerer<'src> {
                 let ret = flags.chain.then_some(key);
                 self.push_synthetic(&mut methods, key, name, params, ret, field.span);
             }
+            if field.with {
+                // `withX(x)`: a copy of the object with the field replaced.
+                let params = vec![Param::new(
+                    Some(field.name.clone()),
+                    field.type_name.clone(),
+                )];
+                self.push_synthetic(
+                    &mut methods,
+                    key,
+                    with_name(field),
+                    params,
+                    Some(key),
+                    field.span,
+                );
+            }
         }
         if flags.builder {
             self.lower_lombok_builder(node, key, flags, &lombok_fields, &mut methods);
+        }
+        self.lower_lombok_constructors(node, body, key, flags, &lombok_fields);
+    }
+
+    /// The span of the Lombok annotation of the declaration `node` named by the earliest of
+    /// `names` it carries (the annotation that asks for a member outright before one that
+    /// only implies it): where a member that annotation generates is declared.
+    fn lombok_annotation_span(&self, node: AstNode<'_>, names: &[&str]) -> Option<Span> {
+        let ks = kinds();
+        let fs = fields();
+        let mut found: Option<(usize, Span)> = None;
+        for_each_named_child(node, |mods| {
+            if mods.kind_id() != ks.modifiers {
+                return;
+            }
+            for_each_named_child(mods, |ann| {
+                let ann_kind = ann.kind_id();
+                if (ann_kind == ks.marker_annotation || ann_kind == ks.annotation)
+                    && let Some(name_node) = ann.child_by_field_id(fs.name)
+                {
+                    let name = self.text(name_node);
+                    let simple = name.rsplit('.').next().unwrap_or(name);
+                    if let Some(rank) = names.iter().position(|wanted| *wanted == simple)
+                        && self.is_lombok(name, simple)
+                        && found.is_none_or(|(best, _)| rank < best)
+                    {
+                        found = Some((rank, ann.span()));
+                    }
+                }
+            });
+        });
+        found.map(|(_, span)| span)
+    }
+
+    /// Emits the constructors `@AllArgsConstructor`, `@RequiredArgsConstructor` and
+    /// `@NoArgsConstructor` generate, each unless the class declares a constructor of its
+    /// arity, and the one `@Value`, `@Builder` or `@Data` imply when it declares none and no
+    /// constructor annotation is present. Each spans the annotation that generates it, as a
+    /// declared constructor spans its declaration: two generated constructors of a class
+    /// are told apart by their lines, like two declared ones (`Dto.Dto#12`, `Dto.Dto#13`).
+    fn lower_lombok_constructors(
+        &mut self,
+        node: AstNode<'_>,
+        body: AstNode<'_>,
+        key: &str,
+        flags: &Flags,
+        lombok_fields: &[LombokField],
+    ) {
+        let declared = explicit_constructor_arities(body);
+        let param_of =
+            |field: &LombokField| Param::new(Some(field.name.clone()), field.type_name.clone());
+        let mut generated: Vec<(Vec<Param>, &[&str])> = Vec::new();
+        if flags.no_args_ctor {
+            generated.push((Vec::new(), &["NoArgsConstructor"]));
+        }
+        if flags.required_args_ctor {
+            generated.push((
+                lombok_fields
+                    .iter()
+                    .filter(|field| field.required)
+                    .map(param_of)
+                    .collect(),
+                &["RequiredArgsConstructor"],
+            ));
+        }
+        let all_args = flags.all_args_ctor
+            || (flags.implied_ctor == Some(true)
+                && declared.is_empty()
+                && !flags.required_args_ctor
+                && !flags.no_args_ctor);
+        if all_args {
+            generated.push((
+                lombok_fields.iter().map(param_of).collect(),
+                &["AllArgsConstructor", "Value", "Builder", "SuperBuilder"],
+            ));
+        }
+        if flags.implied_ctor == Some(false)
+            && declared.is_empty()
+            && !flags.all_args_ctor
+            && !flags.no_args_ctor
+            && !flags.required_args_ctor
+        {
+            generated.push((
+                lombok_fields
+                    .iter()
+                    .filter(|field| field.required)
+                    .map(param_of)
+                    .collect(),
+                &["Data"],
+            ));
+        }
+        let mut emitted: Vec<usize> = Vec::new();
+        for (params, annotations) in generated {
+            let arity = params.len();
+            if declared.contains(&arity) || emitted.contains(&arity) {
+                continue;
+            }
+            emitted.push(arity);
+            let span = self
+                .lombok_annotation_span(node, annotations)
+                .unwrap_or_else(|| body.span());
+            self.hir.callables.push(
+                Callable::new(
+                    simple_name(key).to_owned(),
+                    CallableKind::Constructor,
+                    Some(key.to_owned()),
+                    Vec::new(),
+                    params,
+                    Vec::new(),
+                    span,
+                )
+                .with_visibility(Visibility::Public),
+            );
         }
     }
 
@@ -532,6 +732,21 @@ impl<'src> Lowerer<'src> {
     }
 }
 
+/// The parameter counts of the constructors declared in the class body `body`.
+fn explicit_constructor_arities(body: AstNode<'_>) -> Vec<usize> {
+    let ks = kinds();
+    let fs = fields();
+    body_members(body)
+        .into_iter()
+        .filter(|member| member.kind_id() == ks.constructor_declaration)
+        .map(|member| {
+            member
+                .child_by_field_id(fs.parameters)
+                .map_or(0, AstNode::named_child_count)
+        })
+        .collect()
+}
+
 /// Returns the getter name Lombok generates for `field`.
 fn getter_name(field: &LombokField, flags: &Flags) -> String {
     if flags.fluent || (field.is_bool && is_prefixed(&field.name)) {
@@ -551,6 +766,16 @@ fn setter_name(field: &LombokField, flags: &Flags) -> String {
         format!("set{}", field.name.get(2..).unwrap_or_default())
     } else {
         format!("set{}", capitalize(&field.name))
+    }
+}
+
+/// Returns the name of the `@With` copy method Lombok generates for `field` (`withActive`
+/// for a `boolean isActive`, whose `is` it drops as for the accessors).
+fn with_name(field: &LombokField) -> String {
+    if field.is_bool && is_prefixed(&field.name) {
+        format!("with{}", field.name.get(2..).unwrap_or_default())
+    } else {
+        format!("with{}", capitalize(&field.name))
     }
 }
 

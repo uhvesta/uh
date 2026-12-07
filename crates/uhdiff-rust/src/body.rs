@@ -10,7 +10,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::mem;
 use core::num::NonZeroU16;
 
-use uhdiff_hir::hir::{Binding, BindingSource, CallSite, TypeKind};
+use uhdiff_hir::hir::{self, Binding, BindingSource, CallSite, TypeKind, lambda_result_binding};
 use uhdiff_hir::parse::treesitter::Span;
 
 use crate::ast::{
@@ -18,13 +18,19 @@ use crate::ast::{
     parse_with, three_fields, two_fields,
 };
 use crate::context::{
-    PathRoot, collect_use_tree_entries, is_primitive, is_type_like, path_segments,
+    FileCtx, PathRoot, collect_use_tree_entries, extract_attr_string_value, is_c_abi_foreign_mod,
+    is_constant_name, is_primitive, is_type_like, path_segments,
 };
 use crate::extract::{
-    ELEM, ERR, KEY, Lowerer, MAX_TUPLE_ELEMS, Scope, Ty, is_map_type, is_std_root,
-    local_binding_name, pattern_ident, prelude_module,
+    ELEM, ERR, KEY, Lowerer, MAX_TUPLE_ELEMS, Scope, TUPLE_WRAPPER_SLOT, Ty, is_map_type,
+    is_std_root, local_binding_name, pattern_ident, prelude_module,
 };
 use crate::fn_type_return;
+use crate::std_returns;
+use crate::std_sigs;
+
+#[path = "infer.rs"]
+pub(crate) mod infer;
 
 /// A normalized receiver chain.
 #[derive(Debug, Clone)]
@@ -346,15 +352,20 @@ pub(crate) fn lower_transcriber(
             temp_count: 0,
             shared_locals: BTreeMap::new(),
             ref_locals: BTreeSet::new(),
+            val_locals: BTreeSet::new(),
             pattern_names: BTreeSet::new(),
             shadows: Vec::new(),
             local_uses: Vec::new(),
             local_keys: BTreeSet::new(),
+            local_extern_c: Vec::new(),
             default_field_targets: BTreeMap::new(),
+            conversion_targets: BTreeMap::new(),
+            return_err_types: Vec::new(),
             closure_returns: BTreeMap::new(),
             pattern_undo: Vec::new(),
             ref_undo: Vec::new(),
             shared_undo: Vec::new(),
+            infer: infer::State::new(),
         };
         walker.walk(block, def_span);
         true
@@ -427,6 +438,9 @@ pub(crate) struct BodyWalker<'low, 'src, 'text, 'scope> {
     /// Parameters and locals whose declared or bound value is a reference (`&T`/`&mut T`),
     /// so `*x` peels the reference rather than an underlying `Deref` wrapper.
     ref_locals: BTreeSet<String>,
+    /// Locals known to hold an owned value (`let a: V = ...`, `let a = V { ... }`, `let a = V(...)`)
+    /// rather than a reference, used to set `receiver_is_ref = Some(false)` on operators.
+    val_locals: BTreeSet<String>,
     /// Every name a pattern walked so far binds (`let m = ..`, `|m|`, `Some(m) =>`),
     /// untyped ones included: a name that may be a local value, whatever its scope.
     pattern_names: BTreeSet<String>,
@@ -438,9 +452,16 @@ pub(crate) struct BodyWalker<'low, 'src, 'text, 'scope> {
     local_uses: Vec<(String, Vec<String>, Span)>,
     /// Function-local `thread_local!` static names (`LOCAL_KEY.with(|v| ...)`).
     local_keys: BTreeSet<String>,
+    /// Body-local `extern "C"` declarations `(rust_name, c_symbol, scope_span)`.
+    local_extern_c: Vec<(String, String, Span)>,
     /// Start byte of a `Default::default()` call inside a struct literal field initializer,
     /// mapped to a synthetic temporary typed as that field (`Foo.bar`).
     default_field_targets: BTreeMap<u32, String>,
+    /// Start byte of a conversion call (`.into()`, `.try_into()`, `.parse()`) mapped to its
+    /// contextual destination type name.
+    conversion_targets: BTreeMap<u32, String>,
+    /// Stack of enclosing function/closure error types (`Result<_, E>` -> `Some(E)`).
+    return_err_types: Vec<Option<String>>,
     /// Local closure variables with explicit return types (`let f = || -> Result<T> { .. }`),
     /// mapped to `(return_type, is_fallible)` so `f()` / `f()?` resolves to `T`.
     closure_returns: BTreeMap<String, (String, bool)>,
@@ -450,6 +471,8 @@ pub(crate) struct BodyWalker<'low, 'src, 'text, 'scope> {
     ref_undo: Vec<(String, bool)>,
     /// Undo log of `(key, prev_value)` changes to [`Self::shared_locals`] while `macro_depth > 0`.
     shared_undo: Vec<(String, Option<&'static str>)>,
+    /// Types inferred for the expressions of this body (see [`infer`]).
+    infer: infer::State,
 }
 
 /// Maps spans of a re-parsed macro body back into the file.
@@ -490,15 +513,20 @@ impl<'low, 'src, 'scope> BodyWalker<'low, 'src, 'src, 'scope> {
             temp_count: 0,
             shared_locals: BTreeMap::new(),
             ref_locals,
+            val_locals: BTreeSet::new(),
             pattern_names: BTreeSet::new(),
             shadows: Vec::new(),
             local_uses: Vec::new(),
             local_keys: BTreeSet::new(),
+            local_extern_c: Vec::new(),
             default_field_targets: BTreeMap::new(),
+            conversion_targets: BTreeMap::new(),
+            return_err_types: Vec::new(),
             closure_returns: BTreeMap::new(),
             pattern_undo: Vec::new(),
             ref_undo: Vec::new(),
             shared_undo: Vec::new(),
+            infer: infer::State::new(),
         }
     }
 }
@@ -526,15 +554,20 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             temp_count: self.temp_count,
             shared_locals: mem::take(&mut self.shared_locals),
             ref_locals: mem::take(&mut self.ref_locals),
+            val_locals: mem::take(&mut self.val_locals),
             pattern_names: mem::take(&mut self.pattern_names),
             shadows: mem::take(&mut self.shadows),
             local_uses: mem::take(&mut self.local_uses),
             local_keys: mem::take(&mut self.local_keys),
+            local_extern_c: mem::take(&mut self.local_extern_c),
             default_field_targets: BTreeMap::new(),
+            conversion_targets: BTreeMap::new(),
+            return_err_types: mem::take(&mut self.return_err_types),
             closure_returns: BTreeMap::new(),
             pattern_undo: Vec::new(),
             ref_undo: Vec::new(),
             shared_undo: Vec::new(),
+            infer: self.infer.for_macro_body(),
         };
         let result = visit(&mut nested);
         self.temp_count = nested.temp_count;
@@ -558,11 +591,39 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         nested.local_uses.truncate(local_uses_len);
         self.shared_locals = nested.shared_locals;
         self.ref_locals = nested.ref_locals;
+        self.val_locals = nested.val_locals;
         self.pattern_names = nested.pattern_names;
         self.shadows = nested.shadows;
         self.local_uses = nested.local_uses;
         self.local_keys = nested.local_keys;
+        self.local_extern_c = nested.local_extern_c;
+        self.return_err_types = nested.return_err_types;
         result
+    }
+
+    /// Lowers a type node using [`Self::src`]: when walking a synthetic macro buffer
+    /// (`self.remap.is_some()`), avoids reading `self.low.src` at synthetic offsets and avoids
+    /// emitting synthetic imports.
+    fn lower_body_type(&mut self, node: AstNode<'_>) -> Ty {
+        if self.remap.is_some() {
+            let text = node.text(self.src);
+            if text.trim() == "Self"
+                && let Some(self_text) = self.scope.self_text.as_deref()
+            {
+                return Ty {
+                    text: self_text.to_owned(),
+                    elem: None,
+                    map_key: None,
+                    tuple_elems: Vec::new(),
+                    err: None,
+                    refs: Vec::new(),
+                    bounds: Vec::new(),
+                };
+            }
+            lower_synthetic_type_text(&self.low.ctx, &self.low.block_scopes, text)
+        } else {
+            self.low.lower_type(node, self.scope)
+        }
     }
 
     /// Inserts `text` into [`Self::pattern_names`], recording an undo entry when inside a macro.
@@ -1037,11 +1098,35 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
 
     /// Recursively lowers calls and bindings under `node` using a single reusable `TreeCursor`.
     pub(crate) fn walk(&mut self, node: AstNode<'_>, scope_span: Span) {
+        let pushed_err = if scope_span == self.body_span && self.return_err_types.is_empty() {
+            let err_ty = self
+                .low
+                .hir
+                .callables
+                .get(self.callable_idx)
+                .and_then(|callable| {
+                    callable
+                        .return_types
+                        .get(3)
+                        .filter(|ty| !ty.is_empty() && !ty.contains('#'))
+                        .cloned()
+                });
+            self.return_err_types.push(err_ty);
+            true
+        } else {
+            false
+        };
         if node.kind_id() == kinds().block && scope_span == self.body_span {
             self.note_return_default_target(node);
+            if let Some(tail) = block_tail_expr(node, self.src) {
+                self.note_return_conversion_target(tail);
+            }
         }
         let mut cursor = node.walk();
         self.walk_cursor(&mut cursor, scope_span);
+        if pushed_err {
+            drop(self.return_err_types.pop());
+        }
     }
 
     /// Walks the subtree focused by `cursor`, restoring `cursor` to that node on exit.
@@ -1054,13 +1139,15 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         }
         let fs = field_ids();
         let mut next_scope = scope_span;
+        let mut pushed_block = (false, false);
+        let mut pushed_closure_err = false;
         if kind == ks.let_declaration {
             let (pat, ty_node, value_node) = three_fields(node, fs.pattern, fs.type_kw, fs.value);
             if let Some(pattern) = pat {
                 self.note_pattern_names(pattern);
                 self.let_binding(node, pattern, ty_node, value_node, scope_span);
             }
-        } else if kind == ks.match_arm {
+        } else if kind == ks.match_arm || kind == ks.let_condition {
             if let Some(pattern) = node.child_by_field_id(fs.pattern) {
                 self.note_pattern_names(pattern);
             }
@@ -1072,19 +1159,58 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                     self.for_binding(node, pattern, val, body_node);
                 }
             }
-        } else if kind == ks.let_condition {
-            if let Some(pattern) = node.child_by_field_id(fs.pattern) {
-                self.note_pattern_names(pattern);
-            }
         } else if kind == ks.closure_parameters {
             self.note_pattern_names(node);
         } else if kind == ks.block {
             next_scope = self.span_of(node);
+            pushed_block = self.enter_block_scope(node, next_scope);
         } else if kind == ks.call_expression {
             self.call(node);
         } else if kind == ks.macro_invocation {
+            self.note_macro_env(node);
             self.macro_call(node);
             return;
+        } else if self.walk_expr_node(node, kind) {
+            // Handled expression node.
+        } else {
+            if kind == ks.closure_expression {
+                let closure_err = self.closure_return_err_type(node);
+                self.return_err_types.push(closure_err);
+                pushed_closure_err = true;
+            }
+            if !self.walk_item_or_closure(node, kind, scope_span) {
+                if pushed_closure_err {
+                    drop(self.return_err_types.pop());
+                }
+                return;
+            }
+        }
+        for_each_named_child_cursor(cursor, |child_cursor| {
+            self.walk_cursor(child_cursor, next_scope);
+        });
+        if pushed_closure_err {
+            drop(self.return_err_types.pop());
+        }
+        if pushed_block.1 {
+            drop(self.low.block_scopes.pop());
+        }
+        if pushed_block.0 {
+            drop(self.low.block_path.pop());
+        }
+    }
+
+    /// Handles expression-level nodes inside [`Self::walk_cursor`], returning `true` if `kind`
+    /// was dispatched.
+    fn walk_expr_node(&mut self, node: AstNode<'_>, kind: u16) -> bool {
+        let ks = kinds();
+        if kind == ks.try_expression {
+            self.note_try_from(node);
+        } else if kind == infer::return_expression_kind() {
+            if self.return_err_types.len() <= 1
+                && let Some(expr) = node.named_child(0)
+            {
+                self.note_return_conversion_target(expr);
+            }
         } else if kind == ks.assignment_expression {
             self.assignment_binding(node);
         } else if kind == ks.if_expression || kind == ks.while_expression {
@@ -1093,32 +1219,103 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             self.match_bindings(node);
         } else if kind == ks.struct_expression {
             self.note_struct_default_fields(node);
+        } else if kind == ks.array_expression || kind == ks.field_initializer {
+            self.note_held_fn_references(node);
         } else if kind == ks.unary_expression {
             self.unary_deref(node);
-        } else if kind == ks.closure_expression {
+            self.operator_call(node);
+        } else if kind == ks.binary_expression
+            || kind == ks.compound_assignment_expr
+            || kind == ks.index_expression
+        {
+            self.operator_call(node);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Extracts the `Err` type from an explicit closure return annotation (`|| -> Result<T, E>`).
+    fn closure_return_err_type(&mut self, closure: AstNode<'_>) -> Option<String> {
+        let ret = closure.child_by_field_id(field_ids().return_type)?;
+        let ty = self.lower_body_type(ret);
+        let short = ty.text.rsplit(['.', ':']).next().unwrap_or(&ty.text);
+        (short == "Result")
+            .then_some(ty.err)
+            .flatten()
+            .filter(|err| !err.is_empty() && !err.contains('#'))
+    }
+
+    /// Handles closures, local `use`, `const`/`static`, and nested body items, returning `false`
+    /// when `node`'s subtree should not be walked further as part of this body.
+    fn walk_item_or_closure(&mut self, node: AstNode<'_>, kind: u16, scope_span: Span) -> bool {
+        let ks = kinds();
+        if kind == ks.closure_expression {
             self.closure_typed_params(node);
         } else if kind == ks.use_declaration {
             self.record_local_use(node, scope_span);
-            return;
+            return false;
         } else if kind == ks.const_item || kind == ks.static_item {
             self.record_const_or_static(node, scope_span);
+        } else if kind == ks.foreign_mod_item {
+            self.record_local_extern_c(node, scope_span);
+            return false;
         } else if kind == ks.function_item
             || kind == ks.impl_item
             || kind == ks.struct_item
             || kind == ks.union_item
             || kind == ks.enum_item
+            || kind == ks.type_item
             || kind == ks.trait_item
         {
             if self.remap.is_none() {
                 self.low.body_item(node, self.callable_idx, self.scope);
             }
-            return;
+            return false;
         } else {
             // Other expressions/statements only need recursive traversal.
         }
-        for_each_named_child_cursor(cursor, |child_cursor| {
-            self.walk_cursor(child_cursor, next_scope);
-        });
+        true
+    }
+
+    /// Pushes lexical block-path and local-type scopes when entering a CST `block` node,
+    /// returning `(pushed_path, pushed_scope)`.
+    fn enter_block_scope(&mut self, block_node: AstNode<'_>, block_span: Span) -> (bool, bool) {
+        if self.remap.is_some() {
+            return (false, false);
+        }
+        let mut pushed_path = false;
+        let mut pushed_scope = false;
+        if self.low.block_path.is_empty() {
+            let enclosing_name = self.low.hir.callables.get(self.callable_idx).map_or_else(
+                String::new,
+                |callable| {
+                    callable.owner_type.as_deref().map_or_else(
+                        || callable.name.clone(),
+                        |owner| format!("{owner}.{}", callable.name),
+                    )
+                },
+            );
+            if !enclosing_name.is_empty() {
+                self.low.block_path.push(enclosing_name);
+                pushed_path = true;
+            }
+            let scope_map = self.low.collect_block_types(block_node);
+            if !scope_map.is_empty() {
+                self.low.block_scopes.push((block_span, scope_map));
+                pushed_scope = true;
+            }
+        } else if has_block_type_decls(block_node) {
+            let seg = self.low.next_block_segment();
+            self.low.block_path.push(seg);
+            pushed_path = true;
+            let scope_map = self.low.collect_block_types(block_node);
+            self.low.block_scopes.push((block_span, scope_map));
+            pushed_scope = true;
+        } else {
+            // Sub-block declares no local types.
+        }
+        (pushed_path, pushed_scope)
     }
 
     /// Records a block-scoped `use` declaration into [`Self::local_uses`].
@@ -1137,7 +1334,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
     fn record_const_or_static(&mut self, node: AstNode<'_>, scope_span: Span) {
         let fs = field_ids();
         if let (Some(name_node), Some(ty_node)) = two_fields(node, fs.name, fs.type_kw) {
-            let ty = self.low.lower_type(ty_node, self.scope);
+            let ty = self.lower_body_type(ty_node);
             self.low.push_typed_binding(
                 name_node.text(self.src),
                 &ty,
@@ -1173,6 +1370,723 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 ));
             }
         }
+    }
+
+    /// RUST-12: records an overloadable operator (`a + b`, `a == b`, `a += b`, `a[i]`, `-a`,
+    /// `!a`) as a call of its trait method on the left operand (`#add`, `#eq`, `#add_assign`,
+    /// `#index`, `#neg`, `#not`), which the core links only to a workspace impl of that
+    /// operator trait; on a primitive or std operand it is the language's own operator.
+    fn operator_call(&mut self, node: AstNode<'_>) {
+        let ks = kinds();
+        let fs = field_ids();
+        let kind = node.kind_id();
+        let (operand, op) = if kind == ks.index_expression {
+            (node.named_child(0), "[]".to_owned())
+        } else if kind == ks.unary_expression {
+            let text = node.text(self.src);
+            let op = if text.starts_with('-') {
+                "-"
+            } else if text.starts_with('!') {
+                "!"
+            } else {
+                return;
+            };
+            (
+                node.named_child(node.named_child_count().saturating_sub(1)),
+                op.to_owned(),
+            )
+        } else {
+            let (Some(left), Some(right)) = two_fields(node, fs.left, fs.right) else {
+                return;
+            };
+            let start =
+                usize::try_from(left.span().end_byte.saturating_sub(node.span().start_byte))
+                    .unwrap_or(0);
+            let end = usize::try_from(
+                right
+                    .span()
+                    .start_byte
+                    .saturating_sub(node.span().start_byte),
+            )
+            .unwrap_or(0);
+            let op = node.text(self.src).get(start..end).unwrap_or("").trim();
+            (Some(left), op.to_owned())
+        };
+        let Some(method) = operator_method(&op, kind == ks.unary_expression) else {
+            return;
+        };
+        let Some(operand_node) = operand else {
+            return;
+        };
+        let span = self.span_of(node);
+        let Some(recv) = self.chain(operand_node) else {
+            return;
+        };
+        if recv.optional
+            || recv.text.is_empty()
+            || recv.text.contains("#unknown")
+            || recv.text == "self"
+            || is_primitive(&recv.text)
+            || is_std_operand_type(&recv.text)
+            || self
+                .resolve_local_chain_type(&recv.text, span, 0)
+                .is_some_and(|ty| is_primitive(&ty) || is_std_operand_type(&ty))
+        {
+            return;
+        }
+        let is_value_op = matches!(
+            method,
+            "add"
+                | "sub"
+                | "mul"
+                | "div"
+                | "rem"
+                | "bitand"
+                | "bitor"
+                | "bitxor"
+                | "shl"
+                | "shr"
+                | "neg"
+                | "not"
+        );
+        let receiver_is_ref = if is_value_op {
+            self.operand_is_ref(operand_node)
+        } else {
+            None
+        };
+        self.push_call(
+            CallSite::new(
+                format!("#{method}"),
+                Some(recv.text),
+                Vec::new(),
+                Some(self.callable_idx),
+                span,
+            )
+            .with_receiver_is_ref(receiver_is_ref),
+        );
+    }
+
+    /// Returns whether `operand_node` is statically known to be a reference (`Some(true)`),
+    /// an owned value (`Some(false)`), or unknown (`None`).
+    fn operand_is_ref(&self, mut operand: AstNode<'_>) -> Option<bool> {
+        let ks = kinds();
+        while operand.kind_id() == ks.parenthesized_expression {
+            operand = operand.named_child(0)?;
+        }
+        let kind = operand.kind_id();
+        if kind == ks.reference_expression {
+            return Some(true);
+        }
+        if kind == ks.struct_expression {
+            return Some(false);
+        }
+        if kind == ks.unary_expression && operand.text(self.src).starts_with('*') {
+            if let Some(inner) = operand
+                .child_by_field_id(field_ids().value)
+                .or_else(|| operand.named_child(operand.named_child_count().saturating_sub(1)))
+                && inner.kind_id() == ks.identifier
+                && self.ref_locals.contains(inner.text(self.src))
+            {
+                return Some(false);
+            }
+            return None;
+        }
+        if kind == ks.call_expression
+            && let Some(func) = operand.child_by_field_id(field_ids().function)
+            && func.kind_id() == ks.identifier
+        {
+            let name = func.text(self.src);
+            if (is_type_like(name) || self.low.ctx.is_type_name(name))
+                && !self.low.ctx.local_fns.contains(name)
+            {
+                return Some(false);
+            }
+        }
+        if kind == ks.identifier {
+            let bound = local_binding_name(operand.text(self.src));
+            if self.ref_locals.contains(&bound) {
+                return Some(true);
+            }
+            if self.val_locals.contains(&bound) {
+                return Some(false);
+            }
+            if self
+                .low
+                .hir
+                .callables
+                .get(self.callable_idx)
+                .is_some_and(|callable| {
+                    callable
+                        .params
+                        .iter()
+                        .any(|param| param.name.as_deref() == Some(operand.text(self.src)))
+                })
+            {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Records body-local `extern "C" { ... }` declarations and `#[link_name = "..."]` overrides.
+    fn record_local_extern_c(&mut self, node: AstNode<'_>, scope_span: Span) {
+        if !is_c_abi_foreign_mod(node, self.src) {
+            return;
+        }
+        let ks = kinds();
+        let fs = field_ids();
+        let Some(body) = node.child_by_field_id(fs.body) else {
+            return;
+        };
+        let mut pending_link_name: Option<String> = None;
+        for child in body.named_children() {
+            let kind = child.kind_id();
+            if kind == ks.attribute_item {
+                if let Some(link) = extract_attr_string_value(child.text(self.src), "link_name") {
+                    pending_link_name = Some(link);
+                }
+                continue;
+            }
+            if kind == ks.line_comment || kind == ks.block_comment {
+                continue;
+            }
+            let link_name = pending_link_name.take();
+            if kind == ks.function_signature_item
+                && let Some(name_node) = child.child_by_field_id(fs.name)
+            {
+                let rust_name = name_node.text(self.src).to_owned();
+                let c_sym = link_name.unwrap_or_else(|| rust_name.clone());
+                self.local_extern_c.push((rust_name, c_sym, scope_span));
+            }
+        }
+    }
+
+    /// Emits a conditional `From::from` conversion call on `expr?` when the operand's error
+    /// type `E` and the enclosing return error type `F` are both known, distinct, and `F` is
+    /// a workspace type.
+    fn note_try_from(&mut self, node: AstNode<'_>) {
+        if self.remap.is_some() {
+            return;
+        }
+        let Some(dst_err) = self.return_err_types.last().and_then(Clone::clone) else {
+            return;
+        };
+        if dst_err.is_empty()
+            || dst_err.contains('#')
+            || dst_err.starts_with("func(")
+            || is_primitive(&dst_err)
+            || self.low.is_external(&dst_err)
+        {
+            return;
+        }
+        let Some(inner) = node.named_child(0) else {
+            return;
+        };
+        let inner_ty = self.type_of(inner);
+        if inner_ty.head() != Some("Result") {
+            return;
+        }
+        let Some(src_err) = format_rty_for_arg(&inner_ty.arg(1)) else {
+            return;
+        };
+        if src_err.is_empty()
+            || src_err.contains('#')
+            || src_err.contains('?')
+            || src_err.strip_suffix("#ext").unwrap_or(&src_err)
+                == dst_err.strip_suffix("#ext").unwrap_or(&dst_err)
+        {
+            return;
+        }
+        let span = self.span_of(node);
+        let temp = self.temp_name();
+        self.bind(
+            temp.clone(),
+            BindingSource::ExplicitType { type_name: dst_err },
+            self.body_span,
+            span,
+        );
+        let mut site = CallSite::new(
+            "from".to_owned(),
+            Some(temp),
+            Vec::new(),
+            Some(self.callable_idx),
+            span,
+        )
+        .with_via_trait(Some("From".to_owned()));
+        site.arg_types = vec![Some(src_err)];
+        self.push_call(site);
+    }
+
+    /// Resolves an `extern "C"` declaration in scope (block-local first, then file/inline-mod)
+    /// to its C ABI symbol name (`#[link_name = "..."]` override or declared fn name).
+    fn resolve_extern_c_symbol(&self, name: &str, span: Span) -> Option<String> {
+        if let Some((_, c_sym, _)) =
+            self.local_extern_c
+                .iter()
+                .rev()
+                .find(|(rust_name, _, scope)| {
+                    rust_name == name
+                        && scope.start_byte <= span.start_byte
+                        && span.end_byte <= scope.end_byte
+                })
+        {
+            return Some(c_sym.clone());
+        }
+        self.low.ctx.extern_c_symbol(name).map(str::to_owned)
+    }
+
+    /// Unwraps parens, block tails, and `try_expression` around a contextual conversion operand,
+    /// returning `(peeled_expr, dst_ty, peeled_dst_ty)`.
+    fn peel_conversion_target_expr<'tree, 'dst>(
+        &self,
+        expr: AstNode<'tree>,
+        mut dst_ty: &'dst str,
+        mut peeled_dst_ty: Option<&'dst str>,
+    ) -> Option<(AstNode<'tree>, &'dst str, Option<&'dst str>)> {
+        let ks = kinds();
+        let mut cur = expr;
+        for _ in 0_u8..4_u8 {
+            let kind = cur.kind_id();
+            if kind == ks.parenthesized_expression {
+                cur = cur.named_child(0)?;
+            } else if kind == ks.block {
+                cur = block_tail_expr(cur, self.src)?;
+            } else if kind == ks.try_expression {
+                cur = cur.named_child(0)?;
+                dst_ty = peeled_dst_ty.unwrap_or(dst_ty);
+                peeled_dst_ty = None;
+            } else {
+                break;
+            }
+        }
+        Some((cur, dst_ty, peeled_dst_ty))
+    }
+
+    /// Records a contextual conversion target (`Dst`) for `.into()`, `.try_into()`, `.parse()`,
+    /// `.as_ref()`, or `Default::default()` when `expr` (or its unwrapped `?` / `Some` / `Ok`
+    /// operand) lands in a known workspace destination type.
+    fn note_contextual_conversion(
+        &mut self,
+        expr: AstNode<'_>,
+        dst_ty: &str,
+        peeled_dst_ty: Option<&str>,
+    ) {
+        if self.remap.is_some() {
+            return;
+        }
+        let Some((cur, dst, peeled_dst)) =
+            self.peel_conversion_target_expr(expr, dst_ty, peeled_dst_ty)
+        else {
+            return;
+        };
+        let ks = kinds();
+        let fs = field_ids();
+        if cur.kind_id() != ks.call_expression {
+            return;
+        }
+        let Some(raw_func) = cur.child_by_field_id(fs.function) else {
+            return;
+        };
+        let (func, _) = split_generic(raw_func, self.src);
+        let func_kind = func.kind_id();
+        if func_kind == ks.identifier
+            && matches!(func.text(self.src), "Some" | "Ok")
+            && let Some(inner_dst) = peeled_dst
+            && let Some(args) = cur.child_by_field_id(fs.arguments)
+            && let Some(first_arg) = args.named_child(0)
+        {
+            self.note_contextual_conversion(first_arg, inner_dst, None);
+            return;
+        }
+        let is_parse = func_kind == ks.field_expression
+            && func
+                .child_by_field_id(fs.field)
+                .is_some_and(|fld| fld.text(self.src) == "parse");
+        let effective_dst = if is_parse {
+            peeled_dst.unwrap_or(dst)
+        } else {
+            dst
+        };
+        if effective_dst.is_empty()
+            || effective_dst.contains('#')
+            || effective_dst.starts_with("func(")
+            || is_primitive(effective_dst)
+            || self.low.is_external(effective_dst)
+        {
+            return;
+        }
+        if self.is_default_default_call(cur) {
+            let start_byte = cur.span().start_byte;
+            if !self.default_field_targets.contains_key(&start_byte)
+                && self
+                    .low
+                    .hir
+                    .callables
+                    .get(self.callable_idx)
+                    .is_none_or(|callable| callable.name != "default")
+            {
+                let d_temp = self.temp_name();
+                self.bind(
+                    d_temp.clone(),
+                    BindingSource::ExplicitType {
+                        type_name: effective_dst.to_owned(),
+                    },
+                    self.body_span,
+                    self.span_of(cur),
+                );
+                drop(self.default_field_targets.insert(start_byte, d_temp));
+            }
+            return;
+        }
+        if func_kind == ks.field_expression
+            && let Some(field) = func.child_by_field_id(fs.field)
+            && matches!(
+                field.text(self.src),
+                "into" | "try_into" | "parse" | "as_ref"
+            )
+        {
+            drop(
+                self.conversion_targets
+                    .insert(cur.span().start_byte, effective_dst.to_owned()),
+            );
+        }
+    }
+
+    /// Records the enclosing function's return type as a conversion target for `expr`.
+    fn note_return_conversion_target(&mut self, expr: AstNode<'_>) {
+        let Some(callable) = self.low.hir.callables.get(self.callable_idx) else {
+            return;
+        };
+        let Some(ret_ty) = callable.return_types.first().cloned() else {
+            return;
+        };
+        let peeled_ret = callable.return_types.get(1).cloned().filter(|inner| {
+            let short = ret_ty.rsplit(['.', ':']).next().unwrap_or(&ret_ty);
+            matches!(short, "Result" | "Option") && !inner.is_empty() && !inner.contains('#')
+        });
+        self.note_contextual_conversion(expr, &ret_ty, peeled_ret.as_deref());
+    }
+
+    /// Records parameter types of a direct workspace callee as contextual conversion targets
+    /// for its arguments (`takes_cfg(raw.into())`, `Foo::new(Default::default())`).
+    fn note_call_arg_conversions(&mut self, func: AstNode<'_>, args: AstNode<'_>) {
+        if self.remap.is_some() {
+            return;
+        }
+        let ks = kinds();
+        let func_kind = func.kind_id();
+        let param_types: Option<Vec<String>> = if func_kind == ks.identifier {
+            let name = func.text(self.src);
+            let real = self.low.ctx.internal_real_name(name).unwrap_or(name);
+            let matching: Vec<usize> = self
+                .low
+                .hir
+                .callables
+                .iter()
+                .enumerate()
+                .filter(|(_, callable)| callable.owner_type.is_none() && callable.name == real)
+                .map(|(idx, _)| idx)
+                .collect();
+            let sole_idx = matching.first().copied().filter(|_| matching.len() == 1);
+            sole_idx
+                .and_then(|idx| self.low.hir.callables.get(idx))
+                .map(|callable| {
+                    callable
+                        .params
+                        .iter()
+                        .map(|param| param.type_name.clone())
+                        .collect()
+                })
+        } else if func_kind == ks.scoped_identifier {
+            let segs = path_segments(func, self.src);
+            segs.split_last().and_then(|(method, parents)| {
+                let expanded = self.expand_local_use_parents(parents, self.span_of(func));
+                let owner_seg = expanded.last()?;
+                let resolved_owner = self.resolve_type_word(owner_seg);
+                let matching: Vec<usize> = self
+                    .low
+                    .hir
+                    .callables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, callable)| {
+                        callable.owner_type.as_deref() == Some(resolved_owner.as_str())
+                            && callable.name == *method
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let sole_idx = matching.first().copied().filter(|_| matching.len() == 1);
+                sole_idx
+                    .and_then(|idx| self.low.hir.callables.get(idx))
+                    .map(|callable| {
+                        callable
+                            .params
+                            .iter()
+                            .filter(|param| param.name.as_deref() != Some("self"))
+                            .map(|param| param.type_name.clone())
+                            .collect()
+                    })
+            })
+        } else {
+            None
+        };
+        let Some(param_tys) = param_types else {
+            return;
+        };
+        for (arg, param_ty) in args.named_children().zip(param_tys) {
+            if !param_ty.is_empty() && !param_ty.contains('#') {
+                self.note_contextual_conversion(arg, &param_ty, None);
+            }
+        }
+    }
+
+    /// Rewrites explicit conversion method calls (`.into()`, `.try_into()`, `.parse()`,
+    /// `.to_string()`) when target/receiver metadata resolves them directly to workspace `From`,
+    /// `TryFrom`, `FromStr`, or manual `Display` impls (or canonical `ToString`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inspects call receiver, qualifier, type args, and contextual destination"
+    )]
+    fn try_emit_conversion_method(
+        &mut self,
+        value: AstNode<'_>,
+        recv: Option<&Chain>,
+        qualifier: &str,
+        method: &str,
+        type_args: &mut Vec<String>,
+        target_dst: Option<String>,
+        span: Span,
+    ) -> bool {
+        if self.remap.is_some() {
+            return false;
+        }
+        let recv_ty = self
+            .resolve_local_chain_type(qualifier, span, 0)
+            .or_else(|| {
+                let chain = recv?;
+                self.resolve_local_chain_type(&chain.text, span, 0)
+            })
+            .or_else(|| format_rty_for_arg(&self.type_of(value)));
+        match method {
+            "to_string" => {
+                self.try_emit_to_string_conversion(recv_ty.as_deref(), qualifier, type_args, span)
+            }
+            "parse" => {
+                self.try_emit_parse_conversion(recv_ty.as_deref(), type_args, target_dst, span)
+            }
+            "into" | "try_into" => {
+                self.try_emit_into_conversion(value, recv_ty, method, target_dst, span)
+            }
+            _ => false,
+        }
+    }
+
+    /// Rewrites `.to_string()` on `path::Display` or a workspace type with manual `impl Display`.
+    fn try_emit_to_string_conversion(
+        &mut self,
+        recv_ty: Option<&str>,
+        qualifier: &str,
+        type_args: &mut Vec<String>,
+        span: Span,
+    ) -> bool {
+        let Some(ty) = recv_ty else {
+            return false;
+        };
+        if matches!(ty, "Display" | "std.Display#ext" | "core__fmt.Display") {
+            let qual = self
+                .low
+                .module_call_callee("alloc::string", "ToString", span);
+            self.push_call(
+                CallSite::new(
+                    "to_string".to_owned(),
+                    Some(qual),
+                    mem::take(type_args),
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_path_qualifier(true),
+            );
+            return true;
+        }
+        let base = ty.split('<').next().unwrap_or(ty);
+        let has_manual_display = self.low.hir.callables.iter().any(|callable| {
+            callable.name == "fmt"
+                && callable.owner_type.as_deref() == Some(base)
+                && callable.implements.as_deref().is_some_and(|tr| {
+                    tr.strip_suffix("#ext")
+                        .unwrap_or(tr)
+                        .rsplit(['.', ':'])
+                        .next()
+                        == Some("Display")
+                })
+        });
+        if has_manual_display {
+            self.push_call(
+                CallSite::new(
+                    "fmt".to_owned(),
+                    Some(qualifier.to_owned()),
+                    Vec::new(),
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_via_trait(Some("Display".to_owned())),
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Rewrites `.parse::<T>()` / `let t: T = s.parse()` to `<T as FromStr>::from_str` when `T`
+    /// is a workspace type.
+    fn try_emit_parse_conversion(
+        &mut self,
+        recv_ty: Option<&str>,
+        type_args: &[String],
+        target_dst: Option<String>,
+        span: Span,
+    ) -> bool {
+        if recv_ty.is_some_and(|ty| {
+            let base = ty.split('<').next().unwrap_or(ty);
+            !is_string_type_name(base)
+                && self
+                    .low
+                    .ctx
+                    .owner_methods
+                    .get(base)
+                    .is_some_and(|methods| methods.contains("parse"))
+        }) {
+            return false;
+        }
+        let raw_dst = type_args
+            .first()
+            .map(|raw| {
+                let clean = strip_rust_lifetimes(raw);
+                let trimmed = clean.trim().trim_start_matches('&').trim();
+                let base = trimmed.split('<').next().unwrap_or(trimmed).trim();
+                if base.contains("::") {
+                    let segs: Vec<String> = base.split("::").map(str::to_owned).collect();
+                    if let Some((last, parents)) = segs.split_last()
+                        && self
+                            .low
+                            .ctx
+                            .expand_external(parents)
+                            .first()
+                            .is_some_and(|root| is_std_root(root))
+                    {
+                        return last.clone();
+                    }
+                    segs.last()
+                        .map_or_else(|| base.to_owned(), |last| self.resolve_type_word(last))
+                } else {
+                    self.resolve_type_word(base)
+                }
+            })
+            .or(target_dst);
+        let Some(dst) = raw_dst else {
+            return false;
+        };
+        if dst.is_empty()
+            || dst == "_"
+            || dst.contains('#')
+            || dst.starts_with("func(")
+            || is_primitive(&dst)
+            || self.low.is_external(&dst)
+        {
+            return false;
+        }
+        let temp = self.temp_name();
+        self.bind(
+            temp.clone(),
+            BindingSource::ExplicitType { type_name: dst },
+            self.body_span,
+            span,
+        );
+        self.push_call(
+            CallSite::new(
+                "from_str".to_owned(),
+                Some(temp),
+                Vec::new(),
+                Some(self.callable_idx),
+                span,
+            )
+            .with_via_trait(Some("FromStr".to_owned())),
+        );
+        true
+    }
+
+    /// Rewrites contextual `.into()` / `.try_into()` calls to `<Dst as From<Src>>::from` or
+    /// `TryFrom::try_from` when `Dst` is a distinct non-alias workspace type.
+    fn try_emit_into_conversion(
+        &mut self,
+        value: AstNode<'_>,
+        recv_ty: Option<String>,
+        method: &str,
+        target_dst: Option<String>,
+        span: Span,
+    ) -> bool {
+        let Some(dst) = target_dst else {
+            return false;
+        };
+        if dst.is_empty()
+            || dst.contains('#')
+            || dst.starts_with("func(")
+            || is_primitive(&dst)
+            || self.low.is_external(&dst)
+        {
+            return false;
+        }
+        let src_ty = recv_ty.or_else(|| format_rty_for_arg(&self.type_of(value)));
+        let dst_base = dst.split('<').next().unwrap_or(&dst);
+        if let Some(src) = src_ty.as_deref() {
+            let src_base = src.split('<').next().unwrap_or(src);
+            if src_base == dst_base {
+                return false;
+            }
+            if self
+                .low
+                .ctx
+                .owner_methods
+                .get(src_base)
+                .is_some_and(|methods| methods.contains(method))
+            {
+                return false;
+            }
+        }
+        if self.low.hir.types.iter().any(|decl| {
+            decl.kind == TypeKind::Alias
+                && decl.name == dst_base
+                && decl
+                    .alias_target
+                    .as_deref()
+                    .is_some_and(|target| is_primitive(target) || self.low.is_external(target))
+        }) {
+            return false;
+        }
+        let (target_fn, trait_name) = if method == "try_into" {
+            ("try_from", "TryFrom")
+        } else {
+            ("from", "From")
+        };
+        let temp = self.temp_name();
+        self.bind(
+            temp.clone(),
+            BindingSource::ExplicitType { type_name: dst },
+            self.body_span,
+            span,
+        );
+        let mut site = CallSite::new(
+            target_fn.to_owned(),
+            Some(temp),
+            Vec::new(),
+            Some(self.callable_idx),
+            span,
+        )
+        .with_via_trait(Some(trait_name.to_owned()));
+        if let Some(src) = src_ty.filter(|txt| !txt.is_empty() && !txt.contains(['#', '?'])) {
+            site.arg_types = vec![Some(src)];
+        }
+        self.push_call(site);
+        true
     }
 
     /// Adds the identifiers under `pattern` to [`Self::pattern_names`].
@@ -1225,10 +2139,28 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         reason = "flat kind_id dispatch over Rust expression forms"
     )]
     fn chain(&mut self, node: AstNode<'_>) -> Option<Chain> {
+        if let Some(inferred) = self.inferred_chain(node) {
+            return Some(inferred);
+        }
         let ks = kinds();
         let kind = node.kind_id();
         if kind == ks.self_kw {
             Some(Chain::value(self.self_root()))
+        } else if kind == ks.unary_expression && node.text(self.src).starts_with('!') {
+            // `!x` is a `bool` unless `x` is a type with its own `Not` impl.
+            let operand = node.named_child(node.named_child_count().saturating_sub(1))?;
+            let span = self.span_of(node);
+            match self.chain(operand) {
+                Some(ch)
+                    if !ch.optional
+                        && self
+                            .resolve_local_chain_type(&ch.text, span, 0)
+                            .is_some_and(|ty| !is_primitive(&ty)) =>
+                {
+                    None
+                }
+                Some(_) | None => Some(Chain::value("bool".to_owned())),
+            }
         } else if kind == ks.unary_expression {
             self.deref_chain(node)
         } else if kind == ks.identifier {
@@ -1322,7 +2254,15 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             let tail = block_tail_expr(block, self.src)?;
             self.chain(tail)
         } else if kind == ks.string_literal || kind == ks.raw_string_literal {
-            Some(Chain::value("str".to_owned()))
+            let text = node.text(self.src);
+            if text.starts_with('b') {
+                // A byte string (`b"abc"`) is an array of bytes, with a slice's methods.
+                Some(Chain::value("slice".to_owned()))
+            } else if text.starts_with('c') {
+                None
+            } else {
+                Some(Chain::value("str".to_owned()))
+            }
         } else if kind == ks.char_literal {
             Some(Chain::value("char".to_owned()))
         } else if kind == ks.boolean_literal {
@@ -1340,19 +2280,33 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 "isize", "f32", "f64",
             ]
             .into_iter()
-            .find(|suffix| text.ends_with(suffix) && !text.starts_with("0x"))?;
+            // `0x1f32` is a hex number, not an `f32`; `u`/`i` are no hex digits.
+            .find(|suffix| {
+                text.ends_with(suffix) && !(text.starts_with("0x") && suffix.starts_with('f'))
+            })?;
             Some(Chain::value(suffix.to_owned()))
         } else if kind == ks.struct_expression {
             let name = node.child_by_field_id(field_ids().name)?;
             self.struct_type(name).map(Chain::value)
         } else if kind == ks.array_expression {
-            let first = node.named_child(0)?;
-            let elem_chain = self.chain(first)?;
-            if elem_chain.optional || elem_chain.text.is_empty() || elem_chain.text == "#unknown" {
-                return None;
-            }
+            // An array (`[0_u8; 20]`, `[a, b]`) has the slice methods (`len`, `iter`, ..), as
+            // an array type (`[T; N]`) is lowered.
             let temp = self.temp_name();
             let span = self.span_of(node);
+            self.bind(
+                temp.clone(),
+                BindingSource::ExplicitType {
+                    type_name: "slice".to_owned(),
+                },
+                self.body_span,
+                span,
+            );
+            let Some(elem_chain) = node.named_child(0).and_then(|first| self.chain(first)) else {
+                return Some(Chain::value(temp));
+            };
+            if elem_chain.optional || elem_chain.text.is_empty() || elem_chain.text == "#unknown" {
+                return Some(Chain::value(temp));
+            }
             let source = if is_type_like(&elem_chain.text) && !elem_chain.text.contains(['.', '('])
             {
                 BindingSource::ExplicitType {
@@ -1366,6 +2320,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             self.bind(format!("{temp}{ELEM}"), source, self.body_span, span);
             Some(Chain::value(temp))
         } else if kind == ks.macro_invocation {
+            self.note_macro_env(node);
             self.macro_chain(node)
         } else if kind == ks.index_expression {
             let value = node.named_child(0)?;
@@ -1400,20 +2355,55 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 .get(op_start..op_end)
                 .unwrap_or("")
                 .trim();
-            if matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") {
+            // A comparison (`PartialEq::eq`, `PartialOrd::lt`, ..) or a short-circuit operator
+            // is a `bool` whatever its operands are.
+            if matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||") {
+                return Some(Chain::value("bool".to_owned()));
+            }
+            if matches!(
+                op,
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+            ) {
                 let span = self.span_of(node);
-                for side in [left, right] {
-                    if let Some(ch) = self.chain(side)
-                        && !ch.optional
-                        && !ch.text.is_empty()
-                        && ch.text != "#unknown"
-                        && !is_primitive(&ch.text)
+                // Arithmetic on a primitive integer or float (`a.len() + 1`) is that primitive:
+                // the std operator impls of a primitive take and return the primitive.
+                let left_chain = self
+                    .chain(left)
+                    .filter(|ch| !ch.optional && !ch.text.is_empty() && ch.text != "#unknown");
+                if let Some(ch) = &left_chain {
+                    let left_ty = if is_primitive(&ch.text) {
+                        Some(ch.text.clone())
+                    } else {
+                        self.resolve_local_chain_type(&ch.text, span, 0)
+                    };
+                    let Some(prim) = left_ty.filter(|text| is_primitive(text) && text != "pointer")
+                    else {
+                        return Some(ch.clone());
+                    };
+                    // `2.0 * v` with `impl Mul<V> for f32` is whatever that impl gives (`V`).
+                    if let Some(rhs) = self.chain(right)
+                        && !rhs.optional
                         && self
-                            .resolve_local_chain_type(&ch.text, span, 0)
-                            .is_none_or(|ty| !is_primitive(&ty))
+                            .resolve_local_chain_type(&rhs.text, span, 0)
+                            .is_some_and(|rhs_ty| !is_primitive(&rhs_ty))
                     {
-                        return Some(ch);
+                        return Some(rhs);
                     }
+                    return Some(Chain::value(prim));
+                }
+                if matches!(op, "<<" | ">>") {
+                    return None;
+                }
+                if let Some(ch) = self.chain(right)
+                    && !ch.optional
+                    && !ch.text.is_empty()
+                    && ch.text != "#unknown"
+                    && !is_primitive(&ch.text)
+                    && self
+                        .resolve_local_chain_type(&ch.text, span, 0)
+                        .is_none_or(|ty| !is_primitive(&ty))
+                {
+                    return Some(ch);
                 }
             }
             None
@@ -1423,13 +2413,17 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             self.if_value_chain(node)
         } else if kind == ks.type_cast_expression {
             let ty_node = node.child_by_field_id(field_ids().type_kw)?;
-            let lowered = self.low.lower_type(ty_node, self.scope);
+            let lowered = self.lower_body_type(ty_node);
             let target = lowered.text;
             let is_typed_pointer = target == "pointer"
                 && lowered
                     .elem
                     .as_deref()
                     .is_some_and(|elem| !elem.text.is_empty() && !elem.text.contains(['#', ' ']));
+            // `(end as usize).min(len)`: a cast to a primitive is that primitive.
+            if is_primitive(&target) && target != "pointer" {
+                return Some(Chain::value(target));
+            }
             if !is_typed_pointer
                 && (target.is_empty()
                     || target.contains(['#', ' '])
@@ -1640,6 +2634,20 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         }
         if mac_name == "vec" {
             return Some(self.vec_macro_chain(node));
+        }
+        // Std macros whose value has a fixed type (`matches!(..).then(..)`).
+        if segments.len() == 1 || segments.first().is_some_and(|root| is_std_root(root)) {
+            let fixed = match mac_name {
+                "matches" | "cfg" => Some("bool"),
+                "concat" | "stringify" | "include_str" | "env" | "file" | "module_path" => {
+                    Some("str")
+                }
+                "line" | "column" => Some("u32"),
+                _ => None,
+            };
+            if let Some(ty) = fixed {
+                return Some(Chain::value(ty.to_owned()));
+            }
         }
         if self.remap.is_some() || is_non_unwrapping_macro(mac_name) {
             return None;
@@ -1973,6 +2981,14 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             if method == "filter_map" && !recv.optional && self.is_result_ok_arg(node) {
                 return Some(elem_adapter_chain(recv, &method, false));
             }
+            if matches!(method.as_str(), "filter_map" | "find_map")
+                && !recv.optional
+                && self.is_container_or_external_chain(&recv, span)
+                && let Some(args) = node.child_by_field_id(field_ids().arguments)
+                && let Some(mapped) = self.filter_map_chain(&recv, &method, args, span)
+            {
+                return Some(mapped);
+            }
             if method == "unwrap_or"
                 && let Some(fallback) = self.first_arg_chain(node)
                 && !fallback.text.is_empty()
@@ -2023,14 +3039,20 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 )),
                 "Err" => Some(Chain::optional_typed("#unknown".to_owned(), "Result")),
                 "Self" => self.scope.self_text.clone().map(Chain::value),
-                _ if self.low.ctx.is_type_name(name) && !self.low.ctx.local_fns.contains(name) => {
-                    Some(Chain::value(
-                        self.low
-                            .ctx
-                            .internal_real_name(name)
-                            .unwrap_or(name)
-                            .to_owned(),
-                    ))
+                _ if (self.low.resolve_block_type(name).is_some()
+                    || self.low.ctx.is_type_name(name))
+                    && !self.low.ctx.local_fns.contains(name) =>
+                {
+                    let resolved =
+                        self.block_type_at(name, self.span_of(node))
+                            .unwrap_or_else(|| {
+                                self.low
+                                    .ctx
+                                    .internal_real_name(name)
+                                    .unwrap_or(name)
+                                    .to_owned()
+                            });
+                    Some(Chain::value(resolved))
                 }
                 _ => {
                     if let Some((ret_ty, is_fallible)) =
@@ -2263,6 +3285,14 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         if let Some(chain) = self.std_io_scoped_call_chain(node, parents, name) {
             return chain;
         }
+        // `Path::new(p)`, `String::with_capacity(n)`: a std type without elements to track.
+        if matches!(name, "new" | "with_capacity")
+            && let [ty] = parents
+            && matches!(ty.as_str(), "String" | "Path" | "PathBuf" | "OsString")
+            && !self.is_in_repo_type(ty)
+        {
+            return Chain::value(ty.clone());
+        }
         if (matches!(name, "default" | "from" | "from_iter")
             || (is_type_like(name) && !is_std_root(&crate_root)))
             && let Some(ty) = parents.last()
@@ -2296,8 +3326,44 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             return Chain::value(temp);
         }
         self.low.note_external_root(&crate_root);
-        let qual = if is_std_root(&crate_root) {
-            crate_root
+        let std_path = self.low.ctx.expand_external(parents);
+        let std_spelled = std_path.first().is_some_and(|first| is_std_root(first));
+        let qual = if is_std_root(&crate_root) || std_spelled {
+            // `std::sync::OnceLock::new()`, `std::fs::read_to_string(..)`: named by the module
+            // (and type) the path spells, as [`Self::external_scoped_qualifier`] does. A
+            // path through an imported module (`use std::io; io::BufWriter::new(..)`) spells
+            // the same one (RUST3-5).
+            let spelled = if std_spelled {
+                std_path.as_slice()
+            } else {
+                parents
+            };
+            let std_root = if std_spelled {
+                spelled
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| crate_root.clone())
+            } else {
+                crate_root.clone()
+            };
+            if let [_, module @ .., last] = spelled
+                && !module.is_empty()
+                && module.iter().all(|seg| !is_type_like(seg))
+                && is_type_like(last)
+            {
+                let module_path = format!("{std_root}::{}", module.join("::"));
+                self.low
+                    .module_chain_callee(&module_path, last, self.span_of(node))
+            } else if parents.len() >= 2 && parents.iter().all(|seg| !is_type_like(seg)) {
+                let callee =
+                    self.low
+                        .module_chain_callee(&parents.join("::"), name, self.span_of(node));
+                return Chain::value(format!("{callee}()"));
+            } else if is_std_root(&crate_root) {
+                crate_root
+            } else {
+                parents.join("::")
+            }
         } else {
             let expanded = self.low.ctx.expand_external(parents);
             if expanded.len() >= 2 && !expanded.first().is_some_and(|first| is_std_root(first)) {
@@ -2324,6 +3390,14 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 parents.join("::")
             }
         };
+        // `fs::write(p)` after `use std::fs;`: the root is the imported module, which only a
+        // `::` path names (`fs.write()` would be a method of a value named `fs`).
+        if let [module] = parents
+            && qual == *module
+            && !is_type_like(module)
+        {
+            return Chain::value(format!("{qual}::{name}()"));
+        }
         Chain::value(format!("{qual}.{name}()"))
     }
 
@@ -2378,7 +3452,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             }
         }
         let dst = *type_args.get(1)?;
-        let ty = self.low.lower_type(dst, self.scope);
+        let ty = self.lower_body_type(dst);
         (!ty.text.is_empty()
             && !ty.text.contains(['#', '(', ')', ' '])
             && !self.low.is_external(&ty.text))
@@ -2402,8 +3476,9 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             if arg_kind == ks.lifetime || arg_kind == ks.type_binding || ks.is_literal(arg_kind) {
                 continue;
             }
-            let mut ty_text = self.low.lower_type(arg, self.scope).text;
-            if !ty_text.is_empty()
+            let mut ty_text = self.lower_body_type(arg).text;
+            if self.remap.is_none()
+                && !ty_text.is_empty()
                 && !ty_text.contains(['#', '<', ' '])
                 && !self.low.is_external(&ty_text)
                 && let Some(with_args) = self.low.bound_args_text(arg, &ty_text, self.scope)
@@ -2739,6 +3814,37 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             );
             return Some(Chain::value(temp));
         }
+        if method == "flatten" && !recv.optional {
+            // `m.values().flatten()`: the elements of each element (`m#elem#elem`), with the
+            // flattened iterator itself typed by the core.
+            let iter_text = format!("{}.flatten()", recv.text);
+            let elem = self.elem_chain(recv.clone(), span);
+            let inner = format!("{}{ELEM}", elem.text);
+            if !(elem.optional || elem.text.is_empty() || elem.text.contains("#unknown")) {
+                // Where the element's own elements are not typed in this file (a field of
+                // a type declared elsewhere), the core tries them first; an element that
+                // has none is an `Option`, which this model names by its payload.
+                let flat_elem = if self.resolve_local_chain_type(&inner, span, 0).is_some() {
+                    BindingSource::FieldAccess { expr: inner }
+                } else {
+                    BindingSource::OrFallback {
+                        declared: Some(inner),
+                        fallback: Box::new(BindingSource::FieldAccess { expr: elem.text }),
+                    }
+                };
+                let temp = self.temp_name();
+                self.bind(
+                    temp.clone(),
+                    BindingSource::FieldAccess { expr: iter_text },
+                    self.body_span,
+                    span,
+                );
+                self.bind(format!("{temp}{ELEM}"), flat_elem, self.body_span, span);
+                let mut flat = Chain::value(temp.clone());
+                flat.elem_of = Some(Box::new(Chain::value(temp)));
+                return Some(flat);
+            }
+        }
         if matches!(method, "enumerate" | "iter_indices") {
             return Some(elem_adapter_chain(recv, method, true));
         }
@@ -2761,6 +3867,14 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         ) && recv.elem_of.is_none()
             && !has_deref_iter
             && !self.is_container_or_external_chain(&recv, span);
+        if recv.optional
+            && recv.opt_type.unwrap_or("Option") == "Option"
+            && matches!(method, "iter" | "iter_mut" | "into_iter")
+            && !recv.text.is_empty()
+            && !recv.text.contains("#unknown")
+        {
+            return Some(self.iterated_option(recv, span));
+        }
         if (is_elem_adapter_method(method)
             && !skip_custom_iter_adapter
             && (method != "take"
@@ -2885,8 +3999,10 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                     | "find"
             ) || recv.elem_of.is_some()
                 || self.is_container_or_external_chain(&recv, span))
-            && !(matches!(method, "remove" | "swap_remove" | "shift_remove")
-                && self.has_local_owner_method(&recv, method, span))
+            // RUST-4: a workspace type's own `get`/`pop`/`first` (`Cell<T>::get`) is that
+            // method, whose declared result types the value; not a container access.
+            && !self.has_local_owner_method(&recv, method, span)
+            && !self.is_imported_workspace_generic(&recv, span)
         {
             if matches!(
                 method,
@@ -2909,6 +4025,9 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 let call_temp = self.call_return(&call_expr, 1, span);
                 let elem = self.elem_chain(recv, span);
                 let combined = self.temp_name();
+                // The elements of the element (`HashMap<K, Vec<T>>::get` yields a `Vec<T>`,
+                // whose elements are `T`), when the container nests; else the element itself.
+                let nested_elem = format!("{}{ELEM}", elem.text);
                 self.bind(
                     combined.clone(),
                     BindingSource::OrFallback {
@@ -2920,16 +4039,32 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 );
                 self.bind(
                     format!("{combined}{ELEM}"),
-                    BindingSource::FieldAccess {
-                        expr: combined.clone(),
+                    BindingSource::OrFallback {
+                        declared: Some(nested_elem),
+                        fallback: Box::new(BindingSource::FieldAccess {
+                            expr: combined.clone(),
+                        }),
                     },
                     self.body_span,
                     span,
                 );
-                return Some(Chain::value(combined));
+                // `v.get(i)` / `v.pop()` is an `Option` of the element (`combined`), as the typed
+                // branch below says; only `?`/`unwrap` peel it (`Vec::remove` returns the element).
+                return Some(
+                    if matches!(method, "get" | "get_mut" | "first" | "last" | "pop") {
+                        Chain::optional(combined)
+                    } else {
+                        Chain::value(combined)
+                    },
+                );
             }
             let elem = self.elem_chain(recv, span);
             return Some(Chain::optional(elem.text));
+        }
+        if type_args.is_empty()
+            && let Some(known) = self.std_method_result_chain(&recv, method, span)
+        {
+            return Some(known);
         }
         if (recv.text == "str" && is_std_string_method(method))
             || (recv.text == "String" && !self.is_in_repo_type("String"))
@@ -2962,6 +4097,59 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 recv.text,
                 type_args.join(", ")
             )))
+        }
+    }
+
+    /// The value of `recv.method()` when `recv` is a std type whose method has a result the
+    /// library fixes ([`std_returns::external_member_return`]): `s.trim()` is a `str`,
+    /// `v.len()` a `usize`, `s.strip_prefix(p)` an `Option` of `str` (so `?` peels it). Only
+    /// plain value results; iterators and element accessors keep their own tracking.
+    fn std_method_result_chain(&self, recv: &Chain, method: &str, span: Span) -> Option<Chain> {
+        if recv.optional || recv.elem_of.is_some() {
+            return None;
+        }
+        // Types whose value carries no element the extractor tracks, so `Self` loses nothing.
+        let scalar = |ty: &str| {
+            (is_primitive(ty) && ty != "pointer")
+                || matches!(ty, "String" | "Path" | "PathBuf" | "OsStr" | "OsString")
+        };
+        let ty = if scalar(&recv.text) {
+            recv.text.clone()
+        } else {
+            let local = self.resolve_local_chain_type(&recv.text, span, 0)?;
+            let generic_base = local.split('<').next().unwrap_or(&local);
+            let base = generic_base.strip_suffix("#ext").unwrap_or(generic_base);
+            base.rsplit(['.', ':']).next().unwrap_or(base).to_owned()
+        };
+        let container = matches!(
+            ty.as_str(),
+            "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
+        );
+        if !(scalar(&ty) || container)
+            || self.is_in_repo_type(&ty)
+            || self.has_local_owner_method(recv, method, span)
+        {
+            return None;
+        }
+        let named = |ret: &'static str| {
+            if ret == "Self" {
+                ty.clone()
+            } else {
+                ret.to_owned()
+            }
+        };
+        let plain = |ret: &str| {
+            (is_primitive(ret) && ret != "pointer")
+                || matches!(ret, "String" | "PathBuf" | "Path")
+                || ret == "Self" && !container
+        };
+        match std_returns::external_member_return(true, &ty, method, 0)? {
+            wrapper @ ("Option" | "Result") => {
+                let peeled = std_returns::external_member_return(true, &ty, method, 1)?;
+                plain(peeled).then(|| Chain::optional_typed(named(peeled), wrapper))
+            }
+            ret if plain(ret) => Some(Chain::value(named(ret))),
+            _ => None,
         }
     }
 
@@ -3022,6 +4210,25 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 | "parent"
         ) {
             return None;
+        }
+        // On a value known to be a `Path`, the results are paths and `OsStr` components.
+        let is_path = self
+            .resolve_local_chain_type(&recv.text, span, 0)
+            .is_some_and(|ty| {
+                let generic_base = ty.split('<').next().unwrap_or(&ty);
+                let base = generic_base.strip_suffix("#ext").unwrap_or(generic_base);
+                matches!(
+                    base.rsplit(['.', ':']).next().unwrap_or(base),
+                    "Path" | "PathBuf"
+                )
+            });
+        if is_path {
+            return Some(match method {
+                "strip_prefix" => Chain::optional_typed("Path".to_owned(), "Result"),
+                "parent" => Chain::optional_typed("Path".to_owned(), "Option"),
+                "to_str" => Chain::optional_typed("str".to_owned(), "Option"),
+                _ => Chain::optional_typed("OsStr".to_owned(), "Option"),
+            });
         }
         let inner = if matches!(method, "to_str" | "strip_prefix" | "strip_suffix") {
             "str"
@@ -3103,6 +4310,41 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         }
     }
 
+    /// RUST3-R3: the chain of an `Option` iterated (`opt.into_iter()`): an iterator of its
+    /// payload, no longer an `Option`. What follows (`flatten`, `map`) is the iterator's,
+    /// and `flatten` yields the payload's own elements, not the payload.
+    fn iterated_option(&mut self, recv: Chain, span: Span) -> Chain {
+        let temp = self.temp_name();
+        let iterator = self
+            .low
+            .external_type_text(&["core".to_owned()], "Iterator");
+        self.bind(
+            temp.clone(),
+            BindingSource::ExplicitType {
+                type_name: iterator,
+            },
+            self.body_span,
+            span,
+        );
+        self.bind(
+            format!("{temp}{ELEM}{ELEM}"),
+            BindingSource::FieldAccess {
+                expr: format!("{}{ELEM}", recv.text),
+            },
+            self.body_span,
+            span,
+        );
+        self.bind(
+            format!("{temp}{ELEM}"),
+            BindingSource::FieldAccess { expr: recv.text },
+            self.body_span,
+            span,
+        );
+        let mut iterated = Chain::value(temp.clone());
+        iterated.elem_of = Some(Box::new(Chain::value(temp)));
+        iterated
+    }
+
     /// Handles method calls on an `optional` (`Option`/`LockResult`) chain.
     fn optional_method_chain(&mut self, recv: Chain, method: &str, span: Span) -> Option<Chain> {
         if recv.opt_type == Some("LockResult") && !is_result_combinator(method) {
@@ -3159,6 +4401,17 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
     /// hold `a#elem` and `b#elem`.
     fn zip_chain(&mut self, left: Chain, right: Chain, span: Span) -> Chain {
         let temp = self.temp_name();
+        // The zipped iterator itself (`a.iter().zip(b).any(..)`), typed by the core.
+        if !left.optional && !left.text.is_empty() && left.text != "#unknown" {
+            self.bind(
+                temp.clone(),
+                BindingSource::FieldAccess {
+                    expr: format!("{}.zip()", left.text),
+                },
+                self.body_span,
+                span,
+            );
+        }
         let left_elem = self.elem_chain(left, span);
         let right_elem = self.elem_chain(right, span);
         self.bind(
@@ -3180,6 +4433,82 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         Chain::value(temp)
     }
 
+    /// Propagates the output of a direct function/constructor argument passed to
+    /// `Option::map`/`Option::and_then` (e.g. `.map(Type)`, `.and_then(Weak::upgrade)`,
+    /// `.and_then(first_named_child)`).
+    fn optional_fn_ref_chain(
+        &mut self,
+        recv: &Chain,
+        method: &str,
+        args: AstNode<'_>,
+        span: Span,
+    ) -> Option<Chain> {
+        let ks = kinds();
+        let first = args.named_child(0)?;
+        let kind = first.kind_id();
+        if kind != ks.identifier && kind != ks.scoped_identifier {
+            return None;
+        }
+        let text = first.text(self.src).trim();
+        let opt_ty = recv.opt_type.unwrap_or("Option");
+        if method == "and_then" && (text == "Weak::upgrade" || text.ends_with("::Weak::upgrade")) {
+            let unwrapped = self.unwrap_chain(recv.clone(), span);
+            let elem = self.elem_chain(unwrapped, span);
+            return Some(Chain::optional_typed(elem.text, "Option"));
+        }
+        let last_seg = text.rsplit("::").next().unwrap_or(text);
+        if last_seg.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && self.is_in_repo_type(last_seg)
+        {
+            let temp = self.temp_name();
+            self.bind(
+                temp.clone(),
+                BindingSource::ExplicitType {
+                    type_name: last_seg.to_owned(),
+                },
+                self.body_span,
+                span,
+            );
+            return Some(Chain::optional_typed(temp, opt_ty));
+        }
+        let ret_idx = u32::from(method == "and_then");
+        if kind == ks.identifier {
+            let first_span = self.span_of(first);
+            let real = self.low.ctx.internal_real_name(text).unwrap_or(text);
+            let is_fn_ref = !matches!(text, "Some" | "Ok" | "Err" | "None")
+                && !self.pattern_names.contains(text)
+                && !self.is_local_value(text, first_span)
+                && (self.low.ctx.local_fns.contains(text)
+                    || self.low.ctx.local_fns.contains(real)
+                    || (self.low.ctx.is_internal_alias(text) && !is_type_like(real))
+                    || self.is_local_fn_use(text, first_span));
+            if is_fn_ref {
+                let call_expr = self
+                    .low
+                    .mod_fn_callee(&[], text)
+                    .or_else(|| self.aliased_mod_fn(text))
+                    .map_or_else(|| format!("{text}()"), |qualified| format!("{qualified}()"));
+                let temp = self.call_return(&call_expr, ret_idx, span);
+                return Some(Chain::optional_typed(temp, opt_ty));
+            }
+        } else {
+            let segments = path_segments(first, self.src);
+            if let Some((last, parents)) = segments.split_last()
+                && !is_type_like(last)
+                && matches!(
+                    self.low.ctx.resolve_path(parents),
+                    PathRoot::Internal(_) | PathRoot::SelfType
+                )
+                && let Some(chain) = self.scoped_call_chain(first, first)
+                && chain.text.ends_with("()")
+            {
+                let temp = self.call_return(&chain.text, ret_idx, span);
+                return Some(Chain::optional_typed(temp, opt_ty));
+            }
+        }
+        None
+    }
+
     /// Propagates the closure output of `Option::map`/`Option::and_then` (and `Result`
     /// equivalents) into a typed optional chain, rewriting references to the closure parameter
     /// to a body-scoped temporary holding the unwrapped receiver.
@@ -3195,38 +4524,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             .named_children()
             .find(|arg| arg.kind_id() == ks.closure_expression)
         else {
-            // Handle function/constructor values passed directly to `.map(Type)` or
-            // `.and_then(Weak::upgrade)` / `.and_then(Type::method)`.
-            let first = args.named_child(0)?;
-            let kind = first.kind_id();
-            if kind != ks.identifier && kind != ks.scoped_identifier {
-                return None;
-            }
-            let text = first.text(self.src).trim();
-            let opt_ty = recv.opt_type.unwrap_or("Option");
-            if method == "and_then"
-                && (text == "Weak::upgrade" || text.ends_with("::Weak::upgrade"))
-            {
-                let unwrapped = self.unwrap_chain(recv.clone(), span);
-                let elem = self.elem_chain(unwrapped, span);
-                return Some(Chain::optional_typed(elem.text, "Option"));
-            }
-            let last_seg = text.rsplit("::").next().unwrap_or(text);
-            if last_seg.starts_with(|ch: char| ch.is_ascii_uppercase())
-                && self.is_in_repo_type(last_seg)
-            {
-                let temp = self.temp_name();
-                self.bind(
-                    temp.clone(),
-                    BindingSource::ExplicitType {
-                        type_name: last_seg.to_owned(),
-                    },
-                    self.body_span,
-                    span,
-                );
-                return Some(Chain::optional_typed(temp, opt_ty));
-            }
-            return None;
+            return self.optional_fn_ref_chain(recv, method, args, span);
         };
         let body = closure.child_by_field_id(field_ids().body)?;
         let param_name = closure
@@ -3362,9 +4660,27 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             self.body_span,
             span,
         );
+        self.bind_mapped_temp(&temp, recv, span);
         let mut mapped = Chain::value(temp.clone());
         mapped.elem_of = Some(Box::new(Chain::value(temp)));
         Some(mapped)
+    }
+
+    /// Binds `temp`, the value of `recv.map(..)` whose elements the caller tracked under
+    /// `temp#elem`, to that call, so the core types the adapter itself (`Iterator::map` gives
+    /// an iterator) and a call on it (`.collect()`, `.count()`) has a receiver.
+    fn bind_mapped_temp(&mut self, temp: &str, recv: &Chain, span: Span) {
+        if recv.optional || recv.text.is_empty() || recv.text == "#unknown" {
+            return;
+        }
+        self.bind(
+            temp.to_owned(),
+            BindingSource::FieldAccess {
+                expr: format!("{}.map()", recv.text),
+            },
+            self.body_span,
+            span,
+        );
     }
 
     /// Tracks the mapped element type of an iterator `.map(|...| ...)` or `.map(Type::method)` call.
@@ -3395,6 +4711,9 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                     );
                     any = true;
                 }
+            }
+            if any {
+                self.bind_mapped_temp(&temp, recv, span);
             }
             return any.then(|| {
                 let mut mapped = Chain::value(temp.clone());
@@ -3439,6 +4758,103 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         self.bind(
             format!("{temp}{ELEM}"),
             BindingSource::FieldAccess { expr: rewritten },
+            self.body_span,
+            span,
+        );
+        self.bind_mapped_temp(&temp, recv, span);
+        let mut mapped = Chain::value(temp.clone());
+        mapped.elem_of = Some(Box::new(Chain::value(temp)));
+        Some(mapped)
+    }
+
+    /// The element of `recv.filter_map(|x| ..)` (or the value of `find_map`): what the closure
+    /// returns, unwrapped from its `Option`, with the closure parameter replaced by `recv`'s
+    /// element so the binding holds outside the closure.
+    fn filter_map_chain(
+        &mut self,
+        recv: &Chain,
+        method: &str,
+        args: AstNode<'_>,
+        span: Span,
+    ) -> Option<Chain> {
+        let ks = kinds();
+        let closure = args
+            .named_children()
+            .find(|arg| arg.kind_id() == ks.closure_expression)?;
+        let body = closure.child_by_field_id(field_ids().body)?;
+        // A body rooted in the parameter (`|x| x.child()`) is read with the parameter bound;
+        // any other body (`|id| table.get(id.idx())`) is read without binding it here, so the
+        // ordinary closure walk binds the parameter once.
+        let param_text = closure
+            .child_by_field_id(field_ids().parameters)
+            .and_then(|list| list.named_child(0))
+            .and_then(|param_node| pattern_ident(param_node, self.src))?;
+        let body_text = body.text(self.src);
+        if body_text == param_text
+            || body_text
+                .strip_prefix(param_text.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
+            let _: bool = self.closure_params(Some(recv), method, args);
+        }
+        let out_chain = self.chain(body)?;
+        if out_chain.text.is_empty() || out_chain.text.contains("#unknown") {
+            return None;
+        }
+        let param_name = closure
+            .child_by_field_id(field_ids().parameters)
+            .and_then(|list| list.named_child(0))
+            .and_then(|param_node| pattern_ident(param_node, self.src))
+            .map(|name| local_binding_name(&name));
+        let text = match param_name.as_deref() {
+            Some(param)
+                if out_chain.text == param
+                    || out_chain
+                        .text
+                        .strip_prefix(param)
+                        .is_some_and(|rest| rest.starts_with('.')) =>
+            {
+                let elem = self.elem_chain(recv.clone(), span);
+                let elem_temp = self.temp_name();
+                self.bind(
+                    elem_temp.clone(),
+                    BindingSource::FieldAccess { expr: elem.text },
+                    self.body_span,
+                    span,
+                );
+                let tail = out_chain.text.get(param.len()..).unwrap_or_default();
+                format!("{elem_temp}{tail}")
+            }
+            Some(param)
+                if out_chain
+                    .text
+                    .split(['.', '(', '#'])
+                    .next()
+                    .is_some_and(|head| head == param) =>
+            {
+                return None;
+            }
+            _ => out_chain.text.clone(),
+        };
+        let value = self.unwrap_chain(Chain { text, ..out_chain }, span);
+        if value.text.is_empty() || value.text.contains("#unknown") {
+            return None;
+        }
+        if method == "find_map" {
+            return Some(Chain::optional_typed(value.text, "Option"));
+        }
+        let temp = self.temp_name();
+        self.bind(
+            temp.clone(),
+            BindingSource::FieldAccess {
+                expr: format!("{}.filter_map()", recv.text),
+            },
+            self.body_span,
+            span,
+        );
+        self.bind(
+            format!("{temp}{ELEM}"),
+            BindingSource::FieldAccess { expr: value.text },
             self.body_span,
             span,
         );
@@ -3716,7 +5132,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         Some(self.resolve_type_word(last))
     }
 
-    /// Resolves `Self` and internal aliases in a single type name.
+    /// Resolves `Self`, block-local types, and internal aliases in a single type name.
     fn resolve_type_word(&self, word: &str) -> String {
         if word == "Self" {
             return self
@@ -3724,6 +5140,9 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 .self_text
                 .clone()
                 .unwrap_or_else(|| word.to_owned());
+        }
+        if let Some(qualified) = self.low.resolve_block_type(word) {
+            return qualified.to_owned();
         }
         self.low
             .ctx
@@ -3737,7 +5156,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
     /// Binds `name` to the value `chain` (plus its `#elem` companion).
     fn bind_value(&mut self, name: &str, chain: Chain, scope_span: Span, span: Span) {
         let bound_name = local_binding_name(name);
-        if matches!(chain.text.as_str(), "str" | "String" | "Option") {
+        if !chain.optional && matches!(chain.text.as_str(), "str" | "String" | "Option") {
             self.bind(
                 bound_name,
                 BindingSource::ExplicitType {
@@ -3816,8 +5235,14 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         let ks = kinds();
         if let Some(name) = pattern_ident(pat, self.src) {
             let bound_name = local_binding_name(&name);
-            self.set_ref_local(bound_name.clone(), ty_node.kind_id() == ks.reference_type);
-            let ty = self.low.lower_type(ty_node, self.scope);
+            let is_ref = ty_node.kind_id() == ks.reference_type;
+            self.set_ref_local(bound_name.clone(), is_ref);
+            if is_ref {
+                let _: bool = self.val_locals.remove(&bound_name);
+            } else {
+                let _: bool = self.val_locals.insert(bound_name.clone());
+            }
+            let ty = self.lower_body_type(ty_node);
             self.low
                 .push_typed_binding(&bound_name, &ty, self.callable_idx, scope_span, span);
             return true;
@@ -3839,6 +5264,44 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         false
     }
 
+    /// The functions the value expression `value` names, each with the conditional arm it is
+    /// named in: one for a fn item (`add`, `a::helper`), one per arm for an `if`/`else` or
+    /// `match` all of whose arms are fn items. `None` for any other value.
+    fn fn_value_targets(&mut self, value: AstNode<'_>) -> Option<Vec<(String, Option<Span>)>> {
+        let ks = kinds();
+        let fs = field_ids();
+        let kind = value.kind_id();
+        let mut arms = Vec::new();
+        if kind == ks.if_expression {
+            let consequence = value.child_by_field_id(fs.consequence)?;
+            let alternative = value.child_by_field_id(fs.alternative)?.named_child(0)?;
+            arms.push(consequence);
+            arms.push(alternative);
+        } else if kind == ks.match_expression {
+            arms.extend(
+                value
+                    .child_by_field_id(fs.body)?
+                    .named_children()
+                    .filter(|arm| arm.kind_id() == ks.match_arm)
+                    .filter_map(|arm| arm.child_by_field_id(fs.value)),
+            );
+        } else {
+            return Some(vec![(self.fn_item_value_target(value)?, None)]);
+        }
+        let mut out = Vec::new();
+        for arm in arms {
+            let tail = if arm.kind_id() == ks.block {
+                block_tail_expr(arm, self.src)?
+            } else {
+                arm
+            };
+            for (target, _) in self.fn_value_targets(tail)? {
+                out.push((target, Some(self.span_of(arm))));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Lowers `let pat[: T] = value;`.
     #[expect(
         clippy::too_many_lines,
@@ -3853,6 +5316,27 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         scope_span: Span,
     ) {
         self.note_shared_local(pat, ty_node, value_node);
+        if let Some(name) = pattern_ident(pat, self.src)
+            && let Some(value) = value_node
+            && (ty_node.is_some() || value.kind_id() != kinds().identifier)
+            && let Some(targets) = self.fn_value_targets(value)
+        {
+            // `let g: fn(i32) -> i32 = add;`, `let op = if c { add } else { sub };`: a call
+            // of the local calls the function it holds, one of them when arms differ.
+            let node_span = self.span_of(node);
+            for (target, arm) in targets {
+                let mut binding = Binding::new(
+                    local_binding_name(&name),
+                    BindingSource::FunctionValue { target },
+                    Some(self.callable_idx),
+                    after(node_span, scope_span),
+                    node_span,
+                );
+                binding.arm = arm;
+                self.low.push_binding(binding);
+            }
+            return;
+        }
         if let Some(ty_ast) = ty_node {
             let node_span = self.span_of(node);
             let after_span = after(node_span, scope_span);
@@ -3862,6 +5346,20 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 node_span.end_byte,
                 node_span.end_byte,
             );
+            if let Some(value) = value_node {
+                let dst_ty = self.lower_body_type(ty_ast);
+                let peeled_dst = dst_ty
+                    .elem
+                    .as_deref()
+                    .map(|inner| inner.text.as_str())
+                    .filter(|_| {
+                        matches!(
+                            dst_ty.text.rsplit(['.', ':']).next(),
+                            Some("Result" | "Option")
+                        )
+                    });
+                self.note_contextual_conversion(value, &dst_ty.text, peeled_dst);
+            }
             if self.bind_typed_pattern(pat, ty_ast, after_span, end_span) {
                 // When the explicit annotation has a wildcard element (`let v: Vec<_> = ...`),
                 // fill in `v#elem` from the initializer chain.
@@ -3896,14 +5394,54 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         let val_kind = value.kind_id();
         if let Some(name) = pattern_ident(pat, self.src) {
             let bound_name = local_binding_name(&name);
-            self.set_ref_local(bound_name, val_kind == ks.reference_expression);
+            let is_ref = val_kind == ks.reference_expression
+                || (val_kind == ks.identifier
+                    && self
+                        .ref_locals
+                        .contains(&local_binding_name(value.text(self.src))));
+            self.set_ref_local(bound_name.clone(), is_ref);
+            let is_val = !is_ref
+                && (val_kind == ks.struct_expression
+                    || (val_kind == ks.unary_expression && value.text(self.src).starts_with('*'))
+                    || (val_kind == ks.identifier
+                        && self
+                            .val_locals
+                            .contains(&local_binding_name(value.text(self.src))))
+                    || (val_kind == ks.call_expression
+                        && value
+                            .child_by_field_id(field_ids().function)
+                            .is_some_and(|func| {
+                                func.kind_id() == ks.identifier && {
+                                    let fn_name = func.text(self.src);
+                                    (is_type_like(fn_name) || self.low.ctx.is_type_name(fn_name))
+                                        && !self.low.ctx.local_fns.contains(fn_name)
+                                }
+                            })));
+            if is_val {
+                let _: bool = self.val_locals.insert(bound_name);
+            } else {
+                let _: bool = self.val_locals.remove(&bound_name);
+            }
+        }
+        if let Some(name) = pattern_ident(pat, self.src)
+            && let Some(target) = self.fn_item_value_target(value)
+        {
+            // RUST-10: `let f = a::helper; f()` calls `a::helper`.
+            let node_span = self.span_of(node);
+            self.bind(
+                local_binding_name(&name),
+                BindingSource::FunctionValue { target },
+                after(node_span, scope_span),
+                node_span,
+            );
+            return;
         }
         if val_kind == ks.closure_expression {
             if let Some(name) = pattern_ident(pat, self.src) {
                 let node_span = self.span_of(node);
                 let bound_name = local_binding_name(&name);
                 if let Some(ret_node) = value.child_by_field_id(field_ids().return_type) {
-                    let ret_ty = self.low.lower_type(ret_node, self.scope);
+                    let ret_ty = self.lower_body_type(ret_node);
                     let short_ret = ret_ty.text.rsplit('.').next().unwrap_or(&ret_ty.text);
                     let is_fallible =
                         matches!(short_ret, "Option" | "Result") || short_ret.ends_with("Result");
@@ -4309,7 +5847,32 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                         self.body_span,
                         span,
                     );
-                    self.bind_pattern(sub_pat, Some(Chain::value(elem_temp)), scope_span, span);
+                    // `let (a, b) = pair()` with `pair() -> (Option<Node>, ..)`: `a` is the
+                    // `Option` (wrapper slot) and its element the peeled slot; without a
+                    // wrapper it is the element itself.
+                    let wrapper_slot = u32::try_from(TUPLE_WRAPPER_SLOT)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(slot_offset);
+                    let wrapper_temp = self.call_return(&call_str, wrapper_slot, span);
+                    let value_temp = self.temp_name();
+                    self.bind(
+                        value_temp.clone(),
+                        BindingSource::OrFallback {
+                            declared: Some(wrapper_temp),
+                            fallback: Box::new(BindingSource::FieldAccess {
+                                expr: elem_temp.clone(),
+                            }),
+                        },
+                        self.body_span,
+                        span,
+                    );
+                    self.bind(
+                        format!("{value_temp}{ELEM}"),
+                        BindingSource::FieldAccess { expr: elem_temp },
+                        self.body_span,
+                        span,
+                    );
+                    self.bind_pattern(sub_pat, Some(Chain::value(value_temp)), scope_span, span);
                 }
             }
             return;
@@ -4688,6 +6251,41 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         }
         let name = left.text(self.src);
         let bound_name = local_binding_name(name);
+        if let Some(targets) = self.fn_value_targets(right) {
+            // `g = sub;`: from here on `g()` calls `sub`; assigned in a branch or loop, it
+            // may still hold what it held before (`Binding::arm`).
+            let span = self.span_of(node);
+            let ks = kinds();
+            let mut arm = None;
+            let mut inner = node;
+            while let Some(outer) = inner.parent() {
+                let kind = outer.kind_id();
+                if kind == ks.function_item || kind == ks.closure_expression {
+                    break;
+                }
+                if kind == ks.if_expression
+                    || kind == ks.match_arm
+                    || kind == ks.while_expression
+                    || kind == ks.for_expression
+                {
+                    arm = Some(self.span_of(inner));
+                    break;
+                }
+                inner = outer;
+            }
+            for (target, value_arm) in targets {
+                let mut binding = Binding::new(
+                    bound_name.clone(),
+                    BindingSource::FunctionValue { target },
+                    Some(self.callable_idx),
+                    after(span, self.body_span),
+                    span,
+                );
+                binding.arm = value_arm.or(arm);
+                self.low.push_binding(binding);
+            }
+            return;
+        }
         let already_bound = self
             .low
             .has_callable_binding(self.callable_idx, &bound_name);
@@ -4959,7 +6557,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 base.clone()
             } else if pat.kind_id() == ks.tuple_pattern
                 && (recv_chain.enumerated
-                    || (pat.named_child_count() == 2
+                    || (tuple_pattern_arity(pat, self.src) == 2
                         && self.is_map_chain(recv_chain, closure_span))
                     || ((recv_chain.text.ends_with(')') || recv_chain.call_base.is_some())
                         && recv_chain.elem_of.is_none()))
@@ -5272,6 +6870,70 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         });
     }
 
+    /// Types the closure parameter a std function hands its closure argument
+    /// (`std::thread::scope(|s| ..)` passes a `&Scope`), which no workspace signature declares.
+    /// Returns `true` when it bound one.
+    fn std_fn_closure_params(&mut self, func: AstNode<'_>, args: AstNode<'_>) -> bool {
+        let segments = path_segments(func, self.src);
+        let Some((name, parents)) = segments.split_last() else {
+            return false;
+        };
+        if parents.is_empty() || self.low.ctx.local_fns.contains(name) {
+            return false;
+        }
+        let expanded = self.low.ctx.expand_external(parents);
+        let module: Vec<&str> = expanded
+            .iter()
+            .map(String::as_str)
+            .skip_while(|seg| matches!(*seg, "std" | "core" | "alloc"))
+            .collect();
+        if !expanded.first().is_some_and(|root| is_std_root(root)) {
+            return false;
+        }
+        let param_type = match (module.as_slice(), name.as_str()) {
+            (["thread"], "scope") => "std.Scope#ext",
+            _ => return false,
+        };
+        let Some(closure) = args
+            .named_children()
+            .find_map(|arg| Self::unwrap_closure_arg(arg, self.src))
+        else {
+            return false;
+        };
+        let (Some(params), Some(body)) = (
+            closure.child_by_field_id(field_ids().parameters),
+            closure.child_by_field_id(field_ids().body),
+        ) else {
+            return false;
+        };
+        let Some(param) = params.named_child(0) else {
+            return false;
+        };
+        let ks = kinds();
+        let pat = if param.kind_id() == ks.parameter {
+            param
+                .child_by_field_id(field_ids().pattern)
+                .unwrap_or(param)
+        } else {
+            param
+        };
+        let Some(bound) = pattern_ident(pat, self.src) else {
+            return false;
+        };
+        self.low.note_external_root("std");
+        let body_span = self.span_of(body);
+        let param_span = self.span_of(param);
+        self.bind(
+            local_binding_name(&bound),
+            BindingSource::ExplicitType {
+                type_name: param_type.to_owned(),
+            },
+            body_span,
+            param_span,
+        );
+        true
+    }
+
     /// Peels `&`, `Box::new(...)`, `Arc::new(...)`, `Rc::new(...)`, `Pin::new(...)`, and
     /// `Some(...)` wrappers around a closure argument expression.
     fn unwrap_closure_arg<'tree>(mut node: AstNode<'tree>, src: &str) -> Option<AstNode<'tree>> {
@@ -5358,23 +7020,31 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
     // ---- calls ---------------------------------------------------------------------
 
     /// Lowers a `call_expression`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per callee form: name, path, method, field value, table entry"
+    )]
     fn call(&mut self, node: AstNode<'_>) {
         let fs = field_ids();
         let (Some(raw_func), args) = two_fields(node, fs.function, fs.arguments) else {
             return;
         };
         let ks = kinds();
-        let (func, type_args) = split_generic(raw_func, self.src);
+        let (func, mut type_args) = split_generic(raw_func, self.src);
         let span = self.span_of(node);
+        if let Some(list) = args {
+            self.note_call_arg_conversions(func, list);
+        }
         let callbacks = args.map_or_else(Vec::new, |list| self.callback_args(list));
         let first_call = self.low.hir.calls.len();
         let mut counts_args = true;
+        let mut attach_scoped_arg_types = false;
         let func_kind = func.kind_id();
 
         if func_kind == ks.identifier {
             let name = func.text(self.src).to_owned();
-            let allow_shadowed = self.low.ctx.local_fns.contains(&name)
-                || self.is_shadowed_prelude_ctor(&name, span);
+            let allow_shadowed =
+                self.low.ctx.local_fns.contains(&name) || self.names_callable_value(&name, span);
             if !allow_shadowed && (is_type_like(&name) || self.low.ctx.is_type_name(&name)) {
                 if let Some(list) = args {
                     self.note_tuple_struct_default_fields(func, list, span);
@@ -5389,8 +7059,12 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             // `Type::method(recv, ..)` passes the receiver as an argument; only count args for
             // module-qualified free calls or associated HOF calls passing a closure (not `self`).
             counts_args = false;
+            let last_seg = path_segments(func, self.src).pop();
+            attach_scoped_arg_types = matches!(last_seg.as_deref(), Some("from" | "try_from"))
+                && args.and_then(count_args) == Some(1);
             if let Some(list) = args
                 && !Self::is_transparent_closure_wrapper(func.text(self.src).trim())
+                && !self.std_fn_closure_params(func, list)
                 && !self.combine_closure_params(func, list)
             {
                 self.workspace_closure_params(list, span);
@@ -5412,6 +7086,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 return;
             };
             let method = field.text(self.src).to_owned();
+            let target_dst = self.conversion_targets.remove(&node.span().start_byte);
             if method == "clone"
                 && let Some(pointer) = self.shared_locals.get(value.text(self.src)).copied()
             {
@@ -5425,6 +7100,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 return;
             }
             let recv = self.chain(value);
+            self.note_receiver_type(value, span);
             if method == "push" {
                 self.note_push_elem(recv.as_ref(), args, span);
             }
@@ -5435,6 +7111,17 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             } else {
                 self.field_call_qualifier(recv.as_ref(), value, &method, span)
             };
+            if self.try_emit_conversion_method(
+                value,
+                recv.as_ref(),
+                &qualifier,
+                &method,
+                &mut type_args,
+                target_dst,
+                span,
+            ) {
+                return;
+            }
             if let Some(list) = args {
                 let handled = self.closure_params(recv.as_ref(), &method, list)
                     || self.err_closure_params(recv.as_ref(), &method, list);
@@ -5452,16 +7139,206 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 )
                 .with_callback_args(callbacks),
             );
+        } else if func_kind == ks.parenthesized_expression
+            && let Some(inner) = func.named_child(0)
+            && inner.kind_id() == ks.field_expression
+            && let (Some(value), Some(field)) = two_fields(inner, fs.value, fs.field)
+        {
+            // `(self.f)(x)`: a call of the function the field holds, which the core reports
+            // as a call through a function-typed field even when the type also declares a method
+            // of the same name (`is_field_call = true`).
+            let method = field.text(self.src).to_owned();
+            let recv = self.chain(value);
+            let qualifier = self.field_call_qualifier(recv.as_ref(), value, &method, span);
+            self.push_call(
+                CallSite::new(
+                    method,
+                    Some(qualifier),
+                    type_args,
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_field_call(true),
+            );
+        } else if func_kind == ks.index_expression
+            && let Some(table) = func.named_child(0)
+            && table.kind_id() == ks.identifier
+            && self.is_local_value(table.text(self.src), span)
+        {
+            // `table[0](x)`: a call of a function held by a local.
+            let name = table.text(self.src).to_owned();
+            self.bare_call(&name, type_args, callbacks, span);
         } else {
-            // Other callee expressions (e.g. closure or index call) do not emit a static call.
+            // Any other callee expression (`make()(1)`, `OPS[1](x)`, `(pick())(x)`).
+            self.value_call(func, type_args, span);
         }
+        let mut arg_types = if self.remap.is_none() {
+            args.map(|list| self.collect_call_arg_types(list, span))
+        } else {
+            None
+        };
         if counts_args && let Some(count) = args.and_then(count_args) {
+            let attach_types = arg_types
+                .take()
+                .filter(|types| types.len() == usize::try_from(count).unwrap_or(usize::MAX));
             for call in self.low.hir.calls.iter_mut().skip(first_call) {
                 if call.span == span && !call.qualifier_is_path {
                     call.arg_count = Some(count);
+                    if let Some(types) = &attach_types {
+                        call.arg_types.clone_from(types);
+                    }
                 }
             }
+        } else if attach_scoped_arg_types && let Some(types) = arg_types.take() {
+            for call in self.low.hir.calls.iter_mut().skip(first_call) {
+                if call.span == span && call.arg_types.is_empty() {
+                    call.arg_types.clone_from(&types);
+                }
+            }
+        } else {
+            // Other scoped calls do not attach arg_types unconditionally.
         }
+    }
+
+    /// Collects `CallSite::arg_types` entries and emits `hir::lambda_result_binding`
+    /// bindings for closure/fn-ref arguments of a call at `call_span`.
+    fn collect_call_arg_types(
+        &mut self,
+        args: AstNode<'_>,
+        call_span: Span,
+    ) -> Vec<Option<String>> {
+        let ks = kinds();
+        let mut out = Vec::new();
+        for (idx, arg) in args
+            .named_children()
+            .filter(|child| !ks.is_comment(child.kind_id()))
+            .enumerate()
+        {
+            let Ok(arg_index) = u32::try_from(idx) else {
+                out.push(None);
+                continue;
+            };
+            let kind = arg.kind_id();
+            if kind == ks.closure_expression {
+                self.emit_closure_result_binding(arg, call_span, arg_index);
+                out.push(Some(hir::LAMBDA_ARG.to_owned()));
+                continue;
+            }
+            if (kind == ks.identifier || kind == ks.scoped_identifier) && self.arg_is_fn_ref(arg) {
+                let mut fn_expr = collapse_ws(arg.text(self.src));
+                fn_expr.push_str("()");
+                self.low.push_binding(Binding::new(
+                    lambda_result_binding(call_span, arg_index),
+                    BindingSource::FieldAccess { expr: fn_expr },
+                    Some(self.callable_idx),
+                    self.body_span,
+                    self.span_of(arg),
+                ));
+                out.push(Some(hir::LAMBDA_ARG.to_owned()));
+                continue;
+            }
+            out.push(self.arg_value_type_text(arg));
+        }
+        out
+    }
+
+    /// Whether `arg` (an `identifier` or `scoped_identifier`) names a function reference rather
+    /// than a local variable or value.
+    fn arg_is_fn_ref(&self, arg: AstNode<'_>) -> bool {
+        let ks = kinds();
+        let last = arg.text(self.src).rsplit("::").next().unwrap_or("");
+        let fn_like = matches!(last, "Some" | "Ok" | "Err")
+            || last.starts_with(|ch: char| ch.is_lowercase() || ch == '_');
+        if !fn_like {
+            return false;
+        }
+        if arg.kind_id() == ks.identifier {
+            let name = arg.text(self.src);
+            !self.pattern_names.contains(name)
+                && !self.is_local_value(name, self.span_of(arg))
+                && (self.low.ctx.local_fns.contains(name)
+                    || self.low.ctx.is_internal_alias(name)
+                    || self.is_local_fn_use(name, self.span_of(arg)))
+        } else {
+            true
+        }
+    }
+
+    /// Emits `lambda_result_binding(call_span, arg_index)` for the returned value(s) of
+    /// `closure`.
+    fn emit_closure_result_binding(
+        &mut self,
+        closure: AstNode<'_>,
+        call_span: Span,
+        arg_index: u32,
+    ) {
+        let fs = field_ids();
+        let ks = kinds();
+        let binding_name = lambda_result_binding(call_span, arg_index);
+        let closure_span = self.span_of(closure);
+        if let Some(ret_ty) = closure.child_by_field_id(fs.return_type) {
+            let lowered = self.lower_body_type(ret_ty);
+            if !lowered.text.is_empty() && lowered.text != "#unknown" {
+                let text = format_ty_for_arg(&lowered);
+                self.low.push_binding(Binding::new(
+                    binding_name,
+                    BindingSource::ExplicitType { type_name: text },
+                    Some(self.callable_idx),
+                    self.body_span,
+                    closure_span,
+                ));
+                return;
+            }
+        }
+        let Some(body) = closure.child_by_field_id(fs.body) else {
+            return;
+        };
+        let mut exprs = Vec::new();
+        collect_closure_return_exprs(body, &mut exprs);
+        if let Some(tail) = if body.kind_id() == ks.block {
+            block_tail_expr(body, self.src)
+        } else {
+            Some(body)
+        } {
+            exprs.push(tail);
+        }
+        for expr in exprs {
+            let source = if let Some(chain) = self.chain(expr)
+                && !chain.optional
+                && !chain.text.is_empty()
+            {
+                BindingSource::FieldAccess { expr: chain.text }
+            } else {
+                let ty = self.type_of(expr);
+                if let Some(text) = format_rty_for_arg(&ty) {
+                    BindingSource::ExplicitType { type_name: text }
+                } else {
+                    continue;
+                }
+            };
+            self.low.push_binding(Binding::new(
+                binding_name.clone(),
+                source,
+                Some(self.callable_idx),
+                self.body_span,
+                self.span_of(expr),
+            ));
+        }
+    }
+
+    /// Formats a value argument expression for [`CallSite::arg_types`].
+    fn arg_value_type_text(&mut self, mut arg: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = field_ids();
+        while arg.kind_id() == ks.reference_expression {
+            arg = arg.child_by_field_id(fs.value)?;
+        }
+        let ty = self.type_of(arg);
+        if let Some(text) = format_rty_for_arg(&ty) {
+            return Some(text);
+        }
+        let chain = self.chain(arg)?;
+        (!chain.text.is_empty()).then(|| format!("#expr:{}", chain.text))
     }
 
     /// For a blanket impl `impl<D: Bound> Target for D`, resolves `self.method()` to a temp
@@ -5525,9 +7402,15 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         let first_is_self = list
             .named_child(0)
             .is_some_and(|first| first.text(self.src).trim() == "self");
+        let arg_types = (!first_is_self && self.remap.is_none())
+            .then(|| self.collect_call_arg_types(list, span))
+            .filter(|types| types.len() == usize::try_from(count).unwrap_or(usize::MAX));
         for call in self.low.hir.calls.iter_mut().skip(first_call) {
             if call.span == span && (call.qualifier.is_none() || (has_closure && !first_is_self)) {
                 call.arg_count = Some(count);
+                if let Some(types) = &arg_types {
+                    call.arg_types.clone_from(types);
+                }
             }
         }
     }
@@ -5756,8 +7639,8 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             }
             if is_primitive(&chain.text) && chain.text != "str" {
                 if is_primitive_inherent_method(&chain.text, method) {
-                    self.low.note_external_root("core");
-                    return format!("core.{}", chain.text);
+                    let prim = chain.text.clone();
+                    return self.primitive_qualifier(&prim, span);
                 }
                 let temp = self.temp_name();
                 self.bind(
@@ -5776,8 +7659,8 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             ) && self.is_static_chain(chain)
                 && !self.has_local_owner_method(chain, method, span)
             {
-                self.low.note_external_root("std");
-                return "std.thread.LocalKey".to_owned();
+                // RUST3-5: named as the path `std::thread::LocalKey` is.
+                return self.low.module_call_callee("std::thread", "LocalKey", span);
             }
             if let Some(qual) = self.std_inherent_method_qualifier(&chain.text, method, span) {
                 return qual;
@@ -5824,13 +7707,24 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 );
                 return temp;
             }
+            if self.low.block_items.contains(&chain.text) {
+                let temp = self.temp_name();
+                self.bind(
+                    temp.clone(),
+                    BindingSource::ExplicitType {
+                        type_name: chain.text.clone(),
+                    },
+                    self.body_span,
+                    span,
+                );
+                return temp;
+            }
             return chain.text.clone();
         }
         let opt_ty = chain.opt_type.unwrap_or("Option");
         if opt_ty == "Option" {
             if !self.is_in_repo_type("Option") && is_std_option_method(method) {
-                self.low.note_external_root("core");
-                return "core.Option".to_owned();
+                return self.primitive_qualifier("Option", span);
             }
             if closure_param_index(method).is_none()
                 && !is_result_combinator(method)
@@ -5852,8 +7746,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         }
         if opt_ty == "Result" {
             if !self.is_in_repo_type("Result") && is_std_result_method(method) {
-                self.low.note_external_root("core");
-                return "core.Result".to_owned();
+                return self.primitive_qualifier("Result", span);
             }
             if closure_param_index(method).is_none()
                 && !is_result_combinator(method)
@@ -5922,6 +7815,10 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
     }
 
     /// Emits a bare (unqualified) call, resolving `use` imports locally.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches local values, nested fns, extern C, imports, and prelude fns"
+    )]
     fn bare_call(
         &mut self,
         name: &str,
@@ -5930,7 +7827,47 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         span: Span,
     ) {
         if self.is_local_value(name, span) {
-            // `f(x)` on a parameter or local closure: a value call with no static target.
+            // `f(x)` on a parameter or local: a call of whatever the value holds. The core
+            // reports it through the binding (a function it was bound to, else an
+            // unresolved "call through a function-typed value" / "local value"), never
+            // through a same-named function, which the local shadows.
+            let bound_name = if name == "this" { "this#local" } else { name };
+            if !self
+                .low
+                .has_non_fn_local_in_scope(self.callable_idx, bound_name, span)
+            {
+                // An untyped closure parameter: known to be a local, of unknown type.
+                let holds = |scope: Span| {
+                    scope.start_byte <= span.start_byte && span.end_byte <= scope.end_byte
+                };
+                let Some(scope) = self
+                    .shadows
+                    .iter()
+                    .rev()
+                    .find(|(shadow, scope)| shadow == name && holds(*scope))
+                    .map(|(_, scope)| *scope)
+                else {
+                    return;
+                };
+                self.bind(
+                    name.to_owned(),
+                    BindingSource::ExplicitType {
+                        type_name: "#unknown".to_owned(),
+                    },
+                    scope,
+                    span,
+                );
+            }
+            self.push_call(
+                CallSite::new(
+                    name.to_owned(),
+                    None,
+                    type_args,
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_callback_args(callbacks),
+            );
             return;
         }
         if let Some(qualified) = self.scope.nested_fns.get(name).cloned() {
@@ -5964,6 +7901,15 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                     span,
                 )
                 .with_callback_args(callbacks),
+            );
+            return;
+        }
+        if let Some(c_sym) = self.resolve_extern_c_symbol(name, span)
+            && !self.low.ctx.local_fns.contains(name)
+        {
+            self.push_call(
+                CallSite::new(c_sym, None, type_args, Some(self.callable_idx), span)
+                    .with_callback_args(callbacks),
             );
             return;
         }
@@ -6060,56 +8006,63 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             let (Some(field_node), Some(val_node)) = two_fields(child, fs.field, fs.value) else {
                 return;
             };
-            if val_node.kind_id() != ks.call_expression {
-                return;
-            }
-            let Some(func) = val_node.child_by_field_id(fs.function) else {
-                return;
-            };
-            if func.kind_id() != ks.scoped_identifier {
-                return;
-            }
-            let segs = path_segments(func, self.src);
-            let is_default_default = matches!(
-                segs.as_slice(),
-                [trait_name, method_name] if trait_name == "Default" && method_name == "default"
-            ) || matches!(
-                segs.as_slice(),
-                [root, mid, trait_name, method_name]
-                    if matches!(root.as_str(), "core" | "std")
-                        && mid == "default"
-                        && trait_name == "Default"
-                        && method_name == "default"
-            );
-            if !is_default_default {
-                return;
-            }
-            let s_temp = struct_temp.get_or_insert_with(|| {
-                let temp = self.temp_name();
+            let field_name = field_node.text(self.src);
+            if self.is_default_default_call(val_node) {
+                let s_temp = struct_temp.get_or_insert_with(|| {
+                    let temp = self.temp_name();
+                    self.bind(
+                        temp.clone(),
+                        BindingSource::ExplicitType {
+                            type_name: struct_ty.clone(),
+                        },
+                        self.body_span,
+                        node_span,
+                    );
+                    temp
+                });
+                let f_temp = self.temp_name();
                 self.bind(
-                    temp.clone(),
-                    BindingSource::ExplicitType {
-                        type_name: struct_ty.clone(),
+                    f_temp.clone(),
+                    BindingSource::FieldAccess {
+                        expr: format!("{s_temp}.{field_name}"),
                     },
                     self.body_span,
-                    node_span,
+                    self.span_of(val_node),
                 );
-                temp
-            });
-            let field_name = field_node.text(self.src);
-            let f_temp = self.temp_name();
-            self.bind(
-                f_temp.clone(),
-                BindingSource::FieldAccess {
-                    expr: format!("{s_temp}.{field_name}"),
-                },
-                self.body_span,
-                self.span_of(val_node),
-            );
-            drop(
-                self.default_field_targets
-                    .insert(val_node.span().start_byte, f_temp),
-            );
+                drop(
+                    self.default_field_targets
+                        .insert(val_node.span().start_byte, f_temp),
+                );
+                return;
+            }
+            if let Some((fty, ok_ty)) = self
+                .low
+                .hir
+                .types
+                .iter()
+                .find(|decl| decl.name == struct_ty)
+                .and_then(|decl| {
+                    let fty = decl
+                        .fields
+                        .iter()
+                        .find(|field| field.name.as_deref() == Some(field_name))
+                        .map(|field| field.type_name.clone())?;
+                    let short = fty.rsplit(['.', ':']).next().unwrap_or(&fty);
+                    let ok_ty = matches!(short, "Result" | "Option")
+                        .then(|| {
+                            decl.fields
+                                .iter()
+                                .find(|field| {
+                                    field.name.as_deref() == Some(&format!("{field_name}{ELEM}"))
+                                })
+                                .map(|field| field.type_name.clone())
+                        })
+                        .flatten();
+                    Some((fty, ok_ty))
+                })
+            {
+                self.note_contextual_conversion(val_node, &fty, ok_ty.as_deref());
+            }
         });
     }
 
@@ -6154,34 +8107,50 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         };
         let mut struct_temp: Option<String> = None;
         for (idx, arg) in args.named_children().enumerate() {
-            if !self.is_default_default_call(arg) {
-                continue;
-            }
-            let s_temp = struct_temp.get_or_insert_with(|| {
-                let temp = self.temp_name();
+            if self.is_default_default_call(arg) {
+                let s_temp = struct_temp.get_or_insert_with(|| {
+                    let temp = self.temp_name();
+                    self.bind(
+                        temp.clone(),
+                        BindingSource::ExplicitType {
+                            type_name: struct_ty.clone(),
+                        },
+                        self.body_span,
+                        node_span,
+                    );
+                    temp
+                });
+                let f_temp = self.temp_name();
                 self.bind(
-                    temp.clone(),
-                    BindingSource::ExplicitType {
-                        type_name: struct_ty.clone(),
+                    f_temp.clone(),
+                    BindingSource::FieldAccess {
+                        expr: format!("{s_temp}.{idx}"),
                     },
                     self.body_span,
-                    node_span,
+                    self.span_of(arg),
                 );
-                temp
-            });
-            let f_temp = self.temp_name();
-            self.bind(
-                f_temp.clone(),
-                BindingSource::FieldAccess {
-                    expr: format!("{s_temp}.{idx}"),
-                },
-                self.body_span,
-                self.span_of(arg),
-            );
-            drop(
-                self.default_field_targets
-                    .insert(arg.span().start_byte, f_temp),
-            );
+                drop(
+                    self.default_field_targets
+                        .insert(arg.span().start_byte, f_temp),
+                );
+                continue;
+            }
+            let idx_name = idx.to_string();
+            if let Some(fty) = self
+                .low
+                .hir
+                .types
+                .iter()
+                .find(|decl| decl.name == struct_ty)
+                .and_then(|decl| {
+                    decl.fields
+                        .iter()
+                        .find(|field| field.name.as_deref() == Some(idx_name.as_str()))
+                        .map(|field| field.type_name.clone())
+                })
+            {
+                self.note_contextual_conversion(arg, &fty, None);
+            }
         }
     }
 
@@ -6265,7 +8234,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 && arg_kind != ks.type_binding
                 && !ks.is_literal(arg_kind)
             {
-                let lowered = self.low.lower_type(arg, self.scope);
+                let lowered = self.lower_body_type(arg);
                 if lowered.elem.as_deref().is_some_and(|elem| {
                     !elem.text.is_empty() && elem.text != "#unknown" && elem.text != "_"
                 }) && !lowered.text.is_empty()
@@ -6318,7 +8287,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         for_each_named_child(args, |arg| {
             let arg_kind = arg.kind_id();
             if arg_kind != ks.lifetime && arg_kind != ks.type_binding && !ks.is_literal(arg_kind) {
-                lowered_args.push(self.low.lower_type(arg, self.scope));
+                lowered_args.push(self.lower_body_type(arg));
             }
         });
         let [elem_ty] = lowered_args.as_slice() else {
@@ -6534,6 +8503,24 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         })
     }
 
+    /// Returns `true` when `recv` is a generic type imported from another workspace file
+    /// (`use cell::Cell; c: Cell<Node>`): its `get`/`pop` are its own methods, typed by their
+    /// declared results, not container element accesses.
+    fn is_imported_workspace_generic(&self, recv: &Chain, span: Span) -> bool {
+        if recv.optional {
+            return false;
+        }
+        let Some(ty) = self.resolve_local_chain_type(&recv.text, span, 0) else {
+            return false;
+        };
+        let Some((base, _)) = ty.split_once('<') else {
+            return false;
+        };
+        !self.low.ctx.local_types.contains(base)
+            && self.low.ctx.is_internal_alias(base)
+            && !self.low.is_external(base)
+    }
+
     /// Returns `true` when `name` is declared locally or imported from the workspace in this file.
     fn is_in_repo_type(&self, name: &str) -> bool {
         self.low.ctx.local_types.contains(name) || self.low.ctx.is_internal_alias(name)
@@ -6628,6 +8615,70 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         }
     }
 
+    /// Records the call of the value the expression `func` yields (`make()(1)`,
+    /// `OPS[1](x)`): a call with no name, which the core reports as written.
+    fn value_call(&mut self, func: AstNode<'_>, type_args: Vec<String>, span: Span) {
+        // A closure written and called in place (`(|| { .. })()`) is the code around it:
+        // its body is walked where it stands, and the call names nothing else.
+        let mut written = func;
+        while written.kind_id() == kinds().parenthesized_expression
+            && let Some(inner) = written.named_child(0)
+        {
+            written = inner;
+        }
+        if written.kind_id() == kinds().closure_expression {
+            return;
+        }
+        let qualifier = self
+            .chain(func)
+            .filter(|chain| !chain.optional)
+            .and_then(|chain| {
+                (!chain.text.contains('#')
+                    || self
+                        .low
+                        .has_callable_binding(self.callable_idx, &chain.text)
+                    || self
+                        .resolve_local_chain_type(&chain.text, span, 0)
+                        .is_some())
+                .then_some(chain.text)
+            })
+            .unwrap_or_else(|| collapse_ws(func.text(self.src)));
+        self.push_call(CallSite::new(
+            "__call__".to_owned(),
+            Some(qualifier),
+            type_args,
+            Some(self.callable_idx),
+            span,
+        ));
+    }
+
+    /// The qualifier of an inherent method call on a value of the primitive type `prim`:
+    /// the path `core.<prim>`, or a local of that type where a variable named `core` is in
+    /// scope and would be read as the head of the path.
+    fn primitive_qualifier(&mut self, prim: &str, span: Span) -> String {
+        if self
+            .low
+            .has_non_fn_local_in_scope(self.callable_idx, "core", span)
+        {
+            let temp = self.temp_name();
+            let type_name = if prim == "Iterator" {
+                self.low
+                    .external_type_text(&["core".to_owned()], "Iterator")
+            } else {
+                prim.to_owned()
+            };
+            self.bind(
+                temp.clone(),
+                BindingSource::ExplicitType { type_name },
+                self.body_span,
+                span,
+            );
+            return temp;
+        }
+        self.low.note_external_root("core");
+        format!("core.{prim}")
+    }
+
     /// Guards inherent stdlib methods on primitives, `Option`, `Result`, and `NonNull` so they
     /// never dispatch to foreign-type trait impls in the workspace.
     fn std_inherent_method_qualifier(
@@ -6647,15 +8698,17 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                     .get("str")
                     .is_some_and(|methods| methods.contains(method))
             {
-                self.low.note_external_root("core");
-                return Some("core.str".to_owned());
+                return Some(self.primitive_qualifier("str", span));
             }
             if resolved_ty != "str" && is_primitive_inherent_method(&resolved_ty, method) {
-                self.low.note_external_root("core");
-                return Some(format!("core.{resolved_ty}"));
+                return Some(self.primitive_qualifier(&resolved_ty, span));
             }
         }
-        if matches!(resolved_ty.as_str(), "slice" | "slice_u8")
+        let slice_ty = resolved_ty
+            .strip_prefix("Box<")
+            .and_then(|inner| inner.strip_suffix('>'))
+            .unwrap_or(&resolved_ty);
+        if matches!(slice_ty, "slice" | "slice_u8")
             && matches!(
                 method,
                 "len"
@@ -6664,6 +8717,8 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                     | "last"
                     | "first_mut"
                     | "last_mut"
+                    | "get"
+                    | "get_mut"
                     | "split_at"
                     | "split_at_mut"
                     | "as_ptr"
@@ -6675,11 +8730,10 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 .low
                 .ctx
                 .owner_methods
-                .get(resolved_ty.as_str())
+                .get(slice_ty)
                 .is_some_and(|methods| methods.contains(method))
         {
-            self.low.note_external_root("core");
-            return Some("core.slice".to_owned());
+            return Some(self.primitive_qualifier("slice", span));
         }
         let base_ty = resolved_ty
             .split('<')
@@ -6691,12 +8745,10 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             .next()
             .unwrap_or(&resolved_ty);
         if base_ty == "Option" && !self.is_in_repo_type("Option") && is_std_option_method(method) {
-            self.low.note_external_root("core");
-            return Some("core.Option".to_owned());
+            return Some(self.primitive_qualifier("Option", span));
         }
         if base_ty == "Result" && !self.is_in_repo_type("Result") && is_std_result_method(method) {
-            self.low.note_external_root("core");
-            return Some("core.Result".to_owned());
+            return Some(self.primitive_qualifier("Result", span));
         }
         if base_ty == "NonNull" && !self.is_in_repo_type("NonNull") && is_std_nonnull_method(method)
         {
@@ -6937,8 +8989,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         if matches!(base_clean, "slice" | "slice_u8")
             || (base_clean == "Vec" && !self.is_in_repo_type("Vec"))
         {
-            self.low.note_external_root("core");
-            return Some("core.Iterator".to_owned());
+            return Some(self.primitive_qualifier("Iterator", span));
         }
         None
     }
@@ -6954,7 +9005,7 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         if inner.text(self.src).trim() == "Self" {
             return Some(self.self_type_root());
         }
-        let lowered = self.low.lower_type(inner, self.scope);
+        let lowered = self.lower_body_type(inner);
         let text = lowered.text;
         let base = text.split('<').next().unwrap_or(&text);
         if base.is_empty()
@@ -7202,11 +9253,20 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                         .get(&(Some(base_type.to_owned()), method.to_owned()))
                 {
                     cell.clone_into(&mut current);
+                } else if let Some(callable) = self.low.find_callable(Some(base_type), method) {
+                    current = callable.return_types.first().cloned()?;
                 } else {
-                    current = self
-                        .low
-                        .find_callable(Some(base_type), method)
-                        .and_then(|callable| callable.return_types.first().cloned())?;
+                    // A std method whose result the library fixes (`s.trim()` is a `str`).
+                    let unmarked = base_type.strip_suffix("#ext").unwrap_or(base_type);
+                    let short = unmarked.rsplit(['.', ':']).next().unwrap_or(unmarked);
+                    if self.is_in_repo_type(short) {
+                        return None;
+                    }
+                    current = match std_returns::external_member_return(true, short, method, 0)? {
+                        "Self" => short.to_owned(),
+                        "Option" | "Result" | "LockResult" | "Iterator" | "tuple" => return None,
+                        ret => ret.to_owned(),
+                    };
                 }
             } else {
                 let raw_field_ty = self
@@ -7290,8 +9350,98 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 } => None,
             };
         }
-        (self.low.ctx.local_types.contains(head) || self.low.ctx.owner_methods.contains_key(head))
-            .then(|| head.to_owned())
+        if self.low.ctx.local_types.contains(head) || self.low.ctx.owner_methods.contains_key(head)
+        {
+            return Some(head.to_owned());
+        }
+        // A std value the chain names by its type (`str` for a literal, `Path` for
+        // `Path::new(p)`).
+        ((is_primitive(head) && head != "pointer")
+            || matches!(head, "String" | "Path" | "PathBuf" | "OsStr" | "OsString"))
+        .then(|| head.to_owned())
+    }
+
+    /// Whether a called type-like `name` is a value rather than a type: a shadowed prelude
+    /// constructor, or a name spelled as a constant (`HOOK()`), a `static`/`const` fn pointer.
+    fn names_callable_value(&self, name: &str, span: Span) -> bool {
+        self.is_shadowed_prelude_ctor(name, span)
+            || (is_constant_name(name) && !self.low.ctx.local_types.contains(name))
+            // `const F: fn(i32) -> i32 = add;`: a one-letter constant this file declares.
+            || self.low.decls.is_fn_const(name)
+    }
+
+    /// The call target a fn item named as a value (`a::helper`, `local_helper`,
+    /// `Self::helper`) is called by, spelled as the call `value()` would be (`self__a.helper`
+    /// for `qualifier.callee`): what a local bound to it runs when called. `None` for any
+    /// other value (a local, a type, a constant, a field).
+    fn fn_item_value_target(&mut self, value: AstNode<'_>) -> Option<String> {
+        let site = self.fn_item_site(value)?;
+        Some(match site.qualifier {
+            Some(qualifier) => format!("{qualifier}.{}", site.callee),
+            None => site.callee,
+        })
+    }
+
+    /// The call site a call of the fn item `value` names would be: see
+    /// [`Self::fn_item_value_target`].
+    fn fn_item_site(&mut self, value: AstNode<'_>) -> Option<CallSite> {
+        let ks = kinds();
+        let span = self.span_of(value);
+        let kind = value.kind_id();
+        let before = self.low.hir.calls.len();
+        if kind == ks.identifier {
+            let name = value.text(self.src).to_owned();
+            if is_type_like(&name) || is_constant_name(&name) || self.is_local_value(&name, span) {
+                return None;
+            }
+            let names_fn = self.scope.nested_fns.contains_key(&name)
+                || self.low.ctx.local_fns.contains(&name)
+                || self.low.ctx.is_internal_alias(&name)
+                || self.low.mod_fn_callee(&[], &name).is_some();
+            if !names_fn {
+                return None;
+            }
+            self.bare_call(&name, Vec::new(), Vec::new(), span);
+        } else if kind == ks.scoped_identifier {
+            let segments = path_segments(value, self.src);
+            let last = segments.last()?;
+            if segments.len() < 2 || is_type_like(last) || is_constant_name(last) {
+                return None;
+            }
+            self.scoped_call(value, None, Vec::new(), Vec::new(), span);
+        } else {
+            return None;
+        }
+        let recorded = if self.low.hir.calls.len() == before.saturating_add(1) {
+            self.low.hir.calls.pop()
+        } else {
+            None
+        };
+        self.low.hir.calls.truncate(before);
+        recorded.filter(|site| !site.macro_invocation && !site.function_reference)
+    }
+
+    /// Records the functions a table (`[add, sub]`) or a struct field's initial value
+    /// (`Handler { run: add }`) holds.
+    fn note_held_fn_references(&mut self, node: AstNode<'_>) {
+        if node.kind_id() == kinds().array_expression {
+            let elems: Vec<AstNode<'_>> = node.named_children().collect();
+            for elem in elems {
+                self.note_fn_reference(elem);
+            }
+        } else if let Some(value) = node.child_by_field_id(field_ids().value) {
+            self.note_fn_reference(value);
+        } else {
+            // A shorthand field (`Handler { run }`) names a local, not a function.
+        }
+    }
+
+    /// Records the fn item the value expression `value` names (an array element, a struct
+    /// field's initial value) as a reference to it: named here, called elsewhere.
+    pub(crate) fn note_fn_reference(&mut self, value: AstNode<'_>) {
+        if let Some(site) = self.fn_item_site(value) {
+            self.push_call(site.with_function_reference(true));
+        }
     }
 
     /// Returns `true` when `name` is a non-function local (parameter or `let`) at `span`.
@@ -7548,7 +9698,10 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             Some(self.callable_idx),
             span,
         )
-        .with_callback_args(callbacks.to_vec());
+        .with_callback_args(callbacks.to_vec())
+        // The path names the trait: only its impl runs, never a same-named method of
+        // another trait the receiver implements (`fmt::Display::fmt` on a `Debug` type).
+        .with_via_trait(Some(last.clone()));
         call.arg_count = count_args(arg_list).and_then(|count| count.checked_sub(1));
         self.push_call(call);
         true
@@ -7675,6 +9828,12 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         };
         let expanded_parents = self.expand_local_use_parents(raw_parents, span);
         let parents = expanded_parents.as_slice();
+        if self.remap.is_some()
+            && parents.first().map(String::as_str) == Some("crate")
+            && parents.get(1).map(String::as_str) == Some("__private")
+        {
+            return;
+        }
         let is_module_prelude_fn = matches!(name.as_str(), "Ok" | "Err" | "Some")
             && !parents.is_empty()
             && parents.iter().all(|seg| !is_type_like(seg))
@@ -7685,12 +9844,20 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         if self.try_slice_ufcs_call(func, name, args, &type_args, &callbacks, span) {
             return;
         }
+        let mut via_trait = None;
         let qualifier = if let Some(qual) = self.qualified_assoc_qualifier(func, parents) {
             qual
-        } else if let Some((ty_node, _trait_node)) = ufcs_type_and_trait(func)
+        } else if let Some((ty_node, trait_node)) = ufcs_type_and_trait(func)
             && let Some(qual) = self.ufcs_concrete_qualifier(ty_node, span)
         {
+            // `<Page as Render>::render(p)` runs `Render`'s impl for `Page`, never an
+            // inherent `Page::render`.
+            via_trait = ufcs_trait_name(trait_node, self.src);
             qual
+        } else if let [only_parent] = raw_parents
+            && let Some(qualified) = self.block_type_at(only_parent, span)
+        {
+            qualified
         } else {
             match self.low.resolve_root(parents) {
                 PathRoot::Internal(Some(ty)) => {
@@ -7772,7 +9939,8 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
                 span,
             )
             .with_path_qualifier(is_path)
-            .with_callback_args(callbacks),
+            .with_callback_args(callbacks)
+            .with_via_trait(via_trait),
         );
     }
 
@@ -7790,6 +9958,42 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             self.push_call(
                 CallSite::new(qualified, None, type_args, Some(self.callable_idx), span)
                     .with_callback_args(callbacks),
+            );
+            return;
+        }
+        if let Some(c_sym) = self.low.ctx.extern_c_symbol_in_mod_path(parents, name) {
+            self.push_call(
+                CallSite::new(
+                    c_sym.to_owned(),
+                    None,
+                    type_args,
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_callback_args(callbacks),
+            );
+            return;
+        }
+        // RUST-1: `super::helper()` / `self::helper()` inside an inline module that stays in
+        // this file names an unqualified item of the module it lands in, never the current
+        // module's same-named (qualified) one that a bare call would pick.
+        let supers = parents.iter().filter(|seg| *seg == "super").count();
+        if !parents.is_empty()
+            && parents
+                .iter()
+                .all(|seg| matches!(seg.as_str(), "self" | "super"))
+            && supers > 0
+            && supers <= self.low.mod_path.len()
+        {
+            self.push_call(
+                CallSite::new(
+                    name.to_owned(),
+                    None,
+                    type_args,
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_callback_args(callbacks),
             );
             return;
         }
@@ -8021,9 +10225,51 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
     ) -> String {
         self.low.note_external_root(&root);
         if is_std_root(&root) {
+            // `std::sync::OnceLock::new()`, `std::fs::read_to_string(..)`: the module (and
+            // type) the path names, so its boundary is `ext::std::sync.OnceLock.new` rather
+            // than the crate root's `ext::std.new`, which every such call would share.
+            if let [_, module @ .., last] = parents
+                && !module.is_empty()
+                && module.iter().all(|seg| !is_type_like(seg))
+            {
+                let module_path = format!("{root}::{}", module.join("::"));
+                return if is_type_like(last) {
+                    self.low.module_call_callee(&module_path, last, span)
+                } else {
+                    self.low
+                        .external_module_qualifier(&format!("{module_path}::{last}"))
+                };
+            }
+            if let [_, last] = parents
+                && !is_type_like(last)
+            {
+                return self
+                    .low
+                    .external_module_qualifier(&format!("{root}::{last}"));
+            }
             return root;
         }
         let expanded = self.low.ctx.expand_external(parents);
+        // `use std::fs; fs::read(..)`: the imported std module, spelled in full so the
+        // boundary is `ext::std::fs.read`.
+        if parents.len() == 1
+            && expanded.len() >= 2
+            && expanded.first().is_some_and(|head| is_std_root(head))
+            && expanded.iter().all(|seg| !is_type_like(seg))
+        {
+            return self.low.external_module_qualifier(&expanded.join("::"));
+        }
+        // RUST3-5: `use std::fs; fs::File::open(..)`: a type of the imported std module,
+        // named as the fully spelled path is (`ext::std::fs.File.open`).
+        if parents.len() >= 2
+            && expanded.first().is_some_and(|head| is_std_root(head))
+            && let Some((ty, module)) = expanded.split_last()
+            && is_type_like(ty)
+            && module.len() >= 2
+            && module.iter().all(|seg| !is_type_like(seg))
+        {
+            return self.low.module_call_callee(&module.join("::"), ty, span);
+        }
         if expanded.len() >= 2 && !expanded.first().is_some_and(|first| is_std_root(first)) {
             if expanded.iter().all(|seg| !is_type_like(seg)) {
                 return self.low.external_module_qualifier(&expanded.join("::"));
@@ -8040,34 +10286,60 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         parents.join("::")
     }
 
+    /// Whether `name` at `span` is bound by a block-local `use` to a non-type workspace fn.
+    fn is_local_fn_use(&self, name: &str, span: Span) -> bool {
+        self.local_uses
+            .iter()
+            .rev()
+            .find(|(alias, _, scope)| {
+                alias == name
+                    && scope.start_byte <= span.start_byte
+                    && span.end_byte <= scope.end_byte
+            })
+            .is_some_and(|(_, segs, _)| {
+                segs.last().is_some_and(|last| !is_type_like(last))
+                    && !segs.first().is_some_and(|root| is_std_root(root))
+            })
+    }
+
     /// Collects function-reference arguments (`map(helper)`, `map(Self::helper)`).
     fn callback_args(&mut self, args: AstNode<'_>) -> Vec<String> {
         let ks = kinds();
-        let mut out = Vec::new();
+        let out = Vec::new();
         for_each_named_child(args, |arg| {
             let arg_kind = arg.kind_id();
             if arg_kind == ks.identifier {
                 let name = arg.text(self.src);
+                let span = self.span_of(arg);
                 let real = self.low.ctx.internal_real_name(name).unwrap_or(name);
-                if self.low.ctx.local_fns.contains(name) && !self.pattern_names.contains(name) {
-                    // `service_fn(hello)` names this file's `hello`: a call the core
-                    // resolves file first, where a callback name matches every `hello`
-                    // of the directory (each `examples/*.rs` is a crate of its own).
-                    let span = self.span_of(arg);
+                let is_fn_ref = !self.pattern_names.contains(name)
+                    && !self.is_local_value(name, span)
+                    && (self.low.ctx.local_fns.contains(name)
+                        || self.low.ctx.local_fns.contains(real)
+                        || (self.low.ctx.is_internal_alias(name) && !is_type_like(real))
+                        || self.is_local_fn_use(name, span));
+                if is_fn_ref {
+                    // Emit a `function_reference` call site at `arg`'s span so both local and
+                    // imported bare callbacks resolve through imports and feed `call_signature`.
+                    let before = self.low.hir.calls.len();
                     self.bare_call(name, Vec::new(), Vec::new(), span);
-                } else if self.low.ctx.local_fns.contains(real)
-                    || self.low.ctx.is_internal_alias(name) && !is_type_like(real)
-                {
-                    out.push(real.to_owned());
-                } else {
-                    // A value (closure, parameter) or an unknown name: no static target.
+                    self.mark_fn_references(before);
                 }
             } else if arg_kind == ks.scoped_identifier {
                 let segments = path_segments(arg, self.src);
-                if let Some(last) = segments.last()
+                if let Some((last, parents)) = segments.split_last()
                     && !is_type_like(last)
                 {
+                    let before = self.low.hir.calls.len();
                     self.scoped_call(arg, None, Vec::new(), Vec::new(), self.span_of(arg));
+                    // A workspace function is named here and called by the callee; a
+                    // library one stays the boundary it is.
+                    if matches!(
+                        self.low.ctx.resolve_path(parents),
+                        PathRoot::Internal(_) | PathRoot::SelfType
+                    ) {
+                        self.mark_fn_references(before);
+                    }
                 }
             } else {
                 // Other argument expressions are not function references.
@@ -8076,66 +10348,32 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         out
     }
 
-    /// Lowers a macro invocation into a `name!` call site.
-    /// Lowers a type expression written inside a re-parsed macro (e.g. `RefCell<Vec<Foo>>`)
-    /// into a [`Ty`] with recursive `#elem` tracking.
-    fn lower_synthetic_type_text(&self, raw: &str) -> Ty {
-        let trimmed = raw
-            .trim()
-            .trim_start_matches('&')
-            .trim_start_matches("mut ")
-            .trim();
-        let (head, arg_str) =
-            trimmed
-                .find('<')
-                .filter(|_| trimmed.ends_with('>'))
-                .map_or((trimmed, None), |open| {
-                    (
-                        trimmed.get(..open).unwrap_or(trimmed).trim(),
-                        trimmed.get(open.saturating_add(1)..trimmed.len().saturating_sub(1)),
-                    )
-                });
-        let base = head.rsplit("::").next().unwrap_or(head).trim();
-        let real = self
-            .low
-            .ctx
-            .internal_real_name(base)
-            .unwrap_or(base)
-            .to_owned();
-        let elem = arg_str.and_then(|args| {
-            let first = split_top_level(args, ',')
-                .into_iter()
-                .map(|(_, seg)| seg.trim())
-                .find(|seg| !seg.is_empty() && !seg.starts_with('\''))?;
-            let inner = self.lower_synthetic_type_text(first);
-            (!inner.text.is_empty()).then(|| Box::new(inner))
-        });
-        Ty {
-            text: real,
-            elem,
-            map_key: None,
-            tuple_elems: Vec::new(),
-            err: None,
-            refs: Vec::new(),
-            bounds: Vec::new(),
+    /// Marks the call sites recorded since `before` as references to the functions they
+    /// name (`map(helper)`), not calls of them.
+    fn mark_fn_references(&mut self, before: usize) {
+        for site in self.low.hir.calls.iter_mut().skip(before) {
+            if !site.macro_invocation {
+                site.function_reference = true;
+            }
         }
     }
 
     /// Parses a function-local `thread_local! { static KEY: Ty = expr; }` block so `KEY` is
     /// typed in the enclosing function body and `KEY.with(|v| ...)` binds `v` to `&Ty`.
     fn walk_thread_local_macro(&mut self, tokens: AstNode<'_>, macro_span: Span) {
-        let raw = tokens.text(self.src);
-        let inner = raw.strip_prefix('{').map_or_else(
-            || {
-                raw.strip_prefix('(')
-                    .map_or(raw, |rest| rest.strip_suffix(')').unwrap_or(raw))
-            },
-            |rest| rest.strip_suffix('}').unwrap_or(raw),
-        );
-        if inner.trim().is_empty() {
+        if self
+            .low
+            .hir
+            .callables
+            .get(self.callable_idx)
+            .is_some_and(|callable| callable.is_initializer)
+        {
+            // Module-level `thread_local!` statics are already emitted by `macro_static_item`.
             return;
         }
-        let synthetic = format!("fn __tl() {{\n{inner}\n}}");
+        let Some(synthetic) = infer::wrap_thread_local_mod(tokens.text(self.src)) else {
+            return;
+        };
         let ks = kinds();
         let fs = field_ids();
         let body_span = self.body_span;
@@ -8145,16 +10383,17 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
             if root.has_error() {
                 return;
             }
-            let Some(block) = find_kind(root, ks.block) else {
+            let Some(mod_body) = find_kind(root, ks.declaration_list) else {
                 return;
             };
-            for_each_named_child(block, |child| {
+            for_each_named_child(mod_body, |child| {
                 if child.kind_id() == ks.static_item
                     && let (Some(name_node), Some(ty_node)) = two_fields(child, fs.name, fs.type_kw)
                 {
                     let key_name = name_node.text(&synthetic).to_owned();
                     let ty_text = ty_node.text(&synthetic).trim();
-                    let ty = self.lower_synthetic_type_text(ty_text);
+                    let ty =
+                        lower_synthetic_type_text(&self.low.ctx, &self.low.block_scopes, ty_text);
                     self.low.push_typed_binding(
                         &key_name,
                         &ty,
@@ -8203,60 +10442,125 @@ impl<'src, 'scope> BodyWalker<'_, 'src, '_, 'scope> {
         let Some((name, parents)) = segments.split_last() else {
             return;
         };
+        let span = self.span_of(node);
         if let Some(tokens) = tokens_opt {
             if name == "thread_local" {
-                self.walk_thread_local_macro(tokens, self.span_of(node));
+                self.walk_thread_local_macro(tokens, span);
             }
             self.macro_args(tokens, name);
         }
         if parents.is_empty() {
-            if self.low.ctx.local_macros.contains(name) || self.low.ctx.is_internal_alias(name) {
-                if self.low.macros.contains(name) {
-                    self.push_call(
-                        CallSite::new(
-                            name.clone(),
-                            None,
-                            Vec::new(),
-                            Some(self.callable_idx),
-                            self.span_of(node),
-                        )
-                        .with_macro_invocation(true),
-                    );
-                }
-                return;
-            }
-            let call = match self.low.ctx.external_real_name(name) {
-                Some(real) => CallSite::new(
-                    format!("{real}!"),
-                    Some(name.clone()),
+            self.bare_macro_call(name, span);
+            return;
+        }
+        let expanded_parents = self.expand_local_use_parents(parents, span);
+        let resolved_parents = expanded_parents.as_slice();
+        if self.remap.is_some()
+            && resolved_parents.first().map(String::as_str) == Some("crate")
+            && resolved_parents.get(1).map(String::as_str) == Some("__private")
+        {
+            return;
+        }
+        if let PathRoot::External(root) = self.low.resolve_root(resolved_parents) {
+            let full = self.low.ctx.expand_external(resolved_parents);
+            let qual_root = full
+                .first()
+                .filter(|head| is_std_root(head))
+                .cloned()
+                .unwrap_or(root);
+            self.low.note_external_root(&qual_root);
+            self.push_call(
+                CallSite::new(
+                    format!("{name}!"),
+                    Some(qual_root),
                     Vec::new(),
                     Some(self.callable_idx),
-                    self.span_of(node),
+                    span,
                 )
                 .with_macro_invocation(true),
-                // Bound by core only to a `macro_rules!` callable, never to a fn of the name.
-                None => CallSite::new(
-                    name.clone(),
+            );
+        } else {
+            self.internal_path_macro_call(resolved_parents, name, node);
+        }
+    }
+
+    /// Lowers a bare (unqualified) macro invocation, preserving local/imported macro namespace
+    /// separation and normalizing imported std macros (`use std::env; env!`).
+    fn bare_macro_call(&mut self, name: &str, span: Span) {
+        if self.low.macros.contains(name) || self.low.ctx.local_macros.contains(name) {
+            self.push_call(
+                CallSite::new(
+                    name.to_owned(),
+                    None,
+                    Vec::new(),
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_macro_invocation(true),
+            );
+            return;
+        }
+        let local_use_target = self
+            .local_uses
+            .iter()
+            .rev()
+            .find(|(alias, _, scope)| {
+                alias == name
+                    && scope.start_byte <= span.start_byte
+                    && span.end_byte <= scope.end_byte
+            })
+            .map(|(_, segs, _)| segs);
+        let std_macro = local_use_target
+            .or_else(|| self.low.ctx.external.get(name))
+            .and_then(|expanded| {
+                let root = expanded.first().filter(|head| is_std_root(head))?;
+                let real = expanded.last().map_or(name, String::as_str);
+                Some((root.clone(), real.to_owned()))
+            });
+        if let Some((root, real)) = std_macro {
+            self.low.note_external_root(&root);
+            self.push_call(
+                CallSite::new(
+                    format!("{real}!"),
+                    Some(root),
+                    Vec::new(),
+                    Some(self.callable_idx),
+                    span,
+                )
+                .with_macro_invocation(true),
+            );
+            return;
+        }
+        self.push_call(
+            CallSite::new(
+                name.to_owned(),
+                None,
+                Vec::new(),
+                Some(self.callable_idx),
+                span,
+            )
+            .with_macro_invocation(true),
+        );
+    }
+
+    /// RUST-13: `crate::exported!()` names a `#[macro_export]` macro of this crate, which
+    /// lives at the crate root whatever file declares it; the core binds a path-scoped macro
+    /// invocation to a `macro_rules!` callable of the crate's module tree. Other internal
+    /// module paths name no macro the core can bind.
+    fn internal_path_macro_call(&mut self, parents: &[String], name: &str, node: AstNode<'_>) {
+        if parents
+            .first()
+            .is_some_and(|root| matches!(root.as_str(), "crate" | "$crate" | "self" | "super"))
+        {
+            self.push_call(
+                CallSite::new(
+                    name.to_owned(),
                     None,
                     Vec::new(),
                     Some(self.callable_idx),
                     self.span_of(node),
                 )
-                .with_macro_invocation(true),
-            };
-            self.push_call(call);
-            return;
-        }
-        if let PathRoot::External(root) = self.low.resolve_root(parents) {
-            self.low.note_external_root(&root);
-            self.push_call(
-                CallSite::new(
-                    format!("{name}!"),
-                    Some(root),
-                    Vec::new(),
-                    Some(self.callable_idx),
-                    self.span_of(node),
-                )
+                .with_path_qualifier(true)
                 .with_macro_invocation(true),
             );
         }
@@ -8471,7 +10775,8 @@ fn count_args(args: AstNode<'_>) -> Option<u32> {
 }
 
 /// Returns the first node of `target_kind` in a pre-order walk of `root` using a single `TreeCursor`.
-fn find_kind(root: AstNode<'_>, target_kind: u16) -> Option<AstNode<'_>> {
+/// Returns the first descendant (or self) whose `kind_id` matches `target_kind`.
+pub(crate) fn find_kind(root: AstNode<'_>, target_kind: u16) -> Option<AstNode<'_>> {
     let mut cursor = root.walk();
     loop {
         let raw = cursor.node();
@@ -8575,6 +10880,84 @@ fn ufcs_type_and_trait(func: AstNode<'_>) -> Option<(AstNode<'_>, AstNode<'_>)> 
     let ty_node = qual.child_by_field_id(field_ids().type_kw)?;
     let trait_node = qual.child_by_field_id(field_ids().alias)?;
     Some((ty_node, trait_node))
+}
+
+/// The operator trait method an overloadable Rust operator calls (`+` -> `add`, `+=` ->
+/// `add_assign`, `==` -> `eq`, `<` -> `lt`, `[]` -> `index`, unary `-` -> `neg`).
+fn operator_method(op: &str, unary: bool) -> Option<&'static str> {
+    Some(match (op, unary) {
+        ("-", true) => "neg",
+        ("!", true) => "not",
+        ("+", false) => "add",
+        ("-", false) => "sub",
+        ("*", false) => "mul",
+        ("/", false) => "div",
+        ("%", false) => "rem",
+        ("&", false) => "bitand",
+        ("|", false) => "bitor",
+        ("^", false) => "bitxor",
+        ("<<", false) => "shl",
+        (">>", false) => "shr",
+        ("+=", false) => "add_assign",
+        ("-=", false) => "sub_assign",
+        ("*=", false) => "mul_assign",
+        ("/=", false) => "div_assign",
+        ("%=", false) => "rem_assign",
+        ("&=", false) => "bitand_assign",
+        ("|=", false) => "bitor_assign",
+        ("^=", false) => "bitxor_assign",
+        ("<<=", false) => "shl_assign",
+        (">>=", false) => "shr_assign",
+        ("==", false) => "eq",
+        ("!=", false) => "ne",
+        ("<", false) => "lt",
+        ("<=", false) => "le",
+        (">", false) => "gt",
+        (">=", false) => "ge",
+        ("[]", false) => "index",
+        _ => return None,
+    })
+}
+
+/// Whether `text` names a std type whose operators are std's own (`String + &str`,
+/// `vec[i]`, `map[&k]`), so no workspace operator impl can run.
+fn is_std_operand_type(text: &str) -> bool {
+    let head = text.split(['<', '#']).next().unwrap_or(text);
+    let base = head.rsplit(['.', ':']).next().unwrap_or(head);
+    matches!(
+        base,
+        "str"
+            | "String"
+            | "Vec"
+            | "VecDeque"
+            | "HashMap"
+            | "BTreeMap"
+            | "HashSet"
+            | "BTreeSet"
+            | "FxHashMap"
+            | "FxHashSet"
+            | "slice"
+            | "slice_u8"
+            | "bool"
+            | "Option"
+            | "Result"
+            | "Duration"
+            | "Instant"
+            | "Path"
+            | "PathBuf"
+            | "OsStr"
+            | "OsString"
+            | "tuple"
+    )
+}
+
+/// The trait name a UFCS path names (`Render` in `<Page as Render>`, `Display` in
+/// `<T as fmt::Display>`, `From` in `<T as From<u8>>`), without path or generic arguments.
+fn ufcs_trait_name(trait_node: AstNode<'_>, src: &str) -> Option<String> {
+    let text = trait_node.text(src);
+    let base = text.split('<').next().unwrap_or(text);
+    let name = base.rsplit("::").next().unwrap_or(base).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Returns `true` for standard `core::iter::Iterator` combinators and consumers.
@@ -9562,5 +11945,151 @@ fn single_payload_variant(pat: AstNode<'_>, name: &str, src: &str) -> Option<Str
             path_segments(type_node, src).last().cloned()
         }
         _ => None,
+    }
+}
+
+/// Whether `block` directly declares any `struct`, `enum`, `union`, `type`, or `trait` item.
+fn has_block_type_decls(block: AstNode<'_>) -> bool {
+    let ks = kinds();
+    block.named_children().any(|child| {
+        let kind = child.kind_id();
+        kind == ks.struct_item
+            || kind == ks.enum_item
+            || kind == ks.union_item
+            || kind == ks.type_item
+            || kind == ks.trait_item
+    })
+}
+
+/// Lowers a type expression written inside a re-parsed macro or `thread_local!` item
+/// (e.g. `RefCell<Option<Memo>>`) into a [`Ty`] with recursive `#elem` tracking.
+pub(crate) fn lower_synthetic_type_text(
+    ctx: &FileCtx,
+    block_scopes: &[(Span, BTreeMap<String, String>)],
+    raw: &str,
+) -> Ty {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim();
+    let (head, arg_str) =
+        trimmed
+            .find('<')
+            .filter(|_| trimmed.ends_with('>'))
+            .map_or((trimmed, None), |open| {
+                (
+                    trimmed.get(..open).unwrap_or(trimmed).trim(),
+                    trimmed.get(open.saturating_add(1)..trimmed.len().saturating_sub(1)),
+                )
+            });
+    let base = head.rsplit("::").next().unwrap_or(head).trim();
+    let real = block_scopes
+        .iter()
+        .rev()
+        .find_map(|(_, map)| map.get(base).cloned())
+        .unwrap_or_else(|| ctx.internal_real_name(base).unwrap_or(base).to_owned());
+    let elem = arg_str.and_then(|args| {
+        let first = split_top_level(args, ',')
+            .into_iter()
+            .map(|(_, seg)| seg.trim())
+            .find(|seg| !seg.is_empty() && !seg.starts_with('\''))?;
+        let inner = lower_synthetic_type_text(ctx, block_scopes, first);
+        (!inner.text.is_empty()).then(|| Box::new(inner))
+    });
+    Ty {
+        text: real,
+        elem,
+        map_key: None,
+        tuple_elems: Vec::new(),
+        err: None,
+        refs: Vec::new(),
+        bounds: Vec::new(),
+    }
+}
+
+/// Collects explicit `return expr;` values inside `node` without descending into nested
+/// closures or function items.
+fn collect_closure_return_exprs<'tree>(node: AstNode<'tree>, out: &mut Vec<AstNode<'tree>>) {
+    let ks = kinds();
+    let kind = node.kind_id();
+    if kind == infer::return_expression_kind() {
+        if let Some(expr) = node.named_child(0) {
+            out.push(expr);
+        }
+        return;
+    }
+    if kind == ks.closure_expression || kind == ks.function_item {
+        return;
+    }
+    for child in node.named_children() {
+        collect_closure_return_exprs(child, out);
+    }
+}
+
+/// Formats a lowered [`Ty`] for [`CallSite::arg_types`] / `lambda_result_binding`.
+fn format_ty_for_arg(ty: &Ty) -> String {
+    if let Some(elem) = ty.elem.as_deref()
+        && !elem.text.is_empty()
+        && elem.text != "#unknown"
+        && !ty.text.contains('<')
+    {
+        if let Some(key) = ty.map_key.as_deref()
+            && !key.text.is_empty()
+            && key.text != "#unknown"
+        {
+            return format!(
+                "{}<{}, {}>",
+                ty.text,
+                format_ty_for_arg(key),
+                format_ty_for_arg(elem)
+            );
+        }
+        return format!("{}<{}>", ty.text, format_ty_for_arg(elem));
+    }
+    ty.text.clone()
+}
+
+/// Formats an inferred [`std_sigs::RTy`] for [`CallSite::arg_types`] / `lambda_result_binding`.
+fn format_rty_for_arg(ty: &std_sigs::RTy) -> Option<String> {
+    match ty {
+        std_sigs::RTy::Ws(ws) => {
+            if ws.ty.text.is_empty() || ws.ty.text.starts_with('%') || ws.ty.text == "#unknown" {
+                return None;
+            }
+            if ws.args.is_empty() {
+                Some(ws.ty.text.clone())
+            } else {
+                let args: Vec<String> = ws
+                    .args
+                    .iter()
+                    .map(|arg| format_rty_for_arg(arg).unwrap_or_else(|| "?".to_owned()))
+                    .collect();
+                Some(format!("{}<{}>", ws.ty.text, args.join(", ")))
+            }
+        }
+        std_sigs::RTy::Std(head, args) => {
+            if args.is_empty() {
+                Some((*head).to_owned())
+            } else {
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|arg| format_rty_for_arg(arg).unwrap_or_else(|| "?".to_owned()))
+                    .collect();
+                Some(format!("{head}<{}>", rendered.join(", ")))
+            }
+        }
+        std_sigs::RTy::Tuple(elems) => {
+            let rendered: Vec<String> = elems
+                .iter()
+                .map(|elem| format_rty_for_arg(elem).unwrap_or_else(|| "?".to_owned()))
+                .collect();
+            Some(format!("({})", rendered.join(", ")))
+        }
+        std_sigs::RTy::Unknown
+        | std_sigs::RTy::Never
+        | std_sigs::RTy::Unit
+        | std_sigs::RTy::Func(_)
+        | std_sigs::RTy::Later(_) => None,
     }
 }

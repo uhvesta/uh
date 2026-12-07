@@ -187,8 +187,11 @@ pub struct SkeletonCallableRow {
     pub owner_type_str: u32,
     /// String pool ID for `implements` (`NO_STR` if `None`).
     pub implements_str: u32,
+    /// String pool ID for `c_abi_export` (`NO_STR` if `None`).
+    pub c_abi_export_str: u32,
     /// Packed flags (`CallableKind`, `Visibility`, `is_test`, `is_property`, `is_static`,
-    /// `consumes_self`, `is_variadic`, `is_final`, `is_virtual`, `has_body`, `is_overload_signature`).
+    /// `consumes_self`, `is_variadic`, `is_final`, `is_virtual`, `has_body`,
+    /// `is_overload_signature`, `is_initializer`, `owner_is_ref`, `is_c_exported`).
     pub flags: u32,
     /// Number of trailing optional parameters.
     pub optional_params: u32,
@@ -208,6 +211,8 @@ pub struct SkeletonCallableRow {
     pub start_byte: u32,
     /// 0-based exclusive end byte.
     pub end_byte: u32,
+    /// Line of the definition superseding this callable (`0` if `None`).
+    pub superseded_at: u32,
 }
 
 // SAFETY: `SkeletonCallableRow` is `#[repr(C)]`, contains only `u32` fields (no padding), alignment 4 <= 8.
@@ -227,7 +232,7 @@ pub struct SkeletonImportRow {
     pub alias_str: u32,
     /// String pool ID for primary `import_resolution` (`NO_STR` if `None`).
     pub resolution_str: u32,
-    /// Bit 0 = `is_glob`, bit 1 = `is_reexport`.
+    /// Bit 0 = `is_glob`, bit 1 = `is_private`, bit 2 = `yields_to_package`.
     pub flags: u32,
     /// 1-based start line.
     pub start_line: u32,
@@ -330,7 +335,8 @@ pub struct ResExtRow {
     pub target_str: u32,
     /// 1-based call-site line number.
     pub line: u32,
-    /// Packed enum tags: byte 0 = `ExternalKind`, byte 1 = `Option<PossibleReason>`, bytes 2..4 = 0.
+    /// Packed enum tags: byte 0 = `ExternalKind`, byte 1 = `Option<PossibleReason>`, byte 2 =
+    /// `DispatchKind`, byte 3 = 0.
     pub tags: u32,
 }
 
@@ -438,8 +444,9 @@ pub struct SymtabFileRow {
     pub exports_start: u32,
     /// Number of `default_export_members`.
     pub exports_len: u32,
-    /// Reserved (0).
-    pub reserved: u32,
+    /// Index into the `SymtabRangeRow` list of the file's `glob_exports` names (`NO_STR` if
+    /// `None`).
+    pub glob_exports_range: u32,
 }
 
 // SAFETY: `SymtabFileRow` is `#[repr(C)]`, contains only `u32` fields (no padding), alignment 4 <= 8.
@@ -455,7 +462,7 @@ pub struct SymtabImportRow {
     pub symbol_str: u32,
     /// String pool ID for `alias` (`NO_STR` if `None`).
     pub alias_str: u32,
-    /// Bit 0 = `is_glob`, bit 1 = `is_private`.
+    /// Bit 0 = `is_glob`, bit 1 = `is_private`, bit 2 = `yields_to_package`.
     pub flags: u32,
     /// 1-based start line.
     pub start_line: u32,
@@ -476,7 +483,7 @@ unsafe impl Pod for SymtabImportRow {}
 pub struct SymtabModDeclRow {
     /// String pool ID for `name`.
     pub name_str: u32,
-    /// Bit 0 = `inline`, bit 1 = `macro_use`.
+    /// Bit 0 = `inline`, bit 1 = `macro_use`, bit 2 = `cfg_test`.
     pub flags: u32,
     /// 1-based start line.
     pub start_line: u32,
@@ -486,6 +493,8 @@ pub struct SymtabModDeclRow {
     pub start_byte: u32,
     /// 0-based exclusive end byte.
     pub end_byte: u32,
+    /// String pool ID for `include_proto` (`NO_STR` if `None`).
+    pub include_proto_str: u32,
 }
 
 // SAFETY: `SymtabModDeclRow` is `#[repr(C)]`, contains only `u32` fields (no padding), alignment 4 <= 8.
@@ -520,9 +529,12 @@ pub struct SymtabCallableRow {
     pub owner_type_str: u32,
     /// String pool ID for `implements` (`NO_STR` if `None`).
     pub implements_str: u32,
+    /// String pool ID for `c_abi_export` (`NO_STR` if `None`).
+    pub c_abi_export_str: u32,
     /// Packed flags: bits 0..2 = `CallableKind`, 2..4 = `Visibility`, 4..6 = `is_virtual`,
     /// bits 8..16 = booleans (`is_test`, `is_property`, `is_static`, `consumes_self`,
-    /// `is_variadic`, `is_final`, `has_body`, `is_declaration`).
+    /// `is_variadic`, `is_final`, `has_body`, `is_declaration`), bit 16 = `is_initializer`,
+    /// bit 17 = `owner_is_ref`, bit 18 = `is_c_exported`.
     pub flags: u32,
     /// Number of trailing optional parameters.
     pub optional_params: u32,
@@ -558,6 +570,8 @@ pub struct SymtabCallableRow {
     pub owner_short_start: u32,
     /// End offset of `owner_short_range`.
     pub owner_short_end: u32,
+    /// Line of the definition superseding this callable (`0` if `None`).
+    pub superseded_at: u32,
 }
 
 // SAFETY: `SymtabCallableRow` is `#[repr(C)]`, contains only `u32` fields (no padding), alignment 4 <= 8.

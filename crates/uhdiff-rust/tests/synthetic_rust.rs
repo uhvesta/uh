@@ -5,10 +5,14 @@
     reason = "standalone per-language integration test crate"
 )]
 
+use uhdiff_hir::edge::Confidence;
 use uhdiff_hir::language::Registry;
 use uhdiff_report::Dag;
 use uhdiff_rust::RustAdapter;
-use uhdiff_test_harness::{assert_edge, assert_no_certain_edge};
+use uhdiff_test_harness::{
+    assert_edge, assert_edge_confidence, assert_external_edge, assert_no_certain_edge,
+    assert_no_edge_any_confidence, assert_unresolved_call,
+};
 
 fn registry() -> Registry {
     let mut reg = Registry::new();
@@ -2927,14 +2931,11 @@ fn macro_static_template_and_cross_crate_deref_and_dyn_ext() {
         "app/src/lib.rs::read_global",
         "app/src/lib.rs::Inner.touch",
     );
+    // `std::fs::read_to_string` is typed (`Result`) by the stdlib table, so the call reaches
+    // the workspace impl of the trait for `Result` directly.
     assert_edge(
         &dag,
         "app/src/lib.rs::read_global",
-        "holder/src/lib.rs::ResExt.attach_note",
-    );
-    assert_edge(
-        &dag,
-        "holder/src/lib.rs::ResExt.attach_note",
         "holder/src/lib.rs::Result.attach_note",
     );
     assert_edge(
@@ -3909,13 +3910,13 @@ fn impl_trait_for_module_qualified_same_name_struct() {
     );
     assert_edge(
         &dag,
-        "src/channel.rs::crate::quota::Limiter.release_one",
+        "src/channel.rs::quota.Limiter.release_one",
         "src/quota.rs::Counter.release",
     );
     assert_edge(
         &dag,
         "src/quota.rs::reset",
-        "src/channel.rs::crate::quota::Limiter.release_one",
+        "src/channel.rs::quota.Limiter.release_one",
     );
 }
 
@@ -4179,4 +4180,2854 @@ fn rust_iter24_src_target_mod_in_scope_traits_smart_ptrs_and_combinators() {
         "app_crate/src/lib.rs::Holder.run",
         "core_crate/src/lib.rs::OwnedKey.push_seg",
     );
+}
+
+/// A registry with the languages the cross-language fallback tests mix.
+fn polyglot_registry() -> Registry {
+    let mut reg = registry();
+    reg.register(uhdiff_cpp::CppAdapter::default());
+    reg.register(uhdiff_go::GoAdapter::default());
+    reg.register(uhdiff_python::PythonAdapter::default());
+    reg.register(uhdiff_ts::TsAdapter::default());
+    reg
+}
+
+/// RUST-15 / RES-5: a name an external glob brings into scope (`use rayon::*; join(..)`) is
+/// the glob's, never a same-named workspace function no import names, in Rust or in Python.
+#[test]
+fn rust_external_glob_outranks_name_only_fallbacks() {
+    let dag = uhdiff_test_harness::build_calls_dag(
+        "rust_external_glob_outranks_name_only_fallbacks",
+        &polyglot_registry(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"g\"\nversion = \"0.1.0\"\n\n[dependencies]\nrayon = \"1\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod util;\nuse rayon::*;\npub fn par() -> (i32, i32) { join(|| 1, || 2) }\n",
+            ),
+            (
+                "src/util.rs",
+                "pub fn join(a: fn() -> i32, b: fn() -> i32) -> (i32, i32) { (a(), b()) }\n",
+            ),
+            ("scripts/tool.py", "def join(a, b):\n    return a\n"),
+        ],
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::par", "src/util.rs::join");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::par", "scripts/tool.py::join");
+    assert_external_edge(&dag, "src/lib.rs::par", "rayon");
+}
+
+/// RES-5 / XL-4: the workspace-unique bare-call fallback stays in the caller's language; a
+/// TS, Go or Python function is never reached by a bare Rust or C++ call, while the C ABI
+/// bridge (Rust calling a C definition, C calling a Rust export) still links, possibly.
+#[test]
+fn rust_global_unique_fallback_stays_in_language_except_c_abi() {
+    let dag = uhdiff_test_harness::build_calls_dag(
+        "rust_global_unique_fallback_stays_in_language_except_c_abi",
+        &polyglot_registry(),
+        &[
+            (
+                "rs/Cargo.toml",
+                "[package]\nname = \"rs\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "rs/src/lib.rs",
+                "extern \"C\" {\n    fn c_add(a: i32, b: i32) -> i32;\n}\n\
+                 #[no_mangle]\npub extern \"C\" fn rs_helper(a: i32) -> i32 {\n    unsafe { c_add(a, 2) }\n}\n\
+                 pub fn uses_others() {\n    helper_only_ts();\n    go_only();\n    py_only();\n}\n",
+            ),
+            (
+                "csrc/mathx.h",
+                "int c_add(int a, int b);\nint rs_helper(int a);\n",
+            ),
+            (
+                "csrc/mathx.c",
+                "#include \"mathx.h\"\nint c_add(int a, int b) { return a + b; }\n\
+                 int c_mul(int a, int b) { return rs_helper(a) * b; }\n\
+                 void c_others(void) { helper_only_ts(); go_only(); }\n",
+            ),
+            ("lib/store.ts", "export function helper_only_ts() {}\n"),
+            ("lib/conn.go", "package lib\n\nfunc go_only() {}\n"),
+            ("tools/build.py", "def py_only():\n    pass\n"),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "rs/src/lib.rs::rs_helper",
+        "csrc/mathx.c::c_add",
+        Confidence::Possible,
+    );
+    assert_edge_confidence(
+        &dag,
+        "csrc/mathx.c::c_mul",
+        "rs/src/lib.rs::rs_helper",
+        Confidence::Possible,
+    );
+    for target in [
+        "lib/store.ts::helper_only_ts",
+        "lib/conn.go::lib.go_only",
+        "tools/build.py::py_only",
+    ] {
+        assert_no_edge_any_confidence(&dag, "rs/src/lib.rs::uses_others", target);
+        assert_no_edge_any_confidence(&dag, "csrc/mathx.c::c_others", target);
+    }
+}
+
+/// XL-1: a directory scope never crosses languages: a Go bare call sees only the Go files of
+/// its package, not a Python function in the same directory.
+#[test]
+fn go_same_directory_fallback_ignores_other_languages() {
+    let dag = uhdiff_test_harness::build_calls_dag(
+        "go_same_directory_fallback_ignores_other_languages",
+        &polyglot_registry(),
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+            (
+                "tool/main.go",
+                "package tool\n\nfunc Run() { normalize(\"x\") }\n",
+            ),
+            ("tool/helpers.py", "def normalize(s):\n    return s\n"),
+            ("tool/run.c", "void run_c(void) { tidy(1); }\n"),
+            ("tool/tidy.ts", "export function tidy(x: number) {}\n"),
+        ],
+    );
+    assert_no_edge_any_confidence(&dag, "tool/main.go::tool.Run", "tool/helpers.py::normalize");
+    assert_no_edge_any_confidence(&dag, "tool/run.c::run_c", "tool/tidy.ts::tidy");
+    assert_unresolved_call(&dag, "tool/main.go", "normalize()");
+}
+
+/// RUST-14: `use super::foo` in an inline `mod tests` names the very `foo` the file declares:
+/// one certain edge, not two `alternative-definition` ones.
+#[test]
+fn rust_use_super_of_same_fn_is_no_alternative() {
+    let dag = uhdiff_test_harness::build_calls_dag_with_tests(
+        "rust_use_super_of_same_fn_is_no_alternative",
+        &registry(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"s\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn foo() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    use super::foo;\n    \
+                 #[test]\n    fn t() { assert_eq!(foo(), 1); }\n}\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::t",
+        "src/lib.rs::foo",
+        Confidence::Certain,
+    );
+}
+
+/// RUST-3: Rust method lookup finds an inherent method before a trait method of the same
+/// name, in the same file or another one.
+#[test]
+fn rust_inherent_method_shadows_trait_method() {
+    let dag = build_calls_dag(
+        "rust_inherent_method_shadows_trait_method",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod display;\npub trait Render { fn render(&self) -> String; }\npub struct Page;\n\
+                 impl Page {\n    pub fn render(&self) -> String { String::new() }\n}\n\
+                 impl Render for Page {\n    fn render(&self) -> String { String::new() }\n}\n\
+                 pub fn inherent(p: &Page) -> String { p.render() }\n\
+                 pub fn other_file(p: &Page) -> usize { p.len() }\n",
+            ),
+            (
+                "src/display.rs",
+                "use crate::Page;\npub trait Len { fn len(&self) -> usize; }\n\
+                 impl Len for Page { fn len(&self) -> usize { 1 } }\n\
+                 impl Page { pub fn len(&self) -> usize { 2 } }\n",
+            ),
+        ],
+    );
+    let node_at = |file: &str, name: &str, line: u32| {
+        dag.nodes
+            .iter()
+            .find(|node| {
+                node.id.starts_with(file) && node.id.contains(name) && node.start_line == line
+            })
+            .map_or_else(
+                || panic!("no node {name} at {file}:{line}"),
+                |node| node.id.clone(),
+            )
+    };
+    let inherent_render = node_at("src/lib.rs", "Page.render", 5);
+    let trait_render = node_at("src/lib.rs", "Page.render", 8);
+    let inherent_len = node_at("src/display.rs", "Page.len", 4);
+    let trait_len = node_at("src/display.rs", "Page.len", 3);
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::inherent",
+        &inherent_render,
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::inherent", &trait_render);
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::other_file",
+        &inherent_len,
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::other_file", &trait_len);
+}
+
+/// RES-9: a trait method is callable only where its trait is in scope (`r.context(..)` with
+/// `anyhow::Context` imported is anyhow's, not an unimported workspace `ResultExt`), and a
+/// standard type's inherent method (`Vec::len`) wins over a blanket trait in scope.
+#[test]
+fn rust_trait_methods_need_scope_and_lose_to_std_inherent() {
+    let dag = build_calls_dag(
+        "rust_trait_methods_need_scope_and_lose_to_std_inherent",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"t\"\nversion = \"0.1.0\"\n\n[dependencies]\nanyhow = \"1\"\n",
+            ),
+            (
+                "src/ext.rs",
+                "pub trait ResultExt<T> {\n    fn context(self, msg: &str) -> Result<T, String>;\n}\n\
+                 impl<T, E> ResultExt<T> for Result<T, E> {\n    \
+                 fn context(self, msg: &str) -> Result<T, String> { self.map_err(|_| msg.to_string()) }\n}\n\
+                 pub trait Describe {\n    fn len(&self) -> usize;\n}\n\
+                 impl<T> Describe for T {\n    fn len(&self) -> usize { 0 }\n}\n",
+            ),
+            (
+                "src/work.rs",
+                "use anyhow::Context;\n\npub fn run() -> anyhow::Result<()> {\n    \
+                 let r: Result<u8, std::io::Error> = Ok(1);\n    let _v = r.context(\"reading\")?;\n    \
+                 Ok(())\n}\n",
+            ),
+            (
+                "src/scoped.rs",
+                "use crate::ext::ResultExt;\n\npub fn scoped() -> Result<u8, String> {\n    \
+                 let r: Result<u8, std::io::Error> = Ok(1);\n    r.context(\"x\")\n}\n",
+            ),
+            (
+                "src/main.rs",
+                "mod ext;\nmod scoped;\nmod work;\nuse ext::Describe;\n\nfn main() {\n    \
+                 let v: Vec<u8> = Vec::new();\n    let _n = v.len();\n    let _ = work::run();\n    \
+                 let _ = scoped::scoped();\n}\n",
+            ),
+        ],
+    );
+    assert_no_edge_any_confidence(&dag, "src/work.rs::run", "src/ext.rs::Result.context");
+    assert_edge(&dag, "src/scoped.rs::scoped", "src/ext.rs::Result.context");
+    let describe_len = dag
+        .nodes
+        .iter()
+        .filter(|node| node.id.starts_with("src/ext.rs") && node.id.contains("Describe.len"))
+        .map(|node| node.id.clone())
+        .collect::<Vec<_>>();
+    assert!(!describe_len.is_empty(), "no Describe.len node");
+    for target in &describe_len {
+        assert_no_edge_any_confidence(&dag, "src/main.rs::main", target);
+    }
+}
+
+/// RUST-5: a struct in an inline `mod` named like a file-level struct is another type: the
+/// bare `S` of the enclosing module is never `inner::S`, and inside `inner` it is never the
+/// outer `S`.
+#[test]
+fn inline_mod_type_with_same_name_is_distinct() {
+    let dag = build_calls_dag(
+        "inline_mod_type_with_same_name_is_distinct",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub struct S;\nimpl S {\n    pub fn m(&self) -> i32 { 1 }\n}\npub fn outer_s(s: S) -> i32 { s.m() }\n\nmod inner {\n    pub struct S;\n    impl S {\n        pub fn m(&self) -> i32 { 2 }\n        pub fn only_inner(&self) -> i32 { 3 }\n    }\n    pub fn inner_s(s: S) -> i32 { s.m() }\n}\npub fn wrong(s: S) -> i32 { s.only_inner() }\n",
+            ),
+        ],
+    );
+    assert_edge(&dag, "src/lib.rs::outer_s", "src/lib.rs::S.m");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::outer_s", "src/lib.rs::inner.S.m");
+    assert_edge(&dag, "src/lib.rs::inner_s", "src/lib.rs::inner.S.m");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::inner_s", "src/lib.rs::S.m");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::wrong", "src/lib.rs::inner.S.only_inner");
+}
+
+/// RES-8 / RUST-16 / RUST-8 / RUST-9: a std boundary names the module and type that declare
+/// what is called (`ext::std::collections.HashMap.insert`, `ext::std::fs.read_to_string`),
+/// through a type alias (`Map` -> `HashMap`) and for a derived or blanket trait method
+/// (`ext::core::default.Default.default`), never the bare crate root (`ext::std.new`).
+#[test]
+fn rust_external_ids_name_module_type_and_method() {
+    let dag = build_calls_dag(
+        "rust_external_ids_name_module_type_and_method",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/main.rs",
+                concat!(
+                    "use std::collections::{BTreeMap, HashMap};\n",
+                    "use std::fmt;\n",
+                    "pub type Map<K, V> = HashMap<K, V>;\n",
+                    "pub type Names = Vec<String>;\n",
+                    "pub type Result<T> = std::result::Result<T, String>;\n",
+                    "#[derive(Default, Clone)]\n",
+                    "struct DerivedOnly;\n",
+                    "#[derive(Default, Clone)]\n",
+                    "struct Conn;\n",
+                    "impl From<u16> for Conn { fn from(_: u16) -> Self { Conn } }\n",
+                    "impl fmt::Display for Conn { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { Ok(()) } }\n",
+                    "fn load() -> Result<u8> { Ok(1) }\n",
+                    "fn main() {\n",
+                    "    let mut h: HashMap<u8, u8> = HashMap::new();\n",
+                    "    let mut t: BTreeMap<u8, u8> = BTreeMap::new();\n",
+                    "    h.insert(1, 2);\n",
+                    "    t.insert(1, 2);\n",
+                    "    let a = std::sync::OnceLock::<u8>::new();\n",
+                    "    let b: BTreeMap<u8, u8> = std::collections::BTreeMap::new();\n",
+                    "    let c = std::iter::once(1);\n",
+                    "    let d = std::fs::read_to_string(\"x\");\n",
+                    "    let mut v = Vec::new();\n",
+                    "    v.push(1);\n",
+                    "    let mut w: Vec<u8> = Vec::with_capacity(1);\n",
+                    "    w.push(1);\n",
+                    "    let m: Map<u8, u8> = Map::new();\n",
+                    "    m.get(&1);\n",
+                    "    let n: Names = Vec::new();\n",
+                    "    n.len();\n",
+                    "    load().map(|x| x + 1);\n",
+                    "    let o: Option<u8> = None;\n",
+                    "    o.map(|x| x);\n",
+                    "    let k = Conn::default();\n",
+                    "    k.to_string();\n",
+                    "    DerivedOnly::default().to_string();\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    let main = "src/main.rs::main";
+    for id in [
+        "ext::std::collections.HashMap.insert",
+        "ext::std::collections.BTreeMap.insert",
+        "ext::std::collections.BTreeMap.new",
+        "ext::std::collections.HashMap.get",
+        "ext::std::sync.OnceLock.new",
+        "ext::std::iter.once",
+        "ext::std::fs.read_to_string",
+        "ext::alloc::vec.Vec.push",
+        "ext::alloc::vec.Vec.len",
+        "ext::core::result.Result.map",
+        "ext::core::option.Option.map",
+        "ext::core::default.Default.default",
+        "ext::alloc::string.ToString.to_string",
+        "src/main.rs::Conn.fmt",
+    ] {
+        assert_edge(&dag, main, id);
+    }
+    for id in [
+        "ext::std.new",
+        "ext::std.insert",
+        "ext::std.HashMap.insert",
+        "ext::core.Option.map",
+        "ext::Option.map",
+        "ext::Vec.push",
+    ] {
+        assert_no_edge_any_confidence(&dag, main, id);
+    }
+}
+
+/// Receiver typing through std results: `Vec::new()` + `push`, `split_once` halves, a `?`-peeled
+/// `fs::read_to_string`, nested `Vec<Vec<T>>` rows, comparisons, `Path` components, arrays,
+/// `zip`, and `thread::scope`. Each receiver gets its std boundary instead of an unknown
+/// receiver, and the imported std module keeps its path (`ext::std::fs`, not `ext::std.fs`).
+#[test]
+fn rust_std_result_receivers_are_typed() {
+    let dag = build_calls_dag(
+        "rust_std_result_receivers_are_typed",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"typing\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", SRC_STD_TYPING),
+        ],
+    );
+    let cases = [
+        ("grow", "ext::alloc::vec.Vec.push"),
+        ("grow", "ext::alloc::vec.Vec.len"),
+        ("halves", "ext::core::primitive.str.trim"),
+        ("halves", "ext::core::primitive.str.is_empty"),
+        ("halves", "ext::core::option.Option.unwrap"),
+        ("read", "ext::std::fs.read_to_string"),
+        ("read", "ext::alloc::string.String.lines"),
+        ("read", "ext::core::iter.Iterator.count"),
+        ("nested", "ext::alloc::vec.Vec.len"),
+        ("nested", "ext::core::iter.Iterator.sum"),
+        ("flag", "ext::core::primitive.bool.then_some"),
+        ("names", "ext::std::ffi.OsStr.to_str"),
+        ("digits", "ext::core::slice.len"),
+        ("same", "ext::core::iter.Iterator.all"),
+        ("scoped", "ext::std::thread.Scope.spawn"),
+        ("scoped", "ext::std::thread.ScopedJoinHandle.join"),
+    ];
+    for (from, to) in cases {
+        assert_edge(&dag, &format!("src/lib.rs::{from}"), to);
+    }
+    // Wrong typings seen before: an element of the inner `Vec` (`u32.len`), the unpeeled call
+    // (`split_once.unwrap`), and the std module folded into the crate root.
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::nested", "ext::core::primitive.u32.len");
+    assert_no_edge_any_confidence(
+        &dag,
+        "src/lib.rs::halves",
+        "ext::core::primitive.str.split_once.unwrap",
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::read", "ext::std.fs.read_to_string");
+    for expression in [
+        "s.spawn()",
+        "#t1.all()",
+        "name.to_str()",
+        "text.lines().count()",
+    ] {
+        assert!(
+            !dag.unresolved_internal
+                .iter()
+                .any(|unresolved| unresolved.expression == expression),
+            "`{expression}` should be typed, not unresolved"
+        );
+    }
+}
+
+const SRC_STD_TYPING: &str = "use std::fs;
+use std::path::Path;
+pub fn grow() -> usize { let mut v = Vec::new(); v.push(1_u32); v.len() }
+pub fn halves(s: &str) -> bool { let (a, b) = s.split_once('=').unwrap(); a.trim().is_empty() && b.is_empty() }
+pub fn read(p: &Path) -> std::io::Result<usize> { let text = fs::read_to_string(p)?; Ok(text.lines().count()) }
+pub fn nested(rows: Vec<Vec<u32>>) -> usize { rows.iter().map(|row| row.len()).sum() }
+pub fn flag(n: u32) -> Option<u32> { (n > 2).then_some(n) }
+pub fn names(p: &Path) -> bool { p.file_name().and_then(|name| name.to_str()).is_some() }
+pub fn digits() -> usize { let tmp = [0_u8; 20]; tmp.len() }
+pub fn same(a: &[u32], b: &[u32]) -> bool { a.iter().zip(b).all(|(x, y)| x == y) }
+pub fn scoped() { std::thread::scope(|s| { let h = s.spawn(|| 1); let _ = h.join(); }); }
+";
+
+/// RUST-7: destructuring a tuple of `Option`s keeps each `Option`, so its combinators reach the
+/// std `Option` boundary (never the element type's same-named method or `ext::provided`), and
+/// the closure parameter of `map` is still the element.
+#[test]
+fn rust_tuple_of_option_destructure_keeps_option() {
+    let dag = build_calls_dag(
+        "rust_tuple_of_option_destructure_keeps_option",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"pairs\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "#[derive(Clone, Copy)]\npub struct Node;\nimpl Node {\n    pub fn child(self) -> Option<Node> { None }\n    pub fn map(self) -> i32 { 0 }\n    pub fn is_some(self) -> bool { true }\n}\npub fn pair(n: Node) -> (Option<Node>, Option<Node>) { (n.child(), n.child()) }\npub fn use_pair(n: Node) -> bool {\n    let (a, b) = pair(n);\n    let _ = a.map(|x| x.child());\n    a.is_some() && b.is_none()\n}\npub fn peel(n: Node) -> Option<Node> {\n    let (a, _b) = pair(n);\n    a?.child()\n}\n",
+            ),
+        ],
+    );
+    assert_edge(&dag, "src/lib.rs::use_pair", "ext::core::option.Option.map");
+    assert_edge(
+        &dag,
+        "src/lib.rs::use_pair",
+        "ext::core::option.Option.is_some",
+    );
+    assert_edge(
+        &dag,
+        "src/lib.rs::use_pair",
+        "ext::core::option.Option.is_none",
+    );
+    assert_edge(&dag, "src/lib.rs::use_pair", "src/lib.rs::Node.child");
+    assert_edge(&dag, "src/lib.rs::peel", "src/lib.rs::Node.child");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::use_pair", "src/lib.rs::Node.map");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::use_pair", "src/lib.rs::Node.is_some");
+    assert!(
+        !dag.edges
+            .iter()
+            .any(|edge| edge.to.starts_with("ext::provided.")),
+        "no `ext::provided.Node.*` boundary expected"
+    );
+}
+
+/// RUST-4: `get`/`pop`/`first` declared on a workspace generic type (in the same file or
+/// imported) are those methods, whose results type the next call; they are not container
+/// element accesses that make the value an `Option` (`ext::core::option.Option.work`).
+#[test]
+fn rust_workspace_generic_get_pop_are_own_methods() {
+    let dag = build_calls_dag(
+        "rust_workspace_generic_get_pop_are_own_methods",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"wrap\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/cell.rs",
+                "pub struct Node;\nimpl Node { pub fn work(&self) -> i32 { 1 } }\npub struct Cell<T> { v: T }\nimpl<T: Clone> Cell<T> { pub fn get(&self) -> T { self.v.clone() } }\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod cell;\nuse cell::{Cell, Node};\npub struct Stack<T> { items: Vec<T> }\nimpl<T> Stack<T> {\n    pub fn pop(&mut self) -> T { self.items.pop().unwrap() }\n    pub fn first(&self) -> &T { &self.items[0] }\n}\npub fn cell_get(c: Cell<Node>) -> i32 { c.get().work() }\npub fn stack_pop(mut s: Stack<Node>) -> i32 { s.pop().work() }\npub fn stack_first(s: Stack<Node>) -> i32 { s.first().work() }\n",
+            ),
+        ],
+    );
+    for name in ["cell_get", "stack_pop", "stack_first"] {
+        let from = format!("src/lib.rs::{name}");
+        assert_edge(&dag, &from, "src/cell.rs::Node.work");
+        assert_no_edge_any_confidence(&dag, &from, "ext::core::option.Option.work");
+    }
+    assert_edge(&dag, "src/lib.rs::cell_get", "src/cell.rs::Cell.get");
+    assert_edge(&dag, "src/lib.rs::stack_pop", "src/lib.rs::Stack.pop");
+}
+
+/// RUST-6: `impl Describe for crate::a::Config` in a file importing another `Config` keeps the
+/// impl's path, so each call reaches only the impl for its own `Config`.
+#[test]
+fn rust_impl_for_path_qualified_type_keeps_module() {
+    let dag = build_calls_dag(
+        "rust_impl_for_path_qualified_type_keeps_module",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"impls\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/a.rs", "pub struct Config;\n"),
+            ("src/b.rs", "pub struct Config;\n"),
+            (
+                "src/impls.rs",
+                "use crate::b::Config;\npub trait Describe { fn describe(&self) -> i32; }\nimpl Describe for crate::a::Config { fn describe(&self) -> i32 { 10 } }\nimpl Describe for Config { fn describe(&self) -> i32 { 20 } }\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\nmod impls;\nuse impls::Describe;\npub fn call_b(c: &b::Config) -> i32 { c.describe() }\npub fn call_a(c: &a::Config) -> i32 { c.describe() }\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::call_a",
+        "src/impls.rs::a.Config.describe",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::call_b",
+        "src/impls.rs::Config.describe",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(
+        &dag,
+        "src/lib.rs::call_b",
+        "src/impls.rs::a.Config.describe",
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::call_a", "src/impls.rs::Config.describe");
+}
+
+/// RUST-1: a `#[cfg(test)]` or private inline module's function sharing a file-level name is
+/// its own node, so production code never reaches the test helper, and `super::helper()` from
+/// an inline module names the file-level `helper`, not the module's own.
+#[test]
+fn rust_inline_mod_fn_same_name_scoping() {
+    let dag = build_calls_dag(
+        "rust_inline_mod_fn_same_name_scoping",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"mods\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn setup() -> i32 { 1 }\npub fn prod() -> i32 { setup() }\n#[cfg(test)]\nmod tests {\n    use super::prod;\n    fn setup() -> i32 { 9 }\n    #[test]\n    fn t() { assert_eq!(prod(), setup()); }\n}\npub fn helper() -> i32 { 1 }\nmod imp {\n    pub fn helper() -> i32 { 2 }\n    pub fn up() -> i32 { super::helper() }\n    pub fn own() -> i32 { self::helper() }\n}\npub fn call_up() -> i32 { imp::up() + imp::own() }\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::prod",
+        "src/lib.rs::setup",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::prod", "src/lib.rs::tests.setup");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::up",
+        "src/lib.rs::helper",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::up", "src/lib.rs::imp.helper");
+    assert_edge(&dag, "src/lib.rs::own", "src/lib.rs::imp.helper");
+}
+
+/// RUST-13: `crate::exported!()` from another module reaches the crate's `#[macro_export]`
+/// macro even before its textual scope; it is no longer silently dropped.
+#[test]
+fn rust_crate_path_macro_call() {
+    let dag = build_calls_dag(
+        "rust_crate_path_macro_call",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"macs\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod user;\npub fn helper() -> i32 { 1 }\n#[macro_export]\nmacro_rules! exported { () => { $crate::helper() }; }\n",
+            ),
+            (
+                "src/user.rs",
+                "pub fn uses() -> i32 { crate::exported!() }\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::uses",
+        "src/lib.rs::exported",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/user.rs::uses", "src/lib.rs::helper");
+}
+
+/// RUST-2: `use b::Error as BError` / `use b::make as bmake` keep the identity of the item
+/// they name: calls through the alias reach `b`'s items, never `a`'s same-named ones.
+#[test]
+fn rust_use_as_rename_keeps_module() {
+    let dag = build_calls_dag(
+        "rust_use_as_rename_keeps_module",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"ren\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\nuse a::Error;\nuse b::Error as BError;\nuse b::make as bmake;\npub fn use_b() -> i32 { BError::new().code() }\npub fn param_b(e: &BError) -> i32 { e.code() }\npub fn fn_b() -> i32 { bmake() }\npub fn use_a(e: &Error) -> i32 { e.code() + a::make() }\nmod inner {\n    use crate::b::Error as E2;\n    pub fn t5() -> i32 { E2::new().code() }\n}\n",
+            ),
+            (
+                "src/a.rs",
+                "pub struct Error;\nimpl Error { pub fn new() -> Self { Error } pub fn code(&self) -> i32 { 1 } }\npub fn make() -> i32 { 1 }\n",
+            ),
+            (
+                "src/b.rs",
+                "pub struct Error;\nimpl Error { pub fn new() -> Self { Error } pub fn code(&self) -> i32 { 2 } }\npub fn make() -> i32 { 2 }\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        ("src/lib.rs::use_b", "src/b.rs::Error.new"),
+        ("src/lib.rs::use_b", "src/b.rs::Error.code"),
+        ("src/lib.rs::param_b", "src/b.rs::Error.code"),
+        ("src/lib.rs::fn_b", "src/b.rs::make"),
+        ("src/lib.rs::t5", "src/b.rs::Error.new"),
+        ("src/lib.rs::use_a", "src/a.rs::Error.code"),
+    ] {
+        assert_edge_confidence(&dag, from, to, Confidence::Certain);
+    }
+    for (from, to) in [
+        ("src/lib.rs::use_b", "src/a.rs::Error.new"),
+        ("src/lib.rs::use_b", "src/a.rs::Error.code"),
+        ("src/lib.rs::param_b", "src/a.rs::Error.code"),
+        ("src/lib.rs::fn_b", "src/a.rs::make"),
+        ("src/lib.rs::t5", "src/a.rs::Error.new"),
+    ] {
+        assert_no_edge_any_confidence(&dag, from, to);
+    }
+}
+
+/// RUST-3: `<Page as Other>::render(p)` runs that trait's impl only; `Page::render(p)` the
+/// inherent method; an inherent method named like a trait's default method is no override.
+#[test]
+fn rust_ufcs_selects_trait_impl_and_path_prefers_inherent() {
+    let dag = build_calls_dag(
+        "rust_ufcs_selects_trait_impl_and_path_prefers_inherent",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"ufcs\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub struct Page;\npub trait Render { fn render(&self) -> i32; fn title(&self) -> i32 { 0 } }\npub trait Other { fn render(&self) -> i32; }\nimpl Page { pub fn render(&self) -> i32 { 1 } pub fn title(&self) -> i32 { 5 } }\nimpl Render for Page { fn render(&self) -> i32 { 2 } }\nimpl Other for Page { fn render(&self) -> i32 { 3 } }\npub fn a(p: &Page) -> i32 { Page::render(p) }\npub fn b(p: &Page) -> i32 { <Page as Other>::render(p) }\npub fn c(p: &Page) -> i32 { <Page as Render>::title(p) }\npub fn d(p: &Page) -> i32 { <Page as crate::Render>::render(p) }\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::a",
+        "src/lib.rs::Page.render#4",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::a", "src/lib.rs::Page.render#5");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::b",
+        "src/lib.rs::Page.render#6",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::b", "src/lib.rs::Page.render#4");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::b", "src/lib.rs::Page.render#5");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::d",
+        "src/lib.rs::Page.render#5",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::d", "src/lib.rs::Page.render#4");
+    assert_edge(&dag, "src/lib.rs::c", "src/lib.rs::Render.title");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::c", "src/lib.rs::Page.title");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::Render.title", "src/lib.rs::Page.title");
+}
+
+/// RUST-10: a local bound to a fn item (`let f = a::helper; f()`) and a `static` fn pointer
+/// (`HOOK()`) call what they hold.
+#[test]
+fn rust_fn_item_value_calls() {
+    let dag = build_calls_dag(
+        "rust_fn_item_value_calls",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fnv\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\nfn local_helper() -> i32 { 1 }\nstatic HOOK: fn() -> i32 = local_helper;\nstatic AHOOK: fn() -> i32 = a::helper;\npub fn via_path_value() -> i32 { let f = a::helper; f() }\npub fn via_local_value() -> i32 { let g = local_helper; g() }\npub fn via_static() -> i32 { HOOK() + AHOOK() }\npub fn via_param(h: fn() -> i32) -> i32 { h() }\n",
+            ),
+            ("src/a.rs", "pub fn helper() -> i32 { 2 }\n"),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::via_path_value",
+        "src/a.rs::helper",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::via_local_value",
+        "src/lib.rs::local_helper",
+        Confidence::Certain,
+    );
+    assert_edge(&dag, "src/lib.rs::via_static", "src/lib.rs::local_helper");
+    assert_edge(&dag, "src/lib.rs::via_static", "src/a.rs::helper");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::via_param", "src/lib.rs::local_helper");
+}
+
+/// RUST-1: a `pub mod` function sharing a name with a file-level one is its own node, and
+/// module paths from other files (`crate::v2::setup()`, `use crate::tests::setup`,
+/// `crate::util::v1::parse()`) reach into the inline module, never the file-level function.
+#[test]
+fn rust_inline_mod_paths_reach_into_module() {
+    let dag = uhdiff_test_harness::build_calls_dag_with_tests(
+        "rust_inline_mod_paths_reach_into_module",
+        &registry(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"inl\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod util;\npub mod other;\npub fn setup() -> i32 { 1 }\npub fn prod() -> i32 { setup() }\npub mod v2 {\n    pub fn setup() -> i32 { 2 }\n    pub fn run() -> i32 { setup() }\n    pub mod deep { pub fn setup() -> i32 { 3 } }\n}\n#[cfg(test)]\npub mod tests {\n    pub fn setup() -> i32 { 9 }\n}\n",
+            ),
+            (
+                "src/util.rs",
+                "pub fn parse() -> i32 { 1 }\npub mod v1 { pub fn parse() -> i32 { 2 } }\n",
+            ),
+            (
+                "src/other.rs",
+                "use crate::v2::setup as v2setup;\npub fn a() -> i32 { crate::v2::setup() }\npub fn b() -> i32 { v2setup() }\npub fn c() -> i32 { crate::setup() }\npub fn d() -> i32 { crate::util::v1::parse() }\npub fn e() -> i32 { crate::util::parse() }\npub fn f() -> i32 { crate::v2::deep::setup() }\n#[cfg(test)]\nmod t {\n    use crate::tests::setup;\n    #[test]\n    fn g() { setup(); }\n}\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        ("src/lib.rs::prod", "src/lib.rs::setup"),
+        ("src/lib.rs::run", "src/lib.rs::v2.setup"),
+        ("src/other.rs::a", "src/lib.rs::v2.setup"),
+        ("src/other.rs::b", "src/lib.rs::v2.setup"),
+        ("src/other.rs::c", "src/lib.rs::setup"),
+        ("src/other.rs::d", "src/util.rs::v1.parse"),
+        ("src/other.rs::e", "src/util.rs::parse"),
+        ("src/other.rs::f", "src/lib.rs::v2.deep.setup"),
+        ("src/other.rs::g", "src/lib.rs::tests.setup"),
+    ] {
+        assert_edge_confidence(&dag, from, to, Confidence::Certain);
+    }
+    for (from, to) in [
+        ("src/lib.rs::prod", "src/lib.rs::v2.setup"),
+        ("src/lib.rs::prod", "src/lib.rs::tests.setup"),
+        ("src/lib.rs::run", "src/lib.rs::setup"),
+        ("src/other.rs::a", "src/lib.rs::setup"),
+        ("src/other.rs::d", "src/util.rs::parse"),
+        ("src/other.rs::f", "src/lib.rs::setup"),
+        ("src/other.rs::g", "src/lib.rs::setup"),
+    ] {
+        assert_no_edge_any_confidence(&dag, from, to);
+    }
+}
+
+/// RUST-12: overloaded operators on workspace types call their trait impls (`x + y` ->
+/// `Add::add`, `x == y` -> `PartialEq::eq`, `g[0]` -> `Index::index`, `x += y`, `-x`,
+/// `x < y` through `partial_cmp`); a derived impl, an inherent method named like the
+/// operator, or a primitive operand gets no edge.
+#[test]
+fn rust_operator_trait_impls_are_called() {
+    let dag = build_calls_dag(
+        "rust_operator_trait_impls_are_called",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"ops\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "use std::cmp::Ordering;\nuse std::ops::{Add, AddAssign, Index, Neg};\n#[derive(Clone, Copy)]\npub struct V(pub i32);\nimpl Add for V { type Output = V; fn add(self, o: V) -> V { V(self.0 + o.0) } }\nimpl AddAssign for V { fn add_assign(&mut self, o: V) { self.0 += o.0; } }\nimpl Neg for V { type Output = V; fn neg(self) -> V { V(-self.0) } }\nimpl PartialEq for V { fn eq(&self, o: &V) -> bool { self.0 == o.0 } }\nimpl PartialOrd for V { fn partial_cmp(&self, o: &V) -> Option<Ordering> { self.0.partial_cmp(&o.0) } }\npub struct Grid(Vec<i32>);\nimpl Index<usize> for Grid { type Output = i32; fn index(&self, i: usize) -> &i32 { &self.0[i] } }\n#[derive(PartialEq)]\npub struct D(pub i32);\nimpl D { pub fn add(&self, o: &D) -> i32 { self.0 + o.0 } }\npub fn sum(x: V, y: V) -> V { x + y }\npub fn same(x: V, y: V) -> bool { x == y }\npub fn cell(g: &Grid) -> i32 { g[0] }\npub fn acc(mut x: V, y: V) -> V { x += y; x }\npub fn negate(x: V) -> V { -x }\npub fn less(x: V, y: V) -> bool { x < y }\npub fn derived(a: D, b: D) -> bool { a == b }\npub fn prim(a: i32, b: i32) -> i32 { a + b }\n",
+            ),
+        ],
+    );
+    for (from, to) in [
+        ("src/lib.rs::sum", "src/lib.rs::V.add"),
+        ("src/lib.rs::same", "src/lib.rs::V.eq"),
+        ("src/lib.rs::cell", "src/lib.rs::Grid.index"),
+        ("src/lib.rs::acc", "src/lib.rs::V.add_assign"),
+        ("src/lib.rs::negate", "src/lib.rs::V.neg"),
+        ("src/lib.rs::less", "src/lib.rs::V.partial_cmp"),
+    ] {
+        assert_edge_confidence(&dag, from, to, Confidence::Certain);
+    }
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::derived", "src/lib.rs::D.add");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::prim", "src/lib.rs::V.add");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::prim", "src/lib.rs::D.add");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::V.add", "src/lib.rs::V.add");
+}
+
+/// PIPE-10: a function's outer attributes are part of its span (as Python decorators and
+/// Java annotations are), so an edit to `#[inline]` marks the function changed; a comment
+/// between `#[test]` and the function keeps it a test.
+#[test]
+fn rust_attributes_are_part_of_the_function_span() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"attrs\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "/// doc\n#[inline]\n#[must_use]\npub fn f() -> i32 {\n    1\n}\npub fn g() -> i32 { f() }\n",
+        ),
+    ];
+    let dag = build_calls_dag("rust_attribute_span", &files);
+    let fn_node = uhdiff_test_harness::node(&dag, "src/lib.rs::f");
+    assert_eq!((fn_node.start_line, fn_node.end_line), (2, 6));
+    let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2 +2 @@\n-#[inline(always)]\n+#[inline]\n";
+    let diffed = uhdiff_test_harness::build_calls_dag_with_diff(
+        "rust_attribute_span_diff",
+        &registry(),
+        &files,
+        patch,
+        false,
+    );
+    assert_eq!(uhdiff_test_harness::changed_ids(&diffed), ["src/lib.rs::f"]);
+    let tests = uhdiff_test_harness::build_calls_dag_with_tests(
+        "rust_attribute_span_test_comment",
+        &registry(),
+        &[(
+            "src/lib.rs",
+            "pub fn f() -> i32 { 1 }\n#[test]\n// note\nfn t() { f(); }\n",
+        )],
+    );
+    assert!(uhdiff_test_harness::node(&tests, "src/lib.rs::t").is_test);
+}
+
+/// RES-9: iterator closures are typed from the element: `filter_map(|x| x.child())` yields
+/// the closure's `Option` payload, `flatten()` the elements of each element, and a
+/// `(_, v)` pattern over a map's `iter()` binds the value.
+#[test]
+fn rust_iterator_closure_elements_are_typed() {
+    let dag = build_calls_dag(
+        "rust_iterator_closure_elements_are_typed",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"iters\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "use std::collections::HashMap;\npub struct Node { pub kids: Vec<Node> }\nimpl Node {\n    pub fn work(&self) -> i32 { 1 }\n    pub fn child(&self) -> Option<&Node> { self.kids.first() }\n}\npub fn b(v: Vec<Node>) -> Vec<i32> { v.iter().filter_map(|x| x.child()).map(|c| c.work()).collect() }\npub fn fm(v: Vec<Node>) -> i32 { v.iter().find_map(|x| x.child()).map_or(0, |c| c.work()) }\npub fn i(m: &HashMap<String, Vec<Node>>) -> i32 { m.values().flatten().map(|k| k.work()).sum() }\npub fn k(m: &HashMap<String, Node>) -> i32 { m.iter().map(|(_, v)| v.work()).sum() }\n#[derive(Clone, Copy, PartialEq)]\npub struct Id(u32);\nimpl Id { pub fn idx(self) -> usize { self.0 as usize } }\npub struct W { pub by: HashMap<String, Vec<Id>> }\nimpl W { pub fn named(&self, n: &str) -> Option<&Vec<Id>> { self.by.get(n) } }\npub fn ids(w: &W, nodes: &[Node], base: Id) -> usize { w.named(\"x\").into_iter().flatten().copied().filter(|id| *id != base).filter_map(|id| nodes.get(id.idx())).count() }\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::ids",
+        "src/lib.rs::Id.idx",
+        Confidence::Certain,
+    );
+    for from in ["b", "fm", "i", "k"] {
+        assert_edge_confidence(
+            &dag,
+            &format!("src/lib.rs::{from}"),
+            "src/lib.rs::Node.work",
+            Confidence::Certain,
+        );
+    }
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::i", "ext::alloc::vec.Vec.work");
+}
+
+const PKG: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+);
+
+/// RUST3-R2: a function of a nested inline module reached from another file through a
+/// `pub use inner::deep;` re-export of the module resolves to that module's function, never
+/// to the same-named function at the top of the file.
+#[test]
+fn rust_inline_mod_reexport_reached_across_files() {
+    let dag = build_calls_dag(
+        "rust_inline_mod_reexport_reached_across_files",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                "pub mod m;\npub mod user;\npub fn f() -> i32 { 0 }\n",
+            ),
+            (
+                "src/m.rs",
+                "pub fn f() -> i32 { 1 }\npub mod inner {\n    pub fn f() -> i32 { 2 }\n    pub mod deep { pub fn f() -> i32 { 4 } }\n}\npub use inner::deep;\n",
+            ),
+            (
+                "src/user.rs",
+                "use crate::m::deep;\nuse crate::m::deep::f as deep_f;\npub fn v1() -> i32 { crate::m::deep::f() }\npub fn v2() -> i32 { deep::f() }\npub fn v3() -> i32 { deep_f() }\npub fn v4() -> i32 { crate::m::f() }\npub fn v5() -> i32 { crate::m::inner::f() }\n",
+            ),
+        ],
+    );
+    for from in ["v1", "v2", "v3"] {
+        let caller = format!("src/user.rs::{from}");
+        assert_edge_confidence(&dag, &caller, "src/m.rs::inner.deep.f", Confidence::Certain);
+        assert_no_edge_any_confidence(&dag, &caller, "src/m.rs::f");
+        assert_no_edge_any_confidence(&dag, &caller, "src/m.rs::inner.f");
+        assert_no_edge_any_confidence(&dag, &caller, "src/lib.rs::f");
+    }
+    assert_edge(&dag, "src/user.rs::v4", "src/m.rs::f");
+    assert_no_edge_any_confidence(&dag, "src/user.rs::v4", "src/m.rs::inner.deep.f");
+    assert_edge(&dag, "src/user.rs::v5", "src/m.rs::inner.f");
+    assert_no_edge_any_confidence(&dag, "src/user.rs::v5", "src/m.rs::f");
+}
+
+/// RUST3-R1: `use` aliases written inside nested inline modules (`super::super::x::Thing as
+/// B`, `self::things::K as K2`, a depth-2 single `super`) name the type the path leads to.
+#[test]
+fn rust_aliases_inside_nested_inline_mods() {
+    let dag = build_calls_dag(
+        "rust_aliases_inside_nested_inline_mods",
+        &[
+            PKG,
+            (
+                "src/x.rs",
+                "pub struct Thing;\nimpl Thing { pub fn new() -> Self { Thing } pub fn run(&self) -> i32 { 1 } }\n",
+            ),
+            (
+                "src/y.rs",
+                "pub struct Thing;\nimpl Thing { pub fn new() -> Self { Thing } pub fn run(&self) -> i32 { 2 } }\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod x;\npub mod y;\nmod one {\n    use super::x::Thing as A;\n    pub fn u1() -> i32 { A::new().run() }\n    pub mod two {\n        use super::super::x::Thing as B;\n        pub fn u2() -> i32 { B::new().run() }\n        use super::super::x as xm;\n        pub fn u5() -> i32 { xm::Thing::new().run() }\n    }\n}\nmod outer {\n    pub mod things { pub struct K; impl K { pub fn kk(&self) -> i32 { 1 } } }\n    pub mod user {\n        use super::things::K as Kay;\n        pub fn u6() -> i32 { Kay.kk() }\n    }\n    use self::things::K as K2;\n    pub fn u7() -> i32 { K2.kk() }\n}\n",
+            ),
+        ],
+    );
+    for from in ["u1", "u2", "u5"] {
+        let caller = format!("src/lib.rs::{from}");
+        assert_edge_confidence(&dag, &caller, "src/x.rs::Thing.new", Confidence::Certain);
+        assert_edge_confidence(&dag, &caller, "src/x.rs::Thing.run", Confidence::Certain);
+        assert_no_edge_any_confidence(&dag, &caller, "src/y.rs::Thing.run");
+    }
+    for from in ["u6", "u7"] {
+        assert_edge_confidence(
+            &dag,
+            &format!("src/lib.rs::{from}"),
+            "src/lib.rs::outer.things.K.kk",
+            Confidence::Certain,
+        );
+    }
+}
+
+/// RUST3-6: inside `mod tests { use super::*; }`, `simd::find()` and `super::pipeline::build()`
+/// name the parent's child modules, not a same-named function of another file.
+#[test]
+fn rust_child_module_path_inside_inline_test_mod() {
+    let dag = uhdiff_test_harness::build_calls_dag_with_tests(
+        "rust_child_module_path_inside_inline_test_mod",
+        &registry(),
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                "mod simd;\nmod pipeline;\nmod other;\npub fn api() -> i32 { simd::find(1) + pipeline::build(2) }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { assert_eq!(simd::find(1), super::pipeline::build(2)); }\n}\n",
+            ),
+            ("src/simd.rs", "pub fn find(x: i32) -> i32 { x }\n"),
+            ("src/pipeline.rs", "pub fn build(x: i32) -> i32 { x }\n"),
+            (
+                "src/other.rs",
+                "pub fn find(x: i32) -> i32 { x + 1 }\npub fn build(x: i32) -> i32 { x + 1 }\n",
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::t",
+        "src/simd.rs::find",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::t",
+        "src/pipeline.rs::build",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::t", "src/other.rs::find");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::t", "src/other.rs::build");
+}
+
+/// Sources of [`rust_opaque_external_chains_are_not_unresolved`] and
+/// [`rust_workspace_types_passing_through_external_code_get_possible_edges`].
+const OPAQUE_CHAIN_SOURCES: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    ),
+    (
+        "src/lib.rs",
+        concat!(
+            "use actix_web::web;\n",
+            "use thirdparty::Client;\n",
+            "\n",
+            "pub struct Pet;\n",
+            "\n",
+            "impl Pet {\n",
+            "    pub fn feed(&self) {}\n",
+            "}\n",
+            "\n",
+            "pub fn data(pet: web::Data<Pet>) {\n", // 10
+            "    pet.get_ref().feed();\n",          // 11
+            "    pet.into_inner().feed();\n",       // 12
+            "}\n",
+            "\n",
+            "pub fn decode(text: &str) {\n", // 15
+            "    let pet = serde_json::from_str::<Pet>(text).unwrap();\n", // 16
+            "    pet.feed();\n",             // 17
+            "    serde_json::from_str::<Pet>(text).unwrap().feed();\n", // 18
+            "}\n",
+            "\n",
+            "pub fn chain(client: &Client) {\n",          // 21
+            "    let resp = client.get(\"u\").send();\n", // 22
+            "    resp.status().is_success();\n",          // 23
+            "    let body = thirdparty::fetch(\"u\").text();\n", // 24
+            "    body.go();\n",                           // 25
+            "}\n",
+            "\n",
+            "pub fn untyped(x: impl Sized) {\n", // 28
+            "    let y = x;\n",
+            "    y.feed();\n", // 30
+            "}\n",
+        ),
+    ),
+];
+
+/// A method call on a value third-party code produced is a step of an opaque external chain
+/// with one outcome along the chain: through an element accessor (`client.get(..)`), a
+/// local bound to the result, and further calls on it. An untyped workspace value stays an
+/// unresolved call.
+#[test]
+fn rust_opaque_external_chains_are_not_unresolved() {
+    use uhdiff_test_harness::{ExternalKind, assert_no_opaque_chain, assert_opaque_chain};
+
+    let dag = build_calls_dag(
+        "rust_opaque_external_chains_are_not_unresolved",
+        OPAQUE_CHAIN_SOURCES,
+    );
+    for (expression, head) in [
+        ("client.get().send()", "ext::thirdparty.Client.get"),
+        ("resp.status().is_success()", "ext::thirdparty.Client.get"),
+        ("body.go()", "ext::thirdparty.fetch"),
+    ] {
+        assert_opaque_chain(
+            &dag,
+            "src/lib.rs",
+            expression,
+            head,
+            ExternalKind::Dependency,
+        );
+    }
+    assert_external_edge(&dag, "src/lib.rs::chain", "thirdparty.Client.get");
+    // `y.feed()` on an untyped workspace value (line 30) is the workspace's own gap.
+    assert_unresolved_call(&dag, "src/lib.rs", ".feed()");
+    assert_no_opaque_chain(&dag, "src/lib.rs", ".feed()");
+    assert_eq!(
+        dag.unresolved_internal
+            .iter()
+            .map(|call| call.line)
+            .collect::<Vec<_>>(),
+        vec![30],
+        "{:?}",
+        dag.unresolved_internal
+    );
+}
+
+/// A workspace type named by a type argument of a third-party wrapper's declared type
+/// (`web::Data<Pet>`) or of a third-party generic call (`from_str::<Pet>`) gets a possible
+/// `external-passthrough` edge for its method called on what the wrapper hands back.
+#[test]
+fn rust_workspace_types_passing_through_external_code_get_possible_edges() {
+    use uhdiff_test_harness::{PossibleReason, assert_possible_edge};
+
+    let dag = build_calls_dag(
+        "rust_workspace_types_passing_through_external_code_get_possible_edges",
+        OPAQUE_CHAIN_SOURCES,
+    );
+    for (from, lines) in [
+        ("src/lib.rs::data", [11, 12]),
+        ("src/lib.rs::decode", [17, 18]),
+    ] {
+        assert_possible_edge(
+            &dag,
+            from,
+            "src/lib.rs::Pet.feed",
+            PossibleReason::ExternalPassthrough,
+        );
+        assert_no_certain_edge(&dag, from, "src/lib.rs::Pet.feed");
+        let found = dag
+            .edges
+            .iter()
+            .find(|edge| edge.from.ends_with(from) && edge.to.ends_with("Pet.feed"))
+            .map(|edge| edge.call_lines.clone());
+        assert_eq!(found, Some(lines.to_vec()), "{:?}", dag.edges);
+    }
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::untyped", "src/lib.rs::Pet.feed");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::chain", "src/lib.rs::Pet.feed");
+}
+
+/// Every external id `from` reaches.
+fn ext_ids<'dag>(dag: &'dag Dag, from: &str) -> Vec<&'dag str> {
+    dag.edges
+        .iter()
+        .filter(|edge| edge.from.ends_with(from) && edge.to.starts_with("ext::"))
+        .map(|edge| edge.to.as_str())
+        .collect()
+}
+
+const STD_CHAIN_SOURCES: &[(&str, &str)] = &[
+    PKG,
+    (
+        "src/lib.rs",
+        concat!(
+            "use std::collections::HashMap;\n",
+            "use std::path::Path;\n",
+            "pub mod ws;\n",
+            "use ws::Far;\n",
+            "pub struct Id(u32);\n",
+            "impl Id { pub fn idx(&self) -> usize { self.0 as usize } }\n",
+            "pub struct Node { pub name: String, pub kids: Vec<Node> }\n",
+            "impl Node {\n",
+            "    pub fn work(&self) -> i32 { 1 }\n",
+            "    pub fn label(&self) -> Option<&Node> { self.kids.first() }\n",
+            "    pub fn all(&self) -> Vec<Node> { Vec::new() }\n",
+            "}\n",
+            "pub struct W { pub by_file: HashMap<String, Vec<Id>>, pub nodes: Vec<Node>, pub grid: Vec<Vec<Node>> }\n",
+            "pub fn a(w: &W) -> usize { w.by_file.get(\"x\").into_iter().flatten().map(|id| id.idx()).sum() }\n",
+            "pub fn b(w: &mut W) { let ids = w.by_file.entry(String::new()).or_default(); for id in ids.iter() { id.idx(); } }\n",
+            "pub fn c(w: &W) -> i32 { if let Some(first) = w.nodes.first() { first.work() } else { 0 } }\n",
+            "pub fn d(w: &W) -> i32 { match w.grid.get(0) { Some(row) => row.iter().map(|n| n.work()).sum(), None => 0 } }\n",
+            "pub fn e(w: &W) -> i32 { let last = w.nodes.last().unwrap(); let again = last.kids.iter().rev().next(); again.map_or(0, |n| n.work()) }\n",
+            "pub fn f(w: &W) -> usize { let mut n = 0; for (_name, ids) in &w.by_file { for id in ids { n += id.idx(); } } n }\n",
+            "pub fn g(w: &W) -> usize { let n = w.nodes.len(); n.min(3).saturating_add(1) }\n",
+            "pub fn h(text: &str) -> usize { let slash = text.find('/').unwrap_or(0); let (head, tail) = text.split_at(slash); head.trim().len() + tail.len().saturating_sub(1) }\n",
+            "pub fn i(p: &Path) -> String { p.to_string_lossy().into_owned() }\n",
+            "pub fn j(w: &W) -> i32 { w.nodes.iter().filter(|n| n.name.is_empty()).filter_map(|n| n.label()).map(Node::work).sum() }\n",
+            "pub fn k(w: &W) -> i32 { let made = Node { name: String::new(), kids: Vec::new() }; let all = made.all(); all.iter().map(|n| n.work()).sum::<i32>() + w.nodes[0].kids[1].work() }\n",
+            "pub fn l(far: &Far) -> usize { far.by.get(\"x\").into_iter().flatten().map(|id| id.idx()).sum::<usize>() }\n",
+            "pub fn m(far: &Far) -> usize { let mut n = 0; for id in far.by.get(\"z\").unwrap() { n += id.idx(); } n }\n",
+            "pub fn o(v: Vec<Option<Node>>) -> i32 { v.into_iter().flatten().map(|n| n.work()).sum() }\n",
+            "pub fn q(r: Result<Node, String>) -> usize { r.map_err(|e| e.len()).map(|n| n.work()).unwrap_or(0) as usize }\n",
+            "pub fn r(n: usize) -> Vec<usize> { (0..n).map(|i| i.saturating_add(1)).rev().collect() }\n",
+            "pub fn s(n: usize) -> bool { (0..n).contains(&3) }\n",
+            "pub fn t(m: &HashMap<String, Node>) -> i32 { m.iter().map(|(_, v)| v.work()).sum() }\n",
+            "pub fn u(path: &Path) -> bool { match std::fs::read_to_string(path) { Ok(raw) => raw.is_empty(), Err(err) => err.kind() == std::io::ErrorKind::NotFound } }\n",
+        ),
+    ),
+    (
+        "src/ws.rs",
+        concat!(
+            "use std::collections::HashMap;\n",
+            "pub struct FarId(pub u32);\n",
+            "impl FarId { pub fn idx(&self) -> usize { self.0 as usize } }\n",
+            "pub struct Far { pub by: HashMap<String, Vec<FarId>> }\n",
+        ),
+    ),
+];
+
+/// Item 1 / RUST3-R3 / RUST3-1: a receiver built from std generics is typed level by level
+/// (a map of vectors yields vectors, whose elements are the ids), through `entry().or_default()`,
+/// `if let`, `match`, tuple patterns with a `_`, closures and function paths, in this file
+/// and through a field of a type declared in another one.
+#[test]
+fn rust_std_chains_reach_workspace_methods_through_every_container_level() {
+    let dag = build_calls_dag(
+        "rust_std_chains_reach_workspace_methods_through_every_container_level",
+        STD_CHAIN_SOURCES,
+    );
+    for from in ["a", "b", "f"] {
+        assert_edge_confidence(
+            &dag,
+            &format!("src/lib.rs::{from}"),
+            "src/lib.rs::Id.idx",
+            Confidence::Certain,
+        );
+    }
+    for from in ["c", "d", "e", "j", "k", "o", "q", "t"] {
+        assert_edge_confidence(
+            &dag,
+            &format!("src/lib.rs::{from}"),
+            "src/lib.rs::Node.work",
+            Confidence::Certain,
+        );
+    }
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::j",
+        "src/lib.rs::Node.label",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::k",
+        "src/lib.rs::Node.all",
+        Confidence::Certain,
+    );
+    // Across files: the field's type is declared in `ws.rs`.
+    for from in ["l", "m"] {
+        assert_edge_confidence(
+            &dag,
+            &format!("src/lib.rs::{from}"),
+            "src/ws.rs::FarId.idx",
+            Confidence::Certain,
+        );
+    }
+    // Never a method of the container the element came out of, nor of the other file's
+    // same-named method.
+    for from in ["a", "b", "f", "l", "m"] {
+        let ids = ext_ids(&dag, &format!("src/lib.rs::{from}"));
+        assert!(
+            !ids.iter().any(|id| id.rsplit('.').next() == Some("idx")),
+            "{from}: {ids:?}"
+        );
+    }
+    for from in ["a", "b", "f"] {
+        assert_no_edge_any_confidence(&dag, &format!("src/lib.rs::{from}"), "src/ws.rs::FarId.idx");
+    }
+    for from in ["l", "m"] {
+        assert_no_edge_any_confidence(&dag, &format!("src/lib.rs::{from}"), "src/lib.rs::Id.idx");
+    }
+}
+
+/// RUST3-R3 / RUST3-5: no boundary names a method its std type does not have. A receiver
+/// the chain model types wrongly (`.and_then(|open| open.saturating_add(1))` on what a
+/// cross-file function returns) is reported, not named `ext::..String.saturating_add`; a
+/// range of untyped integers is the iterator or the range it is, never `ext::core.rev`; a
+/// closure called where it is written is no call of its own; a byte string is a slice.
+#[test]
+fn rust_std_boundaries_name_only_methods_the_type_has() {
+    let files: &[(&str, &str)] = &[
+        PKG,
+        (
+            "src/lib.rs",
+            concat!(
+                "pub mod far;\n",
+                "pub fn a(cp: u32) -> bool { (0x10000..=0x10_FFFF).contains(&cp) }\n",
+                "pub fn b() -> usize { let mut n = 0_usize; for j in (0..16).rev() { n = n.saturating_add(j); } n }\n",
+                "pub fn c() -> i32 { let r = (|| -> Result<i32, ()> { Ok(d()) })(); r.unwrap_or(0) }\n",
+                "pub fn d() -> i32 { 1 }\n",
+                "pub fn e() -> usize { b\"abc\".as_slice().len() }\n",
+                "pub fn f(lo: u8, hi: u8, x: u8) -> bool { (lo..hi).contains(&x) }\n",
+                "pub fn g() -> usize { far::name().saturating_add(1) }\n",
+                "pub fn h() -> usize { far::names().idx() }\n",
+            ),
+        ),
+        (
+            "src/far.rs",
+            "pub fn name() -> String { String::new() }\npub fn names() -> Vec<String> { Vec::new() }\n",
+        ),
+    ];
+    let dag = build_calls_dag("rust_std_boundaries_name_only_methods_the_type_has", files);
+    for (from, id) in [
+        ("a", "ext::core::ops.RangeInclusive.contains"),
+        ("b", "ext::core::iter.Iterator.rev"),
+        ("c", "ext::core::result.Result.unwrap_or"),
+        ("e", "ext::core::slice.as_slice"),
+        ("f", "ext::core::ops.Range.contains"),
+    ] {
+        let ids = ext_ids(&dag, &format!("src/lib.rs::{from}"));
+        assert!(ids.contains(&id), "{from} should reach {id}: {ids:?}");
+    }
+    assert_edge_confidence(&dag, "src/lib.rs::c", "src/lib.rs::d", Confidence::Certain);
+    let all = ext_ids(&dag, "");
+    for wrong in [
+        "ext::core.contains",
+        "ext::core.rev",
+        "__call__",
+        "str.as_slice",
+        "String.saturating_add",
+        "Vec.idx",
+    ] {
+        assert!(
+            !all.iter().any(|id| id.ends_with(wrong)),
+            "no id should end with {wrong}: {all:?}"
+        );
+    }
+    for expression in ["far::name().saturating_add()", "far::names().idx()"] {
+        uhdiff_test_harness::assert_unresolved_reason(
+            &dag,
+            "src/lib.rs",
+            expression,
+            "method not found on receiver type",
+        );
+    }
+    let audit = uhdiff_test_harness::audit_calls(
+        "rust_std_boundaries_name_only_methods_the_type_has_audit",
+        &registry(),
+        files,
+    );
+    uhdiff_test_harness::assert_no_silent_calls(&audit);
+}
+
+/// The file of `#[cfg(test)] mod name;` is test code, as are the files of the modules it
+/// declares in turn; `cfg(all(test, ..))` is test-only, `cfg(any(test, ..))` is not, and a
+/// file some declaration compiles outside tests is not.
+#[test]
+fn rust_cfg_test_module_files_are_test_code() {
+    let dag = uhdiff_test_harness::build_calls_dag_with_tests(
+        "rust_cfg_test_module_files_are_test_code",
+        &registry(),
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "#[cfg(test)]\nmod checks;\n",
+                    "#[cfg(all(test, feature = \"slow\"))]\nmod slow;\n",
+                    "#[cfg(any(test, feature = \"util\"))]\nmod util;\n",
+                    "mod prod;\n",
+                    "pub fn real() -> i32 { prod::run() }\n",
+                ),
+            ),
+            (
+                "src/checks.rs",
+                "mod deep;\npub fn helper() -> i32 { deep::inner() + crate::real() }\n",
+            ),
+            ("src/checks/deep.rs", "pub fn inner() -> i32 { 1 }\n"),
+            ("src/slow.rs", "pub fn crawl() -> i32 { 1 }\n"),
+            ("src/util.rs", "pub fn shared() -> i32 { 1 }\n"),
+            ("src/prod.rs", "pub fn run() -> i32 { 1 }\n"),
+        ],
+    );
+    for (id, is_test) in [
+        ("src/checks.rs::helper", true),
+        ("src/checks/deep.rs::inner", true),
+        ("src/slow.rs::crawl", true),
+        ("src/util.rs::shared", false),
+        ("src/prod.rs::run", false),
+        ("src/lib.rs::real", false),
+    ] {
+        assert_eq!(uhdiff_test_harness::node(&dag, id).is_test, is_test, "{id}");
+    }
+    assert_edge_confidence(
+        &dag,
+        "src/checks.rs::helper",
+        "src/checks/deep.rs::inner",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/checks.rs::helper",
+        "src/lib.rs::real",
+        Confidence::Certain,
+    );
+}
+
+/// An unsuffixed integer literal takes its type from how the variable is used afterwards
+/// (an index into a std sequence, the other operand of arithmetic), and stays untyped when
+/// no use decides it or the use is an argument of a workspace method. Paths through an
+/// imported std module are named as the fully spelled path is.
+#[test]
+fn rust_integer_literals_are_typed_by_their_uses() {
+    let dag = build_calls_dag(
+        "rust_integer_literals_are_typed_by_their_uses",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "use std::fs;\nuse std::io;\n",
+                    "pub fn a(bytes: &[u8]) -> usize { let mut idx = 0; while let Some(&b) = bytes.get(idx) { if b == 0 { break; } idx = idx.saturating_add(1); } idx }\n",
+                    "pub fn b(n: u32) -> u32 { let mut acc = 0; acc += n; acc.saturating_mul(2) }\n",
+                    "pub fn c(line: &str) -> usize { let start = 0; let _ = line.get(start..); start.saturating_add(1) }\n",
+                    "pub fn d() -> i64 { let x = 0; x.saturating_add(1) }\n",
+                    "pub struct Mine; impl Mine { pub fn get(&self, _i: u32) -> u32 { 0 } }\n",
+                    "pub fn e(m: &Mine) -> u32 { let k = 0; let _ = m.get(k); k.saturating_add(1) }\n",
+                    "pub fn f(v: &[u8], n: u64) -> u64 { let idx = 0; { let idx = n; let _ = idx.saturating_add(1); } let _ = v[idx]; 0 }\n",
+                    "pub fn p() -> io::Result<fs::File> { fs::File::open(\"a\") }\n",
+                    "pub fn q() -> io::Error { io::Error::other(\"x\") }\n",
+                ),
+            ),
+        ],
+    );
+    for (from, id) in [
+        ("a", "ext::core::primitive.usize.saturating_add"),
+        ("b", "ext::core::primitive.u32.saturating_mul"),
+        ("c", "ext::core::primitive.usize.saturating_add"),
+        ("f", "ext::core::primitive.u64.saturating_add"),
+        ("p", "ext::std::fs.File.open"),
+        ("q", "ext::std::io.Error.other"),
+    ] {
+        let ids = ext_ids(&dag, &format!("src/lib.rs::{from}"));
+        assert!(ids.contains(&id), "{from} should reach {id}: {ids:?}");
+    }
+    for from in ["d", "e"] {
+        let ids = ext_ids(&dag, &format!("src/lib.rs::{from}"));
+        assert!(
+            !ids.iter().any(|id| id.ends_with(".saturating_add")),
+            "{from}: the literal's type is not decided, so its method is not named: {ids:?}"
+        );
+    }
+    let all = ext_ids(&dag, "");
+    assert!(
+        !all.iter().any(|id| id.starts_with("ext::std.")),
+        "a std path is named by its `::` module path: {all:?}"
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::e",
+        "src/lib.rs::Mine.get",
+        Confidence::Certain,
+    );
+}
+
+/// RUST3-1 / RUST3-5: a std method is named by the type of its receiver, not guessed from
+/// the method's name: `usize::min`, `str::find`, the iterator a range is, `Cow::into_owned`,
+/// and nothing at all on an error whose type is not known.
+#[test]
+fn rust_std_methods_are_named_by_the_receiver_type() {
+    let dag = build_calls_dag(
+        "rust_std_methods_are_named_by_the_receiver_type",
+        STD_CHAIN_SOURCES,
+    );
+    for (from, id) in [
+        ("g", "ext::core::primitive.usize.min"),
+        ("g", "ext::core::primitive.usize.saturating_add"),
+        ("h", "ext::core::primitive.str.find"),
+        ("h", "ext::core::primitive.str.split_at"),
+        ("h", "ext::core::primitive.usize.saturating_sub"),
+        ("i", "ext::alloc::borrow.Cow.into_owned"),
+        ("q", "ext::alloc::string.String.len"),
+        ("r", "ext::core::iter.Iterator.map"),
+        ("r", "ext::core::iter.Iterator.rev"),
+        ("r", "ext::core::primitive.usize.saturating_add"),
+        ("s", "ext::core::ops.Range.contains"),
+    ] {
+        let ids = ext_ids(&dag, &format!("src/lib.rs::{from}"));
+        assert!(ids.contains(&id), "{from} should reach {id}: {ids:?}");
+    }
+    let all = ext_ids(&dag, "");
+    for wrong in [
+        "Option.min",
+        "Option.saturating_add",
+        "Option.saturating_sub",
+        "String.find",
+        "Result.kind",
+        "ext::core.map",
+        "ext::core.rev",
+        "ext::core.contains",
+        "ext::core.saturating_add",
+        "str.into_owned",
+        "String.into_owned",
+    ] {
+        assert!(
+            !all.iter().any(|id| id.ends_with(wrong)),
+            "no id should end with {wrong}: {all:?}"
+        );
+    }
+}
+
+/// RUST3-2: a call of a function value is never dropped. A local holding one function
+/// reaches it; one of several (an `if`/`match` value, a reassignment) reaches each
+/// possibly; a table, a field or a parameter is an unresolved call through that value; and
+/// a function named as a value (an array element, a callback) is a `function_ref` edge.
+#[test]
+fn rust_function_values_are_called_or_reported() {
+    use uhdiff_hir::edge::DispatchKind;
+    use uhdiff_test_harness::{PossibleReason, assert_possible_edge, assert_unresolved_reason};
+
+    let files = &[
+        PKG,
+        (
+            "src/lib.rs",
+            concat!(
+                "pub fn add(a: i32) -> i32 { a + 1 }\n",
+                "pub fn sub(a: i32) -> i32 { a - 1 }\n",
+                "pub fn process(_x: &i32) {}\n",
+                "pub struct H { pub f: fn(i32) -> i32, pub cb: Box<dyn Fn(i32) -> i32> }\n",
+                "impl H {\n",
+                "    fn helper(x: i32) -> i32 { x }\n",
+                "    pub fn call_field(&self, x: i32) -> i32 { (self.f)(x) + (self.cb)(x) }\n",
+                "    pub fn refs(&self, v: Vec<i32>) -> Vec<i32> { v.iter().for_each(process); v.into_iter().map(Self::helper).collect() }\n",
+                "}\n",
+                "pub fn branchy(c: bool, x: i32) -> i32 { let op = if c { add } else { sub }; op(x) }\n",
+                "pub fn table(x: i32) -> i32 { let t: [fn(i32) -> i32; 2] = [add, sub]; t[0](x) }\n",
+                "pub fn by_match(k: u8, x: i32) -> i32 { let f = match k { 0 => add, _ => sub }; f(x) }\n",
+                "pub fn make_adder() -> impl Fn(i32) -> i32 { |x| add(x) }\n",
+                "pub fn use_adder() -> i32 { make_adder()(1) }\n",
+                "pub fn typed_local(x: i32) -> i32 { let g: fn(i32) -> i32 = add; g(x) }\n",
+                "pub const OPS: [fn(i32) -> i32; 2] = [add, sub];\n",
+                "pub fn const_table(x: i32) -> i32 { OPS[1](x) }\n",
+                "pub fn shadowed(add: fn(i32) -> i32, x: i32) -> i32 { add(x) }\n",
+                "pub const F: fn(i32) -> i32 = add;\n",
+                "pub fn const_ptr(x: i32) -> i32 { F(x) }\n",
+                "pub fn reassigned(c: bool, x: i32) -> i32 { let mut g = add; if c { g = sub; } g(x) }\n",
+                "pub fn closure_param(v: Vec<i32>) -> Vec<i32> { let run = |sub: fn(i32) -> i32| sub(1); v.into_iter().map(|x| x + run(add)).collect() }\n",
+            ),
+        ),
+    ];
+    let dag = build_calls_dag("rust_function_values_are_called_or_reported", files);
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::typed_local",
+        "src/lib.rs::add",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::typed_local", "src/lib.rs::sub");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::const_ptr",
+        "src/lib.rs::add",
+        Confidence::Certain,
+    );
+    for from in ["branchy", "by_match", "reassigned"] {
+        for to in ["add", "sub"] {
+            assert_possible_edge(
+                &dag,
+                &format!("src/lib.rs::{from}"),
+                &format!("src/lib.rs::{to}"),
+                PossibleReason::ReassignableBinding,
+            );
+        }
+    }
+    // A parameter named like a function shadows it: the call goes through the value.
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::shadowed", "src/lib.rs::add");
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::closure_param", "src/lib.rs::sub");
+    for (expression, reason) in [
+        ("self.f()", "call through a function-typed field"),
+        ("self.cb()", "call through a function-typed field"),
+        ("t()", "call through a local value"),
+        ("add()", "call through a function-typed value"),
+        ("sub()", "call through a function-typed value"),
+    ] {
+        assert_unresolved_reason(&dag, "src/lib.rs", expression, reason);
+    }
+    assert_unresolved_call(&dag, "src/lib.rs", "make_adder()()");
+    assert_unresolved_call(&dag, "src/lib.rs", "OPS");
+    for (from, to) in [
+        ("H.refs", "process"),
+        ("H.refs", "H.helper"),
+        ("table", "add"),
+        ("table", "sub"),
+        ("module-init", "add"),
+        ("module-init", "sub"),
+    ] {
+        let edge = dag
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.from.ends_with(&format!("src/lib.rs::{from}"))
+                    && edge.to.ends_with(&format!("src/lib.rs::{to}"))
+            })
+            .unwrap_or_else(|| panic!("{from} -> {to} missing: {:?}", dag.edges));
+        assert_eq!(edge.dispatch, DispatchKind::FunctionRef, "{from} -> {to}");
+    }
+    let audit = uhdiff_test_harness::audit_calls("rust_function_values_audit", &registry(), files);
+    uhdiff_test_harness::assert_no_silent_calls(&audit);
+}
+
+/// RUST3-3 / item 4: the calls in the initializers of statics, constants, lazies,
+/// `thread_local!`s and associated constants have a caller: the file's one `module-init`
+/// initializer node. A file whose constants call nothing has none.
+#[test]
+fn rust_static_and_const_initializers_have_a_caller() {
+    let dag = build_calls_dag(
+        "rust_static_and_const_initializers_have_a_caller",
+        &[
+            PKG,
+            ("src/lib.rs", "pub mod plain;\npub mod inits;\n"),
+            (
+                "src/inits.rs",
+                concat!(
+                    "use std::cell::RefCell;\n",
+                    "use std::sync::LazyLock;\n",
+                    "pub const fn cfn() -> u32 { 3 }\n",
+                    "pub fn build() -> Vec<u32> { Vec::new() }\n",
+                    "pub fn mk() -> u32 { 7 }\n",
+                    "pub fn tl() -> u32 { 8 }\n",
+                    "pub fn unused() -> u32 { 9 }\n",
+                    "pub struct Reg;\n",
+                    "impl Reg { pub fn new() -> Self { Reg } pub fn get(&self) -> u32 { 1 } }\n",
+                    "pub const C: u32 = cfn() + 1;\n",
+                    "pub static S: u32 = cfn();\n",
+                    "pub static L: LazyLock<Vec<u32>> = LazyLock::new(|| build());\n",
+                    "pub static R: LazyLock<Reg> = LazyLock::new(Reg::new);\n",
+                    "thread_local! { static TL: RefCell<u32> = RefCell::new(tl()); }\n",
+                    "pub struct Cfg;\n",
+                    "impl Cfg { pub const N: u32 = mk(); }\n",
+                    "pub fn use_r() -> u32 { R.get() + C + S }\n",
+                ),
+            ),
+            (
+                "src/plain.rs",
+                "pub const LIMIT: usize = 3;\npub static NAME: &str = \"x\";\npub fn f() -> usize { LIMIT }\n",
+            ),
+        ],
+    );
+    for to in ["cfn", "build", "mk", "tl", "Reg.new"] {
+        assert_edge_confidence(
+            &dag,
+            "src/inits.rs::module-init",
+            &format!("src/inits.rs::{to}"),
+            Confidence::Certain,
+        );
+    }
+    assert_no_edge_any_confidence(&dag, "src/inits.rs::module-init", "src/inits.rs::unused");
+    assert_no_edge_any_confidence(&dag, "src/inits.rs::module-init", "src/inits.rs::Reg.get");
+    assert_edge_confidence(
+        &dag,
+        "src/inits.rs::use_r",
+        "src/inits.rs::Reg.get",
+        Confidence::Certain,
+    );
+    assert!(
+        !dag.edges
+            .iter()
+            .any(|edge| edge.from.contains("src/plain.rs::module-init")),
+        "constants that call nothing need no initializer node: {:?}",
+        dag.edges
+    );
+}
+
+/// RUST3-4: the alias an expression path is lowered through (`crate__x__Gone`) is never
+/// part of what is reported: neither an unresolved call's text nor an external id.
+#[test]
+fn rust_path_aliases_never_reach_reported_text() {
+    let dag = build_calls_dag(
+        "rust_path_aliases_never_reach_reported_text",
+        &[
+            PKG,
+            ("src/lib.rs", "pub mod x;\npub mod user;\n"),
+            (
+                "src/x.rs",
+                "pub struct Thing;\nimpl Thing { pub fn new() -> Self { Thing } }\n",
+            ),
+            (
+                "src/user.rs",
+                concat!(
+                    "pub fn u1() { crate::x::Gone::make(); }\n",
+                    "pub fn u2() { crate::x::Thing::nope(); }\n",
+                    "pub fn u3() -> u32 { crate::x::Thing::new().missing().len() }\n",
+                    "pub fn u4() { let _ = tokio::runtime::Builder::new_multi_thread().enable_all().build(); }\n",
+                ),
+            ),
+        ],
+    );
+    for call in &dag.unresolved_internal {
+        assert!(!call.expression.contains("__"), "{call:?}");
+    }
+    for edge in &dag.edges {
+        assert!(
+            !edge.to.contains("__") && !edge.from.contains("__"),
+            "{edge:?}"
+        );
+    }
+    assert_unresolved_call(&dag, "src/user.rs", "crate::x::Gone.make()");
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::u3",
+        "src/x.rs::Thing.new",
+        Confidence::Certain,
+    );
+}
+
+/// A re-export under another name (`pub use inner::rf as rfn;`, `pub use Orig as Renamed;`)
+/// reaches the function and the type it renames from another file.
+#[test]
+fn rust_renamed_reexports_reach_the_original() {
+    let dag = build_calls_dag(
+        "rust_renamed_reexports_reach_the_original",
+        &[
+            PKG,
+            ("src/lib.rs", "pub mod re;\npub mod user;\n"),
+            (
+                "src/re.rs",
+                concat!(
+                    "mod inner {\n",
+                    "    pub fn rfn() -> i32 { 1 }\n",
+                    "    pub fn other() -> i32 { 2 }\n",
+                    "    pub struct Orig;\n",
+                    "    impl Orig { pub fn new() -> Self { Orig } pub fn work(&self) {} }\n",
+                    "}\n",
+                    "pub use inner::rfn as rf;\n",
+                    "pub use inner::Orig as Renamed;\n",
+                ),
+            ),
+            (
+                "src/user.rs",
+                concat!(
+                    "use crate::re;\n",
+                    "use crate::re::Renamed;\n",
+                    "pub fn a() -> i32 { re::rf() }\n",
+                    "pub fn b() { Renamed::new().work(); }\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::a",
+        "src/re.rs::rfn",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/user.rs::a", "src/re.rs::other");
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::b",
+        "src/re.rs::Orig.new",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::b",
+        "src/re.rs::Orig.work",
+        Confidence::Certain,
+    );
+}
+
+/// The declarations of the cross-file typing tests: a generic alias of a std map, a tuple
+/// returned by a function, and a same-named decoy type in another module.
+const TYPING_FILES: [(&str, &str); 4] = [
+    PKG,
+    (
+        "src/lib.rs",
+        "pub mod fx;\npub mod model;\npub mod other;\npub mod user;\n",
+    ),
+    (
+        "src/fx.rs",
+        concat!(
+            "use std::collections::HashMap;\n",
+            "use std::hash::BuildHasherDefault;\n",
+            "pub struct Hasher;\n",
+            "pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Hasher>>;\n",
+        ),
+    ),
+    (
+        "src/model.rs",
+        concat!(
+            "use crate::fx::FxMap;\n",
+            "pub struct Id(pub u32);\n",
+            "pub struct Entry { pub label: String, pub id: Id }\n",
+            "impl Entry {\n",
+            "    pub fn label(&self) -> &str { &self.label }\n",
+            "    pub fn touch(&mut self) {}\n",
+            "}\n",
+            "pub struct Index {\n",
+            "    pub files: Vec<Entry>,\n",
+            "    pub groups: FxMap<u32, Vec<Entry>>,\n",
+            "}\n",
+            "impl Index {\n",
+            "    pub fn each(&self, mut visit: impl FnMut(&Entry, usize)) {\n",
+            "        for (idx, entry) in self.files.iter().enumerate() { visit(entry, idx); }\n",
+            "    }\n",
+            "}\n",
+            "pub fn two(index: &Index) -> (Option<&Entry>, Option<&Entry>) {\n",
+            "    (index.files.first(), None)\n",
+            "}\n",
+            "pub fn build() -> Index { todo!() }\n",
+            "pub fn opaque() -> impl Sized { 0_u8 }\n",
+        ),
+    ),
+];
+
+/// A receiver whose type takes another file's declarations to finish (the tuple a workspace
+/// function returns, a generic alias of a std map) is typed by the workspace: the std
+/// boundary is named, and nothing is left an opaque chain. A value no declaration types
+/// stays unresolved.
+#[test]
+fn rust_receiver_typed_through_another_files_declarations() {
+    let mut files = TYPING_FILES.to_vec();
+    files.push((
+        "src/other.rs",
+        "pub struct Entry;\nimpl Entry { pub fn label(&self) -> u8 { 0 } }\n",
+    ));
+    files.push((
+        "src/user.rs",
+        concat!(
+            "use crate::model::{build, opaque, two};\n",
+            "pub fn tuple_return() {\n",
+            "    let index = build();\n",
+            "    let (_first, second) = two(&index);\n",
+            "    let labels = second.map_or_else(Vec::new, |entry| vec![entry.label()]);\n",
+            "    let _ = labels.len();\n",
+            "}\n",
+            "pub fn alias_generic() {\n",
+            "    let mut index = build();\n",
+            "    index.groups.entry(1).or_default().clear();\n",
+            "}\n",
+            "pub fn stays_unknown() {\n",
+            "    let thing = opaque();\n",
+            "    let _ = thing.label();\n",
+            "}\n",
+        ),
+    ));
+    let dag = build_calls_dag(
+        "rust_receiver_typed_through_another_files_declarations",
+        &files,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::tuple_return",
+        "src/model.rs::Entry.label",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(
+        &dag,
+        "src/user.rs::tuple_return",
+        "src/other.rs::Entry.label",
+    );
+    assert_external_edge(&dag, "src/user.rs::tuple_return", "alloc::vec.Vec.len");
+    assert_external_edge(
+        &dag,
+        "src/user.rs::alias_generic",
+        "std::collections::hash_map.Entry.or_default",
+    );
+    assert_external_edge(&dag, "src/user.rs::alias_generic", "alloc::vec.Vec.clear");
+    assert!(
+        dag.opaque_external_chains.is_empty(),
+        "no chain is left opaque: {:?}",
+        dag.opaque_external_chains
+    );
+    assert_unresolved_call(&dag, "src/user.rs", "thing.label()");
+    assert_no_edge_any_confidence(
+        &dag,
+        "src/user.rs::stays_unknown",
+        "src/model.rs::Entry.label",
+    );
+}
+
+/// `let mut kept = None;` and `let mut all = Vec::new();` take their type from what first
+/// fills them, inside a closure too; a variable filled with a value of no known type stays
+/// untyped.
+#[test]
+fn rust_container_filled_after_declaration_takes_the_filled_type() {
+    let mut files = TYPING_FILES.to_vec();
+    files.push((
+        "src/user.rs",
+        concat!(
+            "use crate::model::{build, opaque};\n",
+            "pub fn filled_later() {\n",
+            "    let mut kept = None;\n",
+            "    let mut all = Vec::new();\n",
+            "    build().each(|entry, _idx| { all.push(entry.label().len()); });\n",
+            "    for found in build().files { kept = Some(found); }\n",
+            "    if let Some(mut entry) = kept { entry.touch(); }\n",
+            "    let _ = all.len();\n",
+            "}\n",
+            "pub fn filled_with_unknown() {\n",
+            "    let mut kept = None;\n",
+            "    kept = Some(opaque());\n",
+            "    if let Some(thing) = kept { thing.touch(); }\n",
+            "}\n",
+        ),
+    ));
+    let dag = build_calls_dag(
+        "rust_container_filled_after_declaration_takes_the_filled_type",
+        &files,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::filled_later",
+        "src/model.rs::Entry.touch",
+        Confidence::Certain,
+    );
+    assert_external_edge(&dag, "src/user.rs::filled_later", "alloc::vec.Vec.len");
+    assert_unresolved_call(&dag, "src/user.rs", "thing.touch()");
+    assert_no_edge_any_confidence(
+        &dag,
+        "src/user.rs::filled_with_unknown",
+        "src/model.rs::Entry.touch",
+    );
+}
+
+/// Std values the type tables follow: a raw pointer has the pointer's own methods, a
+/// `Command`'s output has the fields std declares (`status` is an `ExitStatus`, never a
+/// member path of `Output`), and the error of `duration_since` is a `SystemTimeError`.
+#[test]
+fn rust_std_pointer_process_and_time_receivers_are_typed() {
+    let dag = build_calls_dag(
+        "rust_std_pointer_process_and_time_receivers_are_typed",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "use std::process::Command;\n",
+                    "use std::time::{SystemTime, UNIX_EPOCH};\n",
+                    "pub fn raw(bytes: &[u8]) -> u8 {\n",
+                    "    let ptr = bytes.as_ptr();\n",
+                    "    unsafe { *ptr.add(1) }\n",
+                    "}\n",
+                    "pub fn run() -> bool {\n",
+                    "    let out = Command::new(\"git\").arg(\"status\").output().expect(\"spawn\");\n",
+                    "    out.status.success()\n",
+                    "}\n",
+                    "pub fn stamp() -> u64 {\n",
+                    "    match SystemTime::now().duration_since(UNIX_EPOCH) {\n",
+                    "        Ok(dur) => dur.as_secs(),\n",
+                    "        Err(err) => err.duration().as_secs(),\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_external_edge(&dag, "src/lib.rs::raw", "core::primitive.pointer.add");
+    assert_external_edge(&dag, "src/lib.rs::run", "std::process.ExitStatus.success");
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::stamp",
+        "std::time.SystemTimeError.duration",
+    );
+    assert!(
+        dag.external_boundaries
+            .iter()
+            .all(|boundary| !boundary.id.contains("Output.status")),
+        "a field of a std struct is no member path of a boundary id"
+    );
+    assert!(
+        dag.unresolved_internal.is_empty() && dag.opaque_external_chains.is_empty(),
+        "every receiver is typed: {:?} {:?}",
+        dag.unresolved_internal,
+        dag.opaque_external_chains
+    );
+}
+
+/// RUST3-5: one std API has one boundary id, `ext::<crate>::<module>.<Type>.<member>`,
+/// whether the path spells the module in full or goes through an imported one
+/// (`use std::io; io::BufWriter::..`). No id joins the crate root and a module with a dot.
+#[test]
+fn rust_std_boundary_ids_are_canonical() {
+    let dag = build_calls_dag(
+        "rust_std_boundary_ids_are_canonical",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "use std::collections::BinaryHeap;\n",
+                    "use std::fs;\n",
+                    "use std::io::{self, Write};\n",
+                    "use std::path::Path;\n",
+                    "use std::process::Command;\n",
+                    "use std::thread;\n",
+                    "pub fn writer() -> io::Result<()> {\n",
+                    "    let mut out = io::BufWriter::with_capacity(8, io::stdout());\n",
+                    "    out.flush()\n",
+                    "}\n",
+                    "pub fn named() {\n",
+                    "    let _ = thread::Builder::new().name(\"x\".to_owned());\n",
+                    "}\n",
+                    "pub fn open() -> io::Result<u64> {\n",
+                    "    let file = fs::File::open(\"a\")?;\n",
+                    "    Ok(file.metadata()?.len())\n",
+                    "}\n",
+                    "pub fn heap() -> Option<u32> {\n",
+                    "    let mut heap: BinaryHeap<u32> = BinaryHeap::new();\n",
+                    "    heap.push(1);\n",
+                    "    heap.pop()\n",
+                    "}\n",
+                    "pub fn status() -> bool {\n",
+                    "    Command::new(\"x\").output().is_ok_and(|out| out.status.success())\n",
+                    "}\n",
+                    "pub fn child_stdio() {\n",
+                    "    if let Ok(mut child) = Command::new(\"x\").spawn() {\n",
+                    "        let _ = child.stdin.take();\n",
+                    "        let _ = child.stdout.take();\n",
+                    "        let _ = child.stderr.take();\n",
+                    "    }\n",
+                    "}\n",
+                    "pub fn iters_and_macros(items: Vec<u8>, path: &Path) -> String {\n",
+                    "    let _pkg = std::env!(\"CARGO_PKG_NAME\");\n",
+                    "    let mut peek = items.iter().peekable();\n",
+                    "    let _ = peek.peek();\n",
+                    "    path.display().to_string()\n",
+                    "}\n",
+                    "pub fn other() -> io::Error { io::Error::other(\"x\") }\n",
+                ),
+            ),
+        ],
+    );
+    assert_external_edge(&dag, "src/lib.rs::writer", "ext::std::io.BufWriter.flush");
+    assert_external_edge(&dag, "src/lib.rs::named", "ext::std::thread.Builder.name");
+    assert_external_edge(&dag, "src/lib.rs::open", "ext::std::fs.File.open");
+    assert_external_edge(&dag, "src/lib.rs::open", "ext::std::fs.Metadata.len");
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::heap",
+        "ext::std::collections.BinaryHeap.pop",
+    );
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::status",
+        "ext::std::process.ExitStatus.success",
+    );
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::child_stdio",
+        "ext::core::option.Option.take",
+    );
+    assert_external_edge(&dag, "src/lib.rs::iters_and_macros", "ext::std.env!");
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::iters_and_macros",
+        "ext::core::iter.Peekable.peek",
+    );
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::iters_and_macros",
+        "ext::alloc::string.ToString.to_string",
+    );
+    assert_external_edge(&dag, "src/lib.rs::other", "ext::std::io.Error.other");
+    for boundary in &dag.external_boundaries {
+        let Some(rest) = ["ext::std", "ext::core", "ext::alloc"]
+            .iter()
+            .find_map(|root| boundary.id.strip_prefix(root))
+        else {
+            continue;
+        };
+        let is_canonical_macro =
+            rest.starts_with('.') && rest.ends_with('!') && rest.matches('.').count() == 1;
+        let path = rest.strip_prefix("::");
+        assert!(
+            is_canonical_macro || path.is_some_and(|spelled| spelled.split('.').count() <= 3),
+            "`{}` is not canonical ext::<crate>::<module>.<Type>.<member> or ext::<crate>.<macro>!",
+            boundary.id
+        );
+    }
+}
+
+/// RUST3-7: a path that names the trait (`fmt::Display::fmt(&self.0, f)`) reaches only that
+/// trait's impl, and a method two traits give one type is the method of the trait in scope
+/// at the call. Where neither trait is imported the call stays ambiguous: both, `possible`.
+#[test]
+fn rust_named_or_in_scope_trait_selects_its_impl() {
+    let dag = build_calls_dag(
+        "rust_named_or_in_scope_trait_selects_its_impl",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "use std::fmt;\n",
+                    "pub mod ext;\n",
+                    "pub mod ext2;\n",
+                    "pub mod user;\n",
+                    "pub struct A;\n",
+                    "pub struct T;\n",
+                    "impl fmt::Display for T {\n",
+                    "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(\"d\") }\n",
+                    "}\n",
+                    "impl fmt::Debug for T {\n",
+                    "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(\"g\") }\n",
+                    "}\n",
+                    "pub struct W(pub T);\n",
+                    "impl fmt::Display for W {\n",
+                    "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n",
+                    "        fmt::Display::fmt(&self.0, f)\n",
+                    "    }\n",
+                    "}\n",
+                    "pub fn no_scope(a: &A) -> i32 { a.pretty() }\n",
+                ),
+            ),
+            (
+                "src/ext.rs",
+                concat!(
+                    "pub trait Pretty { fn pretty(&self) -> i32; }\n",
+                    "impl Pretty for crate::A { fn pretty(&self) -> i32 { 3 } }\n",
+                ),
+            ),
+            (
+                "src/ext2.rs",
+                concat!(
+                    "pub trait Pretty2 { fn pretty(&self) -> i32; }\n",
+                    "impl Pretty2 for crate::A { fn pretty(&self) -> i32 { 4 } }\n",
+                ),
+            ),
+            (
+                "src/user.rs",
+                concat!(
+                    "use crate::ext::Pretty;\n",
+                    "use crate::A;\n",
+                    "pub fn scoped(a: &A) -> i32 { a.pretty() }\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::W.fmt",
+        "src/lib.rs::T.fmt#8",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::W.fmt", "src/lib.rs::T.fmt#11");
+    assert_edge_confidence(
+        &dag,
+        "src/user.rs::scoped",
+        "src/ext.rs::A.pretty",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/user.rs::scoped", "src/ext2.rs::A.pretty");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::no_scope",
+        "src/ext.rs::A.pretty",
+        Confidence::Possible,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::no_scope",
+        "src/ext2.rs::A.pretty",
+        Confidence::Possible,
+    );
+}
+
+/// The file of a test-only module is test code wherever the module's name does not give
+/// its file: under `#[path = ".."]`, and declared out of line inside an inline
+/// `#[cfg(test)] mod`. A file a non-test declaration compiles too stays production code,
+/// and a `use super::..` from a `#[path]` module binds to its declaring file.
+#[test]
+fn rust_cfg_test_modules_by_path_and_nested_are_test_code() {
+    let files = [
+        PKG,
+        (
+            "src/lib.rs",
+            concat!(
+                "pub fn prod() -> i32 { 1 }\n",
+                "#[cfg(test)]\n",
+                "#[path = \"checks.rs\"]\n",
+                "mod foo;\n",
+                "#[cfg(test)]\n",
+                "mod unit {\n",
+                "    mod helpers;\n",
+                "}\n",
+                "#[path = \"shared/both.rs\"]\n",
+                "mod both;\n",
+                "#[cfg(test)]\n",
+                "#[path = \"shared/both.rs\"]\n",
+                "mod both_again;\n",
+            ),
+        ),
+        (
+            "src/checks.rs",
+            "use super::prod;\npub fn check_helper() -> i32 { prod() }\n",
+        ),
+        (
+            "src/unit/helpers.rs",
+            "pub fn make() -> i32 { crate::prod() }\n",
+        ),
+        ("src/shared/both.rs", "pub fn used_in_prod() -> i32 { 2 }\n"),
+    ];
+    let dag = uhdiff_test_harness::build_calls_dag_with_tests(
+        "rust_cfg_test_modules_by_path_and_nested_are_test_code",
+        &registry(),
+        &files,
+    );
+    let is_test = |id: &str| {
+        dag.nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|node| node.is_test)
+    };
+    assert_eq!(is_test("src/checks.rs::check_helper"), Some(true));
+    assert_eq!(is_test("src/unit/helpers.rs::make"), Some(true));
+    assert_eq!(is_test("src/shared/both.rs::used_in_prod"), Some(false));
+    assert_eq!(is_test("src/lib.rs::prod"), Some(false));
+    assert_edge_confidence(
+        &dag,
+        "src/checks.rs::check_helper",
+        "src/lib.rs::prod",
+        Confidence::Certain,
+    );
+
+    let prod_only = build_calls_dag(
+        "rust_cfg_test_modules_by_path_and_nested_are_test_code_excluded",
+        &files,
+    );
+    let prod_has = |id: &str| prod_only.nodes.iter().any(|node| node.id == id);
+    assert!(!prod_has("src/checks.rs::check_helper"));
+    assert!(!prod_has("src/unit/helpers.rs::make"));
+    assert!(prod_has("src/shared/both.rs::used_in_prod"));
+    assert!(prod_has("src/lib.rs::prod"));
+}
+
+/// T1 (`RUST4-1`): Block-local types stay isolated from file-level `Config` and other functions'
+/// blocks, even when they share the same type and method name.
+#[test]
+fn rust_fn_local_type_scoped_to_block() {
+    let dag = build_calls_dag(
+        "rust_fn_local_type_scoped_to_block",
+        &[
+            PKG,
+            (
+                "src/disk.rs",
+                "pub struct Config;\nimpl Config {\n    pub fn apply(&self) -> u8 { 1 }\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "mod disk;\n",
+                    "use crate::disk::Config;\n",
+                    "pub fn outer(c: &Config) -> u8 {\n",
+                    "    c.apply()\n",
+                    "}\n",
+                    "pub fn local() -> u8 {\n",
+                    "    struct Config;\n",
+                    "    impl Config {\n",
+                    "        fn apply(&self) -> u8 { 9 }\n",
+                    "    }\n",
+                    "    let c = Config;\n",
+                    "    c.apply()\n",
+                    "}\n",
+                    "pub fn sibling_blocks() -> u8 {\n",
+                    "    let a = {\n",
+                    "        struct Config;\n",
+                    "        impl Config {\n",
+                    "            fn apply(&self) -> u8 { 2 }\n",
+                    "        }\n",
+                    "        let x = Config;\n",
+                    "        x.apply()\n",
+                    "    };\n",
+                    "    let b = {\n",
+                    "        struct Config;\n",
+                    "        impl Config {\n",
+                    "            fn apply(&self) -> u8 { 3 }\n",
+                    "        }\n",
+                    "        let x = Config;\n",
+                    "        x.apply()\n",
+                    "    };\n",
+                    "    a + b\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::outer",
+        "src/disk.rs::Config.apply",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::outer", "src/lib.rs::local.Config.apply");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::local",
+        "src/lib.rs::local.Config.apply",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::local", "src/disk.rs::Config.apply");
+}
+
+/// T1 (`cache.rs:7243`): A function-local `use crate::cache;` paired with a shadowed local name
+/// still resolves deferred tuple-index / container chains through `cache::open()`.
+#[test]
+fn rust_fn_local_use_preserves_deferred_tuple_index_chain() {
+    let dag = build_calls_dag(
+        "rust_fn_local_use_preserves_deferred_tuple_index_chain",
+        &[
+            PKG,
+            (
+                "src/cache.rs",
+                concat!(
+                    "pub struct Shard;\n",
+                    "impl Shard {\n",
+                    "    pub fn edges(&self) -> usize { 1 }\n",
+                    "}\n",
+                    "pub fn open() -> Result<(Vec<Shard>, usize), ()> {\n",
+                    "    Ok((vec![Shard], 1))\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "mod cache;\n",
+                    "pub fn run() -> usize {\n",
+                    "    use crate::cache;\n",
+                    "    let (opened, _n) = cache::open().expect(\"open\");\n",
+                    "    opened[0].edges()\n",
+                    "}\n",
+                    "pub fn shadowed_use_open() -> usize {\n",
+                    "    use crate::cache::open;\n",
+                    "    let (opened, _n) = open().expect(\"open\");\n",
+                    "    opened[0].edges()\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::run",
+        "src/cache.rs::Shard.edges",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::shadowed_use_open",
+        "src/cache.rs::Shard.edges",
+        Confidence::Certain,
+    );
+}
+
+/// T2: Generic function return type inferred from closure return flows through `?` and method chains.
+#[test]
+fn rust_generic_fn_closure_return_inference() {
+    let dag = build_calls_dag(
+        "rust_generic_fn_closure_return_inference",
+        &[
+            PKG,
+            (
+                "src/parser.rs",
+                concat!(
+                    "pub struct Tree;\n",
+                    "impl Tree { pub fn root_id(&self) -> usize { 42 } }\n",
+                    "pub struct Report;\n",
+                    "impl Report { pub fn score(&self) -> usize { 7 } }\n",
+                    "pub fn parse_with<R, E>(f: impl FnOnce(&Tree) -> R) -> Result<R, E> {\n",
+                    "    let tree = Tree;\n",
+                    "    Ok(f(&tree))\n",
+                    "}\n",
+                    "pub fn build_report() -> Report { Report }\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "mod parser;\n",
+                    "use crate::parser::{build_report, parse_with};\n",
+                    "pub fn run() -> Result<usize, ()> {\n",
+                    "    let report = parse_with(|tree| {\n",
+                    "        let _ = tree.root_id();\n",
+                    "        build_report()\n",
+                    "    })?;\n",
+                    "    Ok(report.score())\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::run",
+        "src/parser.rs::Tree.root_id",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::run",
+        "src/parser.rs::build_report",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::run",
+        "src/parser.rs::Report.score",
+        Confidence::Certain,
+    );
+    assert!(
+        dag.opaque_external_chains.is_empty(),
+        "unexpected opaque chains: {:?}",
+        dag.opaque_external_chains
+    );
+}
+
+/// T2: Generic closure parameter inferred from sibling argument, while conflicting sibling types
+/// refuse to bind `T`.
+#[test]
+fn rust_generic_fn_closure_param_from_sibling_arg() {
+    let dag = build_calls_dag(
+        "rust_generic_fn_closure_param_from_sibling_arg",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub struct Item;\n",
+                    "impl Item { pub fn keep(&self) -> bool { true } }\n",
+                    "pub struct Foo;\n",
+                    "impl Foo { pub fn check(&self) -> bool { true } }\n",
+                    "pub struct Bar;\n",
+                    "impl Bar { pub fn check(&self) -> bool { false } }\n",
+                    "pub fn retain_from<T>(items: &mut Vec<T>, mut pred: impl FnMut(&T) -> bool) {\n",
+                    "    let _ = (items, &mut pred);\n",
+                    "}\n",
+                    "pub fn pick<T>(a: T, b: T, mut f: impl FnMut(&T) -> bool) -> bool {\n",
+                    "    f(&a) && f(&b)\n",
+                    "}\n",
+                    "pub fn test_retain(v: &mut Vec<Item>) {\n",
+                    "    retain_from(v, |x| x.keep());\n",
+                    "}\n",
+                    "pub fn test_conflict(foo: Foo, bar: Bar) -> bool {\n",
+                    "    pick(foo, bar, |x| x.check())\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::test_retain",
+        "src/lib.rs::Item.keep",
+        Confidence::Certain,
+    );
+    assert_no_certain_edge(&dag, "src/lib.rs::test_conflict", "src/lib.rs::Foo.check");
+    assert_no_certain_edge(&dag, "src/lib.rs::test_conflict", "src/lib.rs::Bar.check");
+}
+
+/// T2: Imported bare function passed as a combinator callback emits a `FunctionRef` edge and
+/// propagates its return type across combinators.
+#[test]
+fn rust_imported_bare_fn_callback_return() {
+    use uhdiff_hir::edge::DispatchKind;
+
+    let dag = build_calls_dag(
+        "rust_imported_bare_fn_callback_return",
+        &[
+            PKG,
+            (
+                "src/ast.rs",
+                concat!(
+                    "pub struct Node;\n",
+                    "impl Node { pub fn kind_id(&self) -> u16 { 1 } }\n",
+                    "pub fn first_named_child(_n: &Node) -> Option<Node> { Some(Node) }\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "mod ast;\n",
+                    "use crate::ast::{Node, first_named_child};\n",
+                    "pub fn inspect(root: Option<Node>) -> Option<u16> {\n",
+                    "    root.as_ref().and_then(first_named_child).map(|child| child.kind_id())\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::inspect",
+        "src/ast.rs::first_named_child",
+        Confidence::Certain,
+    );
+    let edge = dag
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.from.ends_with("src/lib.rs::inspect")
+                && edge.to.ends_with("src/ast.rs::first_named_child")
+        })
+        .unwrap_or_else(|| panic!("missing inspect -> first_named_child: {:?}", dag.edges));
+    assert_eq!(edge.dispatch, DispatchKind::FunctionRef);
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::inspect",
+        "src/ast.rs::Node.kind_id",
+        Confidence::Certain,
+    );
+}
+
+/// T2: `std::thread::scope` passes `Scope` to its closure and `ScopedJoinHandle::join()` unwraps
+/// the inner spawn return type.
+#[test]
+fn rust_std_thread_scope_and_spawn() {
+    let dag = build_calls_dag(
+        "rust_std_thread_scope_and_spawn",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub struct Job;\n",
+                    "impl Job { pub fn finish(&self) -> usize { 1 } }\n",
+                    "pub fn run() -> usize {\n",
+                    "    let job = std::thread::scope(|scope| {\n",
+                    "        let handle = scope.spawn(|| Job);\n",
+                    "        handle.join().unwrap()\n",
+                    "    });\n",
+                    "    job.finish()\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::run",
+        "src/lib.rs::Job.finish",
+        Confidence::Certain,
+    );
+    assert!(
+        dag.opaque_external_chains.is_empty(),
+        "unexpected opaque chains: {:?}",
+        dag.opaque_external_chains
+    );
+}
+
+/// T2: Explicit turbofish `mk::<Widget>()` types its return value, and trait-bound generics
+/// resolve without leaking concrete sibling types.
+#[test]
+fn rust_generic_turbofish_and_trait_bound_dispatch() {
+    let dag = build_calls_dag(
+        "rust_generic_turbofish_and_trait_bound_dispatch",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub trait Action { fn act(&self) -> u32; }\n",
+                    "pub struct Widget;\n",
+                    "impl Action for Widget { fn act(&self) -> u32 { 5 } }\n",
+                    "pub struct Other;\n",
+                    "impl Action for Other { fn act(&self) -> u32 { 6 } }\n",
+                    "pub fn mk<T>() -> T { loop {} }\n",
+                    "pub fn run_bound<T: Action>(target: &T) -> u32 { target.act() }\n",
+                    "pub fn call_turbo() -> u32 {\n",
+                    "    let w = mk::<Widget>();\n",
+                    "    w.act()\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::call_turbo",
+        "src/lib.rs::Widget.act",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::call_turbo", "src/lib.rs::Other.act");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::run_bound",
+        "src/lib.rs::Action.act",
+        Confidence::Certain,
+    );
+}
+
+/// T3 (`RUST4-3`): Module-level and function-local `thread_local!` declarations wrap `LocalKey<T>`,
+/// `LocalKey::with_borrow_mut` unwraps `RefCell<Option<Memo>>`, and `Option::get_or_insert_with`
+/// types the inserted `&mut Memo` slot cleanly without `untyped_stdlib` or bogus workspace edges.
+#[test]
+fn rust_thread_local_local_key_with_borrow_mut_option_insert() {
+    let dag = build_calls_dag(
+        "rust_thread_local_local_key_with_borrow_mut_option_insert",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "use std::cell::RefCell;\n",
+                    "pub struct Memo;\n",
+                    "impl Memo {\n",
+                    "    pub fn new() -> Self { Self }\n",
+                    "    pub fn reset(&mut self) {}\n",
+                    "}\n",
+                    "impl Default for Memo {\n",
+                    "    fn default() -> Self { Self::new() }\n",
+                    "}\n",
+                    "thread_local! {\n",
+                    "    /// Cached state with `const { ... }`.\n",
+                    "    pub(crate) static M1: RefCell<Option<Memo>> = const { RefCell::new(None) };\n",
+                    "    static M2: RefCell<Option<Memo>> = RefCell::new(None);\n",
+                    "    static BUF: RefCell<String> = RefCell::new(String::new());\n",
+                    "}\n",
+                    "pub fn use_module_tl() -> usize {\n",
+                    "    M1.with_borrow_mut(|slot| {\n",
+                    "        slot.get_or_insert_with(Memo::default).reset();\n",
+                    "    });\n",
+                    "    M2.with_borrow_mut(|slot| {\n",
+                    "        slot.get_or_insert_with(|| Memo::new()).reset();\n",
+                    "    });\n",
+                    "    M1.with(|cell| {\n",
+                    "        let borrowed = cell.borrow();\n",
+                    "        if let Some(mut m) = borrowed.as_ref().map(|_| Memo::new()) {\n",
+                    "            m.reset();\n",
+                    "        }\n",
+                    "    });\n",
+                    "    BUF.with_borrow(|s| s.len())\n",
+                    "}\n",
+                    "pub fn use_fn_local_tl() {\n",
+                    "    thread_local! {\n",
+                    "        static LOCAL_MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };\n",
+                    "    }\n",
+                    "    LOCAL_MEMO.with_borrow_mut(|slot| {\n",
+                    "        slot.get_or_insert_with(Memo::default).reset();\n",
+                    "    });\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::use_module_tl",
+        "src/lib.rs::Memo.reset",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::use_fn_local_tl",
+        "src/lib.rs::Memo.reset",
+        Confidence::Certain,
+    );
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::use_module_tl",
+        "alloc::string.String.len",
+    );
+    assert!(
+        dag.opaque_external_chains.is_empty(),
+        "unexpected opaque chains: {:?}",
+        dag.opaque_external_chains
+    );
+}
+
+/// T4: `$crate::__private::Err` / `$crate::__private::format_args!` inside `macro_rules!`
+/// transcribers and nested macro types do not leak `crate____private` unresolved calls.
+#[test]
+fn rust_macro_transcriber_dollar_crate_private_no_leak() {
+    let dag = build_calls_dag(
+        "rust_macro_transcriber_dollar_crate_private_no_leak",
+        &[
+            PKG,
+            (
+                "src/lib.rs",
+                concat!(
+                    "#[macro_export]\n",
+                    "macro_rules! mk {\n",
+                    "    ($x:expr) => {\n",
+                    "        if !$x {\n",
+                    "            return $crate::__private::Err($crate::__private::format_args!(\"bad\"));\n",
+                    "        }\n",
+                    "        let values: Vec<String> = Vec::new();\n",
+                    "        let _ = values;\n",
+                    "    };\n",
+                    "}\n",
+                    "pub fn caller() -> Result<(), String> {\n",
+                    "    mk!(true);\n",
+                    "    Ok(())\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::caller",
+        "src/lib.rs::mk",
+        Confidence::Certain,
+    );
+    assert!(
+        !dag.unresolved_internal.iter().any(
+            |call| call.expression.contains("__private") || call.expression.contains("crate::")
+        ),
+        "unexpected __private unresolved call: {:?}",
+        dag.unresolved_internal
+    );
+}
+
+/// T5: `?` (`try_expression`), `.into()`, `T::from`, `.parse::<T>()`, manual `Display::fmt` for
+/// `.to_string()`, `..Default::default()`, and node-free `#[derive(Default)]`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies ?, From, Into, FromStr, Display, Default, and derive across files"
+)]
+fn rust_try_question_mark_and_conversions() {
+    let dag = build_calls_dag(
+        "rust_try_question_mark_and_conversions",
+        &[
+            PKG,
+            (
+                "src/error.rs",
+                concat!(
+                    "pub struct LowErr;\n",
+                    "pub struct OtherErr;\n",
+                    "pub struct HighErr;\n",
+                    "impl From<LowErr> for HighErr {\n",
+                    "    fn from(_err: LowErr) -> Self { HighErr }\n",
+                    "}\n",
+                    "impl From<OtherErr> for HighErr {\n",
+                    "    fn from(_err: OtherErr) -> Self { HighErr }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "pub mod error;\n",
+                    "use std::fmt;\n",
+                    "use std::str::FromStr;\n",
+                    "use error::{HighErr, LowErr};\n",
+                    "pub struct SrcA;\n",
+                    "pub struct SrcB;\n",
+                    "pub struct Target(i32);\n",
+                    "impl From<SrcA> for Target {\n",
+                    "    fn from(_src: SrcA) -> Self { Target(1) }\n",
+                    "}\n",
+                    "impl From<SrcB> for Target {\n",
+                    "    fn from(_src: SrcB) -> Self { Target(2) }\n",
+                    "}\n",
+                    "pub struct Cfg;\n",
+                    "impl FromStr for Cfg {\n",
+                    "    type Err = HighErr;\n",
+                    "    fn from_str(_s: &str) -> Result<Self, Self::Err> { Ok(Cfg) }\n",
+                    "}\n",
+                    "pub struct Wrk;\n",
+                    "impl fmt::Display for Wrk {\n",
+                    "    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) }\n",
+                    "}\n",
+                    "#[derive(Default)]\n",
+                    "pub struct DerivedCfg;\n",
+                    "pub struct ManualCfg { pub x: i32 }\n",
+                    "impl Default for ManualCfg {\n",
+                    "    fn default() -> Self { ManualCfg { x: 0 } }\n",
+                    "}\n",
+                    "fn inner_low() -> Result<(), LowErr> { Ok(()) }\n",
+                    "pub fn outer_from() -> Result<(), HighErr> {\n",
+                    "    inner_low()?;\n",
+                    "    Ok(())\n",
+                    "}\n",
+                    "pub fn convs(a: SrcA, raw: &str, wrk: Wrk) -> Result<(), HighErr> {\n",
+                    "    let _t: Target = a.into();\n",
+                    "    let _cfg = raw.parse::<Cfg>()?;\n",
+                    "    let _s = wrk.to_string();\n",
+                    "    let _m = ManualCfg { x: 1, ..Default::default() };\n",
+                    "    let _d: DerivedCfg = Default::default();\n",
+                    "    Ok(())\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::outer_from",
+        "src/error.rs::HighErr.from#5",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(
+        &dag,
+        "src/lib.rs::outer_from",
+        "src/error.rs::HighErr.from#8",
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::convs",
+        "src/lib.rs::Target.from#9",
+        Confidence::Certain,
+    );
+    assert_no_edge_any_confidence(&dag, "src/lib.rs::convs", "src/lib.rs::Target.from#12");
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::convs",
+        "src/lib.rs::Cfg.from_str",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::convs",
+        "src/lib.rs::Wrk.fmt",
+        Confidence::Certain,
+    );
+    assert_edge_confidence(
+        &dag,
+        "src/lib.rs::convs",
+        "src/lib.rs::ManualCfg.default",
+        Confidence::Certain,
+    );
+    assert_external_edge(
+        &dag,
+        "src/lib.rs::convs",
+        "ext::core::default.Default.default",
+    );
+    assert!(
+        !dag.nodes
+            .iter()
+            .any(|node| node.id.contains("DerivedCfg.default")),
+        "#[derive(Default)] must stay node-free"
+    );
+}
+
+/// T10: `extern "C"` blocks with `#[link_name = "..."]` route calls to the C ABI symbol name.
+#[test]
+fn rust_cabi_link_name_routing() {
+    let dag = uhdiff_test_harness::build_calls_dag(
+        "rust_cabi_link_name_routing",
+        &polyglot_registry(),
+        &[
+            (
+                "rs/Cargo.toml",
+                "[package]\nname = \"cabi_test\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "csrc/math.c",
+                "int c_add(int a, int b) { return a + b; }\nint c_sub(int a, int b) { return a - b; }\n",
+            ),
+            (
+                "rs/src/lib.rs",
+                concat!(
+                    "unsafe extern \"C\" {\n",
+                    "    fn c_add(a: i32, b: i32) -> i32;\n",
+                    "    #[link_name = \"c_sub\"]\n",
+                    "    fn sub_alias(a: i32, b: i32) -> i32;\n",
+                    "}\n",
+                    "pub fn run() -> i32 {\n",
+                    "    unsafe { c_add(2, 3) + sub_alias(5, 1) }\n",
+                    "}\n",
+                ),
+            ),
+        ],
+    );
+    assert_edge(&dag, "rs/src/lib.rs::run", "csrc/math.c::c_add");
+    assert_edge(&dag, "rs/src/lib.rs::run", "csrc/math.c::c_sub");
 }

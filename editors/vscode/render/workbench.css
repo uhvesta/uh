@@ -1,0 +1,519 @@
+/* Mock VS Code workbench chrome for the render harness only. */
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--vscode-font-family);
+  font-size: 13px;
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+}
+
+.ci {
+  font-family: codicon, sans-serif;
+  font-size: 16px;
+  line-height: 1;
+  display: inline-block;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+}
+
+.wb {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.titlebar {
+  position: relative;
+  height: 35px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--vscode-titleBar-activeBackground);
+  color: var(--vscode-titleBar-activeForeground);
+  font-size: 12px;
+}
+
+.lights {
+  position: absolute;
+  left: 12px;
+  display: flex;
+  gap: 8px;
+}
+
+.lights i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ff5f57;
+}
+
+.lights i:nth-child(2) {
+  background: #febc2e;
+}
+
+.lights i:nth-child(3) {
+  background: #28c840;
+}
+
+.cmd-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 38%;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  background: rgba(128, 128, 128, 0.12);
+  opacity: 0.9;
+}
+
+.cmd-center .ci {
+  font-size: 14px;
+}
+
+.main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.activitybar {
+  width: 48px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--vscode-activityBar-background);
+  color: var(--vscode-activityBar-inactiveForeground);
+}
+
+.ab {
+  position: relative;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ab .ci {
+  font-size: 24px;
+}
+
+.ab.active {
+  color: var(--vscode-activityBar-foreground);
+}
+
+.ab.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--vscode-activityBar-activeBorder);
+}
+
+.ab-fill {
+  flex: 1;
+}
+
+.uh-icon {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  background: currentColor;
+  -webkit-mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+}
+
+.uh-icon.small {
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  color: var(--vscode-charts-blue);
+}
+
+.sidebar {
+  width: 300px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--vscode-sideBar-background);
+  color: var(--vscode-sideBar-foreground);
+  border-right: 1px solid var(--vscode-editorGroup-border);
+}
+
+.sb-title {
+  height: 35px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0 8px 0 20px;
+  font-size: 11px;
+  color: var(--vscode-sideBarTitle-foreground);
+}
+
+.sb-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+  opacity: 0.85;
+}
+
+.sb-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--vscode-sideBarSectionHeader-border);
+}
+
+.sb-section.grow {
+  flex: 1 1 0;
+}
+
+.sb-section:not(.grow) {
+  flex: 0 1 auto;
+  max-height: 34%;
+}
+
+.sb-section header {
+  height: 22px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--vscode-sideBarSectionHeader-foreground);
+}
+
+.sb-section header .twistie {
+  width: 20px;
+  text-align: center;
+}
+
+.sb-section .count {
+  margin-left: auto;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font-weight: 400;
+  text-align: center;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+}
+
+.tree {
+  overflow: hidden;
+  padding-bottom: 6px;
+}
+
+.row {
+  height: 22px;
+  display: flex;
+  align-items: center;
+  padding-right: 8px;
+  white-space: nowrap;
+}
+
+.row.selected {
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+.indent {
+  display: inline-flex;
+  padding-left: 8px;
+  height: 22px;
+}
+
+.guide {
+  width: 8px;
+  margin-left: 0;
+  border-left: 1px solid transparent;
+}
+
+.row .twistie {
+  display: inline-block;
+  width: 16px;
+  flex: none;
+  text-align: center;
+  padding-right: 4px;
+}
+
+.row .ti {
+  flex: none;
+  margin-right: 6px;
+}
+
+.ti-symbol-method,
+.ti-symbol-function {
+  color: var(--vscode-symbolIcon-methodForeground);
+}
+
+.ti-symbol-interface {
+  color: var(--vscode-symbolIcon-interfaceForeground);
+}
+
+.ti-beaker {
+  color: var(--vscode-charts-green);
+}
+
+.ti-question,
+.ti-target {
+  color: var(--vscode-editorWarning-foreground);
+}
+
+.ti-call-incoming,
+.ti-call-outgoing {
+  color: var(--vscode-charts-blue);
+}
+
+.row .label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row .desc {
+  flex: 0 10000 auto;
+  min-width: 0;
+  margin-left: 6px;
+  font-size: 12px;
+  opacity: 0.7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.editors {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--vscode-editor-background);
+}
+
+.group.left {
+  width: 35%;
+  flex: none;
+  border-right: 1px solid var(--vscode-editorGroup-border);
+}
+
+.group.right {
+  flex: 1;
+}
+
+.tabs {
+  height: 35px;
+  flex: none;
+  display: flex;
+  background: var(--vscode-editorGroupHeader-tabsBackground);
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  padding: 0 10px 0 12px;
+  gap: 4px;
+  background: var(--vscode-tab-inactiveBackground);
+  color: var(--vscode-tab-inactiveForeground);
+  border-right: 1px solid var(--vscode-tab-border);
+  white-space: nowrap;
+}
+
+.tab.active {
+  background: var(--vscode-tab-activeBackground);
+  color: var(--vscode-tab-activeForeground);
+}
+
+.tab-close {
+  margin-left: 8px;
+  font-size: 14px;
+}
+
+.tab-fill {
+  flex: 1;
+}
+
+.title-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  color: var(--vscode-foreground);
+}
+
+.fi {
+  font-size: 10px;
+  font-weight: 700;
+  margin-right: 4px;
+  font-family: var(--vscode-editor-font-family);
+}
+
+.fi-java {
+  color: #cc3e44;
+}
+
+.fi-go {
+  color: #519aba;
+}
+
+.fi-rs {
+  color: #6d8086;
+}
+
+.fi-toml {
+  color: #6d8086;
+}
+
+.breadcrumbs {
+  height: 22px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 14px;
+  font-size: 12px;
+  color: var(--vscode-breadcrumb-foreground);
+  background: var(--vscode-breadcrumb-background);
+}
+
+.crumb-sep {
+  font-size: 14px;
+  opacity: 0.8;
+}
+
+.code {
+  flex: 1;
+  overflow: hidden;
+  padding-top: 2px;
+  font-family: var(--vscode-editor-font-family);
+  font-size: 12px;
+  color: var(--vscode-editor-foreground);
+}
+
+.cl {
+  height: 18px;
+  line-height: 18px;
+  display: flex;
+  white-space: pre;
+  border: 1px solid transparent;
+  border-left: 0;
+  border-right: 0;
+}
+
+.cl.current {
+  border-color: var(--vscode-editor-lineHighlightBorder);
+}
+
+.gutter {
+  width: 58px;
+  flex: none;
+  padding-right: 22px;
+  text-align: right;
+  box-sizing: border-box;
+  color: var(--vscode-editorLineNumber-foreground);
+}
+
+.gutter.active {
+  color: var(--vscode-editorLineNumber-activeForeground);
+}
+
+.src {
+  position: relative;
+}
+
+.lens {
+  font-family: var(--vscode-font-family);
+  font-size: 11px;
+  color: var(--vscode-editorCodeLens-foreground);
+}
+
+.caret {
+  position: absolute;
+  top: 1px;
+  width: 2px;
+  height: 16px;
+  background: var(--vscode-editorCursor-foreground);
+}
+
+.t-keyword {
+  color: var(--syn-keyword);
+}
+
+.t-control {
+  color: var(--syn-control);
+}
+
+.t-fn {
+  color: var(--syn-fn);
+}
+
+.t-type {
+  color: var(--syn-type);
+}
+
+.t-string {
+  color: var(--syn-string);
+}
+
+.t-number {
+  color: var(--syn-number);
+}
+
+.t-comment {
+  color: var(--syn-comment);
+}
+
+.t-var {
+  color: var(--syn-variable);
+}
+
+iframe {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  display: block;
+}
+
+.statusbar {
+  height: 22px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  background: var(--vscode-statusBar-background);
+  color: var(--vscode-statusBar-foreground);
+}
+
+.sb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  height: 100%;
+}
+
+.sb-item .ci {
+  font-size: 14px;
+}
+
+.sb-item.remote {
+  background: #16825d;
+  padding: 0 10px;
+}
+
+.sb-fill {
+  flex: 1;
+}

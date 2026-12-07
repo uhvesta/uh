@@ -43,6 +43,29 @@ rust_test(
     lint_config = lint_config(),
 )
 
+# Call-site outcome audit over `UH_AUDIT_DIRS` (absolute, `:`-separated). The test is
+# `#[ignore]`d, so `bazel test //...` only builds and lints it; run it on demand with
+# `--test_arg=--ignored --test_env=UH_AUDIT_DIRS=...`.
+rust_test(
+    name = "call_audit_test",
+    srcs = ["tests/call_audit.rs"],
+    lint_config = lint_config(),
+    deps = [
+        "//crates/uhdiff-cpp:uhdiff_cpp",
+        "//crates/uhdiff-go:uhdiff_go",
+        "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-java:uhdiff_java",
+        "//crates/uhdiff-proto:uhdiff_proto",
+        "//crates/uhdiff-python:uhdiff_python",
+        "//crates/uhdiff-rust:uhdiff_rust",
+        "//crates/uhdiff-starlark:uhdiff_starlark",
+        "//crates/uhdiff-swift:uhdiff_swift",
+        "//crates/uhdiff-test-harness:uhdiff_test_harness",
+        "//crates/uhdiff-ts:uhdiff_ts",
+        "//crates/uhdiff-zig:uhdiff_zig",
+    ],
+)
+
 rust_binary(
     name = "ui_ux_snapshots_update",
     srcs = ["tests/ui_ux_snapshots.rs"],

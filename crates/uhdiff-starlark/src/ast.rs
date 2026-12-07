@@ -243,6 +243,24 @@ pub(crate) struct StarlarkKindIds {
     pub(crate) attribute: u16,
     /// Cached `augmented_assignment` kind ID.
     pub(crate) augmented_assignment: u16,
+    /// Cached `binary_operator` kind ID.
+    pub(crate) binary_operator: u16,
+    /// Cached `dictionary_comprehension` kind ID.
+    pub(crate) dictionary_comprehension: u16,
+    /// Cached `generator_expression` kind ID.
+    pub(crate) generator_expression: u16,
+    /// Cached `list_comprehension` kind ID.
+    pub(crate) list_comprehension: u16,
+    /// Cached `list_pattern` kind ID.
+    pub(crate) list_pattern: u16,
+    /// Cached `set_comprehension` kind ID.
+    pub(crate) set_comprehension: u16,
+    /// Cached `subscript` kind ID.
+    pub(crate) subscript: u16,
+    /// Cached `conditional_expression` kind ID.
+    pub(crate) conditional_expression: u16,
+    /// Cached `parenthesized_expression` kind ID.
+    pub(crate) parenthesized_expression: u16,
     /// Cached `break_statement` kind ID.
     pub(crate) break_statement: u16,
     /// Cached `call` kind ID.
@@ -322,6 +340,15 @@ impl StarlarkKindIds {
             assignment: id("assignment"),
             attribute: id("attribute"),
             augmented_assignment: id("augmented_assignment"),
+            binary_operator: id("binary_operator"),
+            dictionary_comprehension: id("dictionary_comprehension"),
+            generator_expression: id("generator_expression"),
+            list_comprehension: id("list_comprehension"),
+            list_pattern: id("list_pattern"),
+            set_comprehension: id("set_comprehension"),
+            subscript: id("subscript"),
+            conditional_expression: id("conditional_expression"),
+            parenthesized_expression: id("parenthesized_expression"),
             break_statement: id("break_statement"),
             call: id("call"),
             comment: id("comment"),
@@ -464,6 +491,15 @@ mod tests {
             ("assignment", ks.assignment),
             ("attribute", ks.attribute),
             ("augmented_assignment", ks.augmented_assignment),
+            ("binary_operator", ks.binary_operator),
+            ("dictionary_comprehension", ks.dictionary_comprehension),
+            ("generator_expression", ks.generator_expression),
+            ("list_comprehension", ks.list_comprehension),
+            ("list_pattern", ks.list_pattern),
+            ("set_comprehension", ks.set_comprehension),
+            ("subscript", ks.subscript),
+            ("conditional_expression", ks.conditional_expression),
+            ("parenthesized_expression", ks.parenthesized_expression),
             ("break_statement", ks.break_statement),
             ("call", ks.call),
             ("comment", ks.comment),

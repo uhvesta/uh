@@ -235,6 +235,7 @@ fn synthesizes_lombok_and_record_members() {
     assert_eq!(
         owned("p/Cfg"),
         [
+            "Cfg",
             "builder",
             "getName",
             "getPort",
@@ -345,7 +346,7 @@ fn types_lambda_params_from_declared_containers() {
     assert_eq!(local_types(&hir, "j"), Vec::<String>::new());
     assert_eq!(
         local_types(&hir, "l"),
-        vec!["java/io/IOException".to_owned()]
+        vec!["java/io#fqn/IOException".to_owned()]
     );
 }
 
@@ -544,6 +545,7 @@ fn types_fields_of_bounded_class_type_parameters_by_their_bound() {
         fields,
         [
             (Some("pool"), "p/Pool<K>"),
+            (Some("pool#param"), "P"),
             (Some("pools"), "p/Pool<K>[]"),
             (Some("key"), "K"),
         ]
@@ -880,7 +882,8 @@ fn types_enum_constants_with_bodies_as_their_body_class_in_calls() {
     let hir = file(source).expect("valid Java should extract");
     // `A.m()` in B's body calls A's class; C has no body; the parameter `A` shadows.
     assert!(has_call(&hir, "p/E$A", "m"), "{:?}", calls(&hir));
-    assert!(has_call(&hir, "p/E.C", "m"), "{:?}", calls(&hir));
+    // B's body class extends E, so it inherits the constant field `C` (JLS 8.3): `this.C`.
+    assert!(has_call(&hir, "this.C", "m"), "{:?}", calls(&hir));
     assert!(has_call(&hir, "A", "m"), "{:?}", calls(&hir));
     let fields: Vec<&str> = hir
         .types
@@ -1060,7 +1063,17 @@ fn leaves_lambda_params_it_cannot_type_to_where_the_lambda_goes() {
     }
     // A JDK functional interface the adapter types itself.
     assert_eq!(local_types(&hir, "f"), ["p/Node"]);
-    assert_eq!(local_types(&hir, "g"), ["java/lang/Boolean"]);
+    // `Boolean` is keyed in the file's package first: a same-package `Boolean` would shadow
+    // `java.lang.Boolean` (JLS 6.4.1), which the fallback import names otherwise.
+    assert_eq!(local_types(&hir, "g"), ["p/Boolean"]);
+    assert!(
+        hir.imports
+            .iter()
+            .any(|import| import.path == "java.lang.Boolean"
+                && import.alias.as_deref() == Some("p/Boolean")),
+        "{:?}",
+        hir.imports
+    );
 }
 
 #[test]
@@ -1131,7 +1144,9 @@ fn emits_union_type_for_multi_catch_with_workspace_exceptions() {
     let hir = file(source).expect("valid Java should extract");
     assert_eq!(
         local_types(&hir, "e"),
-        vec!["java/lang/IllegalArgumentException | p/InvalidResourceNameException".to_owned()]
+        // `IllegalArgumentException` is keyed in the package first (a same-package class of
+        // the name would shadow `java.lang`'s), with `java.lang` as its fallback import.
+        vec!["p/IllegalArgumentException | p/InvalidResourceNameException".to_owned()]
     );
 }
 
@@ -1198,7 +1213,7 @@ fn extracts_arg_types_for_literals_casts_arrays_and_creations() {
     assert_eq!(
         call_arg_types(&hir, "mLiterals"),
         vec![
-            Some("java/lang/String"),
+            Some("java/lang#fqn/String"),
             Some("char"),
             Some("int"),
             Some("long"),
@@ -1227,7 +1242,8 @@ fn extracts_arg_types_for_literals_casts_arrays_and_creations() {
     assert_eq!(
         call_arg_types(&hir, "mSpecial"),
         vec![
-            Some("java/lang/Class"),
+            // A class literal is a `Class<X>` (JLS 15.8.2); one of a primitive is raw here.
+            Some("java/lang/Class<java/lang/String>"),
             Some("java/lang/Class"),
             Some("p/Demo"),
         ]
@@ -1262,7 +1278,8 @@ fn extracts_arg_types_for_locals_fields_enums_and_ops() {
             Some("int"),
             Some("byte"),
             Some("p/Mode"),
-            None,
+            // A field of another file's class: left to the core to type (JAVA-4).
+            Some("#expr:ext/Other.CONST"),
             None,
             Some("p/Base"),
         ]
@@ -1276,13 +1293,17 @@ fn extracts_arg_types_for_locals_fields_enums_and_ops() {
             Some("java/lang/String"),
             Some("boolean"),
             Some("boolean"),
-            Some("java/lang/String"),
+            Some("java/lang#fqn/String"),
             Some("long"),
             Some("java/lang/String"),
             None,
         ]
     );
-    assert_eq!(call_arg_types(&hir, "mUnknown"), Vec::<Option<&str>>::new());
+    // Call results and fields the extractor cannot type go to the core as expressions.
+    assert_eq!(
+        call_arg_types(&hir, "mUnknown"),
+        vec![Some("#expr:this.unknown()"), Some("#expr:ext/Other.CONST")]
+    );
 }
 
 #[test]
@@ -1315,8 +1336,8 @@ fn extracts_arg_types_for_constructors_and_explicit_ctor_calls() {
     assert_eq!(
         child_calls,
         vec![
-            vec![Some("java/lang/String"), Some("int")],
-            vec![Some("java/lang/String"), Some("int")],
+            vec![Some("java/lang#fqn/String"), Some("int")],
+            vec![Some("java/lang#fqn/String"), Some("int")],
         ]
     );
     assert_eq!(
@@ -1331,7 +1352,7 @@ fn extracts_arg_types_for_constructors_and_explicit_ctor_calls() {
         .collect();
     assert_eq!(
         tag_calls,
-        vec![vec![Some("java/lang/String")], vec![Some("int")]]
+        vec![vec![Some("java/lang#fqn/String")], vec![Some("int")]]
     );
 }
 
@@ -1400,7 +1421,14 @@ fn specializes_class_literal_and_stream_of_array_calls() {
     );
     let hir = file(source).expect("parse should succeed");
     assert_eq!(local_types(&hir, "m"), vec!["com/acme/app/Mode"]);
-    assert!(has_call(&hir, "this.get<com/acme/app/Entry>()", "read"));
+    // A class-literal argument implies no type argument in the chain text: the resolver
+    // infers `T` from the argument's type and the declared `Class<T>` parameter.
+    assert!(has_call(&hir, "this.get()", "read"));
+    assert!(!has_call(&hir, "this.get<com/acme/app/Entry>()", "read"));
+    assert_eq!(
+        call_arg_types(&hir, "get"),
+        vec![Some("int"), Some("java/lang/Class<com/acme/app/Entry>")]
+    );
     let inferred_elem: Vec<&str> = hir
         .bindings
         .iter()
@@ -1414,4 +1442,105 @@ fn specializes_class_literal_and_stream_of_array_calls() {
         })
         .collect();
     assert_eq!(inferred_elem, vec!["h.items()[0]"]);
+}
+
+#[test]
+fn extracts_jdk_constants_primitive_calls_multiple_static_imports_and_returned_lambdas() {
+    let source = concat!(
+        "package com.acme;\n",
+        "import static com.acme.A.check;\n",
+        "import static com.acme.B.check;\n",
+        "import java.lang.reflect.AccessibleObject;\n",
+        "import java.lang.reflect.Member;\n",
+        "import java.util.List;\n",
+        "class Use {\n",
+        "    void args(String s, List<String> l) {\n",
+        "        m(Float.NaN, Double.NaN, Integer.MAX_VALUE, s.length(), l.size(), Math.max(1, 2));\n",
+        "        check(\"x\");\n",
+        "    }\n",
+        "    <M extends AccessibleObject & Member> void intersect(M m) {\n",
+        "        m.setAccessible(true);\n",
+        "        m.getName().trim();\n",
+        "    }\n",
+        "    ExtCustomizer retLambda() { return cm -> cm.createCache(\"k\"); }\n",
+        "}\n",
+    );
+    let hir = file(source).expect("parse should succeed");
+    assert_eq!(
+        call_arg_types(&hir, "m"),
+        vec![
+            Some("float"),
+            Some("double"),
+            Some("int"),
+            Some("int"),
+            Some("int"),
+            Some("int"),
+        ]
+    );
+    let check_call = hir
+        .calls
+        .iter()
+        .find(|call| call.callee == "check")
+        .expect("check call emitted");
+    assert_eq!(
+        check_call.outer_receivers,
+        vec!["com/acme/A".to_owned(), "com/acme/B".to_owned()]
+    );
+    let get_name = hir
+        .calls
+        .iter()
+        .find(|call| call.callee == "getName")
+        .expect("getName call emitted");
+    assert_eq!(
+        get_name.qualifier.as_deref(),
+        Some("java/lang/reflect/Member")
+    );
+    let trim = hir
+        .calls
+        .iter()
+        .find(|call| call.callee == "trim")
+        .expect("trim call emitted");
+    assert_eq!(
+        trim.qualifier.as_deref(),
+        Some("java/lang/reflect/Member.getName()")
+    );
+    let cm_binding = hir
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "cm")
+        .expect("returned lambda param cm bound");
+    assert_eq!(
+        cm_binding.source,
+        BindingSource::LambdaParam {
+            call: None,
+            arg_index: 0,
+            param_index: 0,
+            declared: Some("com/acme/ExtCustomizer".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn encodes_lambda_and_array_method_ref_arities_in_arg_types() {
+    let source = concat!(
+        "package com.acme;\n",
+        "class Use {\n",
+        "    void fn() {}\n",
+        "    void run() {\n",
+        "        take(() -> {}, x -> x, (a, b) -> a, (int a, String... b) -> a, String[]::new, String::length);\n",
+        "    }\n",
+        "}\n",
+    );
+    let hir = file(source).expect("parse should succeed");
+    assert_eq!(
+        call_arg_types(&hir, "take"),
+        vec![
+            Some("<lambda>:0"),
+            Some("<lambda>:1"),
+            Some("<lambda>:2"),
+            Some("<lambda>:2"),
+            Some("<lambda>:1"),
+            Some("<lambda>"),
+        ]
+    );
 }

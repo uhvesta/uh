@@ -272,11 +272,15 @@ fn binding_lookup_prefers_local_then_same_file_then_sibling_file() {
         ..hir::File::default()
     };
     let first = hir::File {
-        bindings: vec![global("conf", "First"), global("only", "First")],
+        bindings: vec![
+            global("conf", "First"),
+            global("only", "First"),
+            global("dup", "First"),
+        ],
         ..hir::File::default()
     };
     let second = hir::File {
-        bindings: vec![global("only", "Second")],
+        bindings: vec![global("dup", "Second")],
         ..hir::File::default()
     };
     let other_dir = hir::File {
@@ -315,6 +319,8 @@ fn binding_lookup_prefers_local_then_same_file_then_sibling_file() {
         type_of(caller, span(15, 15), "only").as_deref(),
         Some("First")
     );
+    // A name two sibling files declare is no one binding: its type would hang on file order.
+    assert_eq!(type_of(caller, span(15, 15), "dup"), None);
     assert_eq!(type_of(caller, span(15, 15), "elsewhere"), None);
 }
 
@@ -560,6 +566,7 @@ fn range_element_is_never_the_collection_itself() {
         | ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         }
         | ResolvedType::Union(_)
         | ResolvedType::Builtin
@@ -672,6 +679,7 @@ fn range_over_a_func_iterator_binds_what_it_yields() {
         | ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         }
         | ResolvedType::Union(_)
         | ResolvedType::Builtin
@@ -1001,6 +1009,7 @@ fn imported_symbol_follows_a_single_glob_reexport_of_its_package() {
             | ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _,
             }
             | ResolvedType::Union(_)
             | ResolvedType::Builtin
@@ -1168,6 +1177,7 @@ fn chained_call_return_follows_the_overload_taking_that_many_arguments() {
         | ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         }
         | ResolvedType::Builtin
         | ResolvedType::InterfaceLiteral(_)) => Some(format!("{other:?}")),
@@ -1611,6 +1621,7 @@ fn external_results(
                 ResolvedType::External {
                     is_stdlib: _,
                     origin: _,
+                    member: _,
                 } => Some(true),
                 ResolvedType::Unknown => Some(false),
                 ResolvedType::Internal(_)
@@ -1633,21 +1644,22 @@ fn method_of_an_external_type_never_returns_that_type() {
         "made",
     ];
     // The receiver itself is the external type, so `value.Get()` names it; what its methods
-    // and the module's functions return is not known.
+    // and the module's functions return is not known (no adapter table types them), in every
+    // language: Go included, whose results no longer stay in the package by their access path.
+    let expected = vec![
+        Some(true),
+        Some(false),
+        Some(false),
+        Some(false),
+        Some(false),
+    ];
     assert_eq!(
         external_results("app/main.py", "python", "opt", &exprs),
-        vec![
-            Some(true),
-            Some(false),
-            Some(false),
-            Some(false),
-            Some(false)
-        ]
+        expected
     );
-    // Go names external callees by package, and a method result stays in that package.
     assert_eq!(
         external_results("app/main.go", "go", "github.com/other/opt", &exprs),
-        vec![Some(true); 5]
+        expected
     );
 }
 
@@ -1718,6 +1730,7 @@ fn self_bound_with_type_arguments_types_fields_through_them() {
         | ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         }
         | ResolvedType::Union(_)
         | ResolvedType::Builtin
@@ -1833,6 +1846,7 @@ fn internal_name_at(index: &Workspace, expr: &str) -> Option<String> {
         | ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         } => None,
     }
 }
@@ -2040,6 +2054,7 @@ fn python_or_fallback_is_one_type_only_when_both_sides_agree() {
                 | ResolvedType::External {
                     is_stdlib: _,
                     origin: _,
+                    member: _,
                 }
                 | ResolvedType::Union(_)
                 | ResolvedType::Builtin

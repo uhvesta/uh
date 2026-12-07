@@ -15,20 +15,38 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 
-use crate::language::Registry;
+use serde::Serialize;
 
-/// Directory names always skipped during recursive repository discovery.
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    ".zig-cache",
-    "node_modules",
-    "target",
-    "vendor",
-    "zig-out",
-    "zig-pkg",
+use crate::language::Registry;
+use crate::parse::js_modules::{JsModules, is_js_manifest_name};
+
+/// Directory names skipped wherever they appear: version-control metadata and package-manager
+/// install trees, which never hold the workspace's own source.
+const ALWAYS_SKIPPED_DIRS: &[&str] = &[".git", ".hg", ".svn", ".jj", ".zig-cache", "node_modules"];
+
+/// Build-output and vendored-dependency directory names, each skipped only with evidence that
+/// it is one: `(name, files whose presence in the directory itself proves it, files whose presence
+/// next to it, in the parent directory, proves it)`.
+const EVIDENCED_SKIP_DIRS: &[(&str, &[&str], &[&str])] = &[
+    // Cargo writes `CACHEDIR.TAG` and `.rustc_info.json` into its target dir; Maven and sbt put
+    // `target/` next to their build file.
+    (
+        "target",
+        &["CACHEDIR.TAG", ".rustc_info.json"],
+        &["Cargo.toml", "pom.xml", "build.sbt"],
+    ),
+    // `go mod vendor` (with `modules.txt`), `cargo vendor`, Composer and Bundler.
+    (
+        "vendor",
+        &["modules.txt"],
+        &["go.mod", "Cargo.toml", "composer.json", "Gemfile"],
+    ),
+    ("zig-out", &[], &["build.zig"]),
+    ("zig-pkg", &[], &["build.zig", "build.zig.zon"]),
 ];
+
+/// Files whose presence marks a Bazel workspace root, next to its `bazel-*` output links.
+const BAZEL_WORKSPACE_FILES: &[&str] = &["MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"];
 
 /// A single source file discovered under the workspace root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +83,32 @@ pub struct WorkspaceMeta {
     /// mapped from `(package_dir, alias_crate_name)` to `target_crate_name` (both with `-`
     /// spelled `_`). `package_dir == ""` also covers `[workspace.dependencies]`.
     pub package_aliases: BTreeMap<(String, String), String>,
+    /// Source files discovery matched to a language that are not in the graph
+    /// ([`SkippedSource`]), sorted by path. Discovery leaves it empty; whoever reads the files
+    /// fills it in before the workspace is indexed, and the report lists them.
+    pub skipped_files: Vec<SkippedSource>,
+    /// Whether the graph leaves test code out (`--exclude-tests`). Test files are still read
+    /// and known to the index, which drops their declarations: a production call into test
+    /// code is then a call the graph cannot follow, not a call out of the workspace. The
+    /// report's `files_indexed` counts the files whose declarations are in the graph.
+    pub tests_excluded: bool,
+    /// TypeScript / JavaScript module mapping manifests (`package.json`, `tsconfig*.json`,
+    /// `jsconfig*.json`, `pnpm-workspace.yaml`): how bare specifiers name workspace files.
+    pub js_modules: JsModules,
+}
+
+/// A source file that matched a language adapter and is not in the graph.
+///
+/// It could not be read, is larger than the size cap, holds binary content, or its parser
+/// failed outright. The graph says so (`skipped_files`) instead of dropping the file silently.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SkippedSource {
+    /// Slash-normalized path relative to the workspace root.
+    #[serde(rename = "file")]
+    pub rel_path: String,
+    /// Why, as the report words it (`"too large"`, `"binary content"`, `"unreadable"`,
+    /// `"parse failed"`).
+    pub reason: &'static str,
 }
 
 impl WorkspaceMeta {
@@ -94,6 +138,30 @@ impl WorkspaceMeta {
             );
         }
     }
+
+    /// Records the workspace manifest at `rel_path` (a file [`is_workspace_manifest_name`]
+    /// names, or the root `MODULE.bazel`) with text `content`: the one place every walk
+    /// (working tree, git revision, in-memory map) turns a manifest into metadata, so they
+    /// all agree. Go module mappings (`go.mod` / `go.work` `replace`) are collected
+    /// separately by the pipeline, which rewrites import candidates with them.
+    pub fn record_manifest(&mut self, rel_path: &str, content: &str) {
+        if rel_path == "MODULE.bazel" {
+            self.bazel_module_name = parse_bazel_module_name(content);
+            return;
+        }
+        let (rel_dir, name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+        if name == "go.mod" {
+            if let Some(module) = parse_go_mod_module(content) {
+                self.go_modules.push(module);
+            }
+        } else if name == "Cargo.toml" {
+            self.record_cargo_toml(rel_dir, content);
+        } else if is_js_manifest_name(name) {
+            self.js_modules.record(rel_path, content);
+        } else {
+            // `go.work` and other files carry no metadata here.
+        }
+    }
 }
 
 /// Result of discovering a workspace root.
@@ -103,6 +171,33 @@ pub struct DiscoveryResult {
     pub files: Vec<DiscoveredFile>,
     /// Workspace manifest metadata.
     pub meta: WorkspaceMeta,
+    /// Every workspace manifest the walk met, sorted by path: the root `MODULE.bazel` and each
+    /// file [`is_workspace_manifest_name`] names. These are the files, besides the sources,
+    /// whose content decides how imports resolve, so a cache of anything derived from the
+    /// workspace must be keyed by them.
+    pub manifests: Vec<DiscoveredManifest>,
+}
+
+/// One workspace manifest as the walk read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveredManifest {
+    /// Slash-normalized path relative to the workspace root.
+    pub rel_path: String,
+    /// The exact bytes [`DiscoveryResult::meta`] was derived from, or `None` if the file could
+    /// not be read. Anything else derived from the manifest (and the digest a cache records
+    /// for it) must come from these bytes, not from a second read of the file.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Whether a file called `name` is a workspace manifest wherever the walk meets it.
+///
+/// `go.mod` and `go.work` (Go module roots and local `replace` directives), `Cargo.toml`
+/// (crate names, library roots, dependency renames) and the TS/JS module-mapping manifests
+/// ([`is_js_manifest_name`]: `package.json`, `tsconfig*.json`, `jsconfig*.json`,
+/// `pnpm-workspace.yaml`) are. The root `MODULE.bazel` is one too, by position.
+#[must_use]
+pub fn is_workspace_manifest_name(name: &str) -> bool {
+    matches!(name, "go.mod" | "go.work" | "Cargo.toml") || is_js_manifest_name(name)
 }
 
 /// Immutable traversal parameters shared across directory-walking workers.
@@ -127,6 +222,8 @@ struct WorkerBatch {
     bazel_module_name: Option<String>,
     /// Discovered `Cargo.toml` `(rel_dir, content)` pairs, sorted by `rel_dir` before recording.
     cargo_tomls: Vec<(String, String)>,
+    /// The workspace manifests met (see [`DiscoveryResult::manifests`]).
+    manifests: Vec<DiscoveredManifest>,
 }
 
 /// Shared work-queue state for parallel directory traversal.
@@ -193,14 +290,18 @@ pub fn files(root: &Path, registry: &Registry, include_tests: bool) -> io::Resul
     let mut all_cargo_tomls = Vec::with_capacity(total_cargo_tomls);
     let bazel_module_name = root_batch.bazel_module_name;
 
+    let mut manifests = Vec::new();
     all_files.append(&mut root_batch.files);
     all_go_modules.append(&mut root_batch.go_modules);
     all_cargo_tomls.append(&mut root_batch.cargo_tomls);
+    manifests.append(&mut root_batch.manifests);
     for batch in &mut batches {
         all_files.append(&mut batch.files);
         all_go_modules.append(&mut batch.go_modules);
         all_cargo_tomls.append(&mut batch.cargo_tomls);
+        manifests.append(&mut batch.manifests);
     }
+    manifests.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
 
     all_files.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
     all_go_modules.sort();
@@ -215,10 +316,22 @@ pub fn files(root: &Path, registry: &Registry, include_tests: bool) -> io::Resul
     for (rel_dir, content) in all_cargo_tomls {
         meta.record_cargo_toml(&rel_dir, &content);
     }
+    for found in &manifests {
+        let name = found.rel_path.rsplit('/').next().unwrap_or(&found.rel_path);
+        if is_js_manifest_name(name)
+            && let Some(content) = found
+                .bytes
+                .as_deref()
+                .and_then(|raw| str::from_utf8(raw).ok())
+        {
+            meta.js_modules.record(&found.rel_path, content);
+        }
+    }
 
     Ok(DiscoveryResult {
         files: all_files,
         meta,
+        manifests,
     })
 }
 
@@ -368,48 +481,59 @@ fn scan_dir(
         let name_str = name.to_string_lossy();
 
         if file_type.is_dir() {
-            if is_ignored_dir(&name_str, dir, ctx.root) {
+            if is_skipped_dir(&path, &name_str) {
                 continue;
             }
             subdirs.push(path);
             continue;
         }
 
-        if name_str == "MODULE.bazel" && is_root {
-            if let Ok(content) = fs::read_to_string(&path) {
-                out.bazel_module_name = parse_bazel_module_name(&content);
+        let rel_path_obj = path.strip_prefix(ctx.root).unwrap_or(&path);
+        let root_module = name_str == "MODULE.bazel" && is_root;
+        if root_module || is_workspace_manifest_name(&name_str) {
+            // Read once; recorded whether or not it can be read (its becoming readable is a
+            // change too). A manifest that is not UTF-8 says nothing, as before.
+            let bytes = fs::read(&path).ok();
+            if let Some(content) = bytes.as_deref().and_then(|raw| str::from_utf8(raw).ok()) {
+                if root_module {
+                    out.bazel_module_name = parse_bazel_module_name(content);
+                } else if name_str == "Cargo.toml" {
+                    let rel_dir = dir
+                        .strip_prefix(ctx.root)
+                        .unwrap_or(dir)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.cargo_tomls.push((rel_dir, content.to_owned()));
+                } else if name_str == "go.mod"
+                    && let Some(module_path) = parse_go_mod_module(content)
+                {
+                    out.go_modules.push(module_path);
+                } else {
+                    // `go.work`, or a `go.mod` without a module line: nothing for the metadata.
+                }
             }
-            continue;
+            out.manifests.push(DiscoveredManifest {
+                rel_path: rel_path_obj.to_string_lossy().replace('\\', "/"),
+                bytes,
+            });
+            // The root `MODULE.bazel` is also a source file of the Starlark adapter (its
+            // `use_extension` calls), so for it the walk goes on to the adapter match below.
+            if !root_module {
+                continue;
+            }
         }
 
-        if name_str == "Cargo.toml" {
-            if let Ok(content) = fs::read_to_string(&path) {
-                let rel_dir = dir
-                    .strip_prefix(ctx.root)
-                    .unwrap_or(dir)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.cargo_tomls.push((rel_dir, content));
-            }
-            continue;
-        }
-
-        if name_str == "go.mod" {
-            if let Ok(content) = fs::read_to_string(&path)
-                && let Some(module_path) = parse_go_mod_module(&content)
-            {
-                out.go_modules.push(module_path);
-            }
-            continue;
-        }
-
-        let Some(adapter) = ctx.registry.adapter_for(&path) else {
+        // The adapter sees the root-relative path, as every other walker gives it: a directory
+        // rule (Go ignores `testdata/`, a `tests/` directory holds tests) must not depend on
+        // where the workspace sits.
+        let Some(adapter) = ctx.registry.adapter_for(rel_path_obj) else {
             continue;
         };
-        let is_test = adapter.is_test_path(&path);
+        let is_test = adapter.is_test_path(rel_path_obj);
         if is_test && !ctx.include_tests {
             continue;
         }
+        let rel_path = rel_path_obj.to_string_lossy().replace('\\', "/");
 
         let size = if let Some(len) = symlink_size {
             len
@@ -419,12 +543,6 @@ fn scan_dir(
             };
             meta.len()
         };
-
-        let rel_path = path
-            .strip_prefix(ctx.root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
 
         out.files.push(DiscoveredFile {
             abs_path: path,
@@ -438,19 +556,44 @@ fn scan_dir(
     Ok(())
 }
 
-/// Returns `true` if a directory name should be skipped during traversal.
+/// Whether the directory at `dir` (named `name`) is skipped by workspace discovery.
 ///
-/// A `"target"` directory nested under a `src/` source tree (e.g. Rust `src/target/` for
-/// `mod target;`) is a source module rather than a Cargo/Maven build output directory.
-fn is_ignored_dir(name: &str, parent_dir: &Path, root: &Path) -> bool {
-    if name == "target"
-        && parent_dir
-            .strip_prefix(root)
-            .is_ok_and(|rel| rel.components().any(|comp| comp.as_os_str() == "src"))
-    {
-        return false;
+/// This is the one rule every walker uses (discovery, the overlapped extract walk and cache
+/// change detection), so they always agree on the file set:
+///
+/// - Version-control metadata and package-manager install trees are skipped by name:
+///   `.git`, `.hg`, `.svn`, `.jj`, `.zig-cache`, `node_modules`.
+/// - A build-output or vendored-dependency directory is skipped only with evidence that it is
+///   one, never by name alone, so a source package that happens to be called `target` or
+///   `vendor` (a Go `internal/target`, a Rust `src/target/` module) is indexed:
+///   - `target`: holds `CACHEDIR.TAG` or `.rustc_info.json` (Cargo), or sits next to
+///     `Cargo.toml`, `pom.xml` or `build.sbt`;
+///   - `vendor`: holds `modules.txt` (Go), or sits next to `go.mod`, `Cargo.toml`,
+///     `composer.json` or `Gemfile`;
+///   - `zig-out` / `zig-pkg`: sit next to `build.zig` (or `build.zig.zon`);
+///   - `bazel-*`: sit next to `MODULE.bazel`, `WORKSPACE` or `WORKSPACE.bazel` (Bazel's output
+///     links are symlinks, which discovery never follows into anyway).
+///
+/// `.gitignore` is not consulted: generated code that is part of the program (protobuf and
+/// other codegen output is usually ignored) stays in the graph.
+#[must_use]
+pub fn is_skipped_dir(dir: &Path, name: &str) -> bool {
+    if ALWAYS_SKIPPED_DIRS.contains(&name) {
+        return true;
     }
-    IGNORED_DIRS.contains(&name) || name.starts_with("bazel-")
+    let parent_has = |files: &[&str]| {
+        dir.parent()
+            .is_some_and(|parent| files.iter().any(|file| parent.join(file).is_file()))
+    };
+    if name.starts_with("bazel-") {
+        return parent_has(BAZEL_WORKSPACE_FILES);
+    }
+    EVIDENCED_SKIP_DIRS
+        .iter()
+        .find(|(skip_name, _, _)| *skip_name == name)
+        .is_some_and(|(_, inside, beside)| {
+            inside.iter().any(|file| dir.join(file).is_file()) || parent_has(beside)
+        })
 }
 
 /// Extracts the `module <path>` directive from a `go.mod` file.
@@ -723,6 +866,9 @@ mod tests {
         fs::create_dir_all(base.join("gamma"))?;
         fs::create_dir_all(base.join("target/debug"))?;
         fs::create_dir_all(base.join("bazel-out/bin"))?;
+        fs::create_dir_all(base.join("alpha/target"))?;
+        fs::create_dir_all(base.join("alpha/vendor"))?;
+        fs::create_dir_all(base.join("gamma/vendor"))?;
 
         fs::write(base.join("MODULE.bazel"), "module(name = \"demo\")\n")?;
         fs::write(base.join("alpha/go.mod"), "module example.com/alpha\n")?;
@@ -733,8 +879,18 @@ mod tests {
         fs::write(base.join("alpha/nested/a.stub"), "12345")?;
         fs::write(base.join("beta/sub/b.stub"), "1234567890")?;
         fs::write(base.join("gamma/c_test.stub"), "123")?;
+        // Cargo's target dir is recognised by its `CACHEDIR.TAG`.
+        fs::write(
+            base.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )?;
         fs::write(base.join("target/debug/ignored.stub"), "nope")?;
         fs::write(base.join("bazel-out/bin/ignored.stub"), "nope")?;
+        // A Go package named `target` is source; `vendor/` next to `go.mod` is vendored code; a
+        // `vendor/` with no evidence of vendoring is source.
+        fs::write(base.join("alpha/target/t.stub"), "1")?;
+        fs::write(base.join("alpha/vendor/v.stub"), "nope")?;
+        fs::write(base.join("gamma/vendor/w.stub"), "12")?;
 
         let mut registry = Registry::new();
         registry.register(StubAdapter);
@@ -759,11 +915,13 @@ mod tests {
             summary,
             [
                 ("alpha/nested/a.stub", 5, false),
+                ("alpha/target/t.stub", 1, false),
                 ("beta/sub/b.stub", 10, false),
                 ("gamma/c_test.stub", 3, true),
+                ("gamma/vendor/w.stub", 2, false),
             ]
         );
-        assert_eq!(no_tests_res.files.len(), 2);
+        assert_eq!(no_tests_res.files.len(), 4);
         assert_eq!(first_res.meta.bazel_module_name.as_deref(), Some("demo"));
         assert_eq!(first_res.meta.go_modules, ["example.com/alpha"]);
         assert_eq!(

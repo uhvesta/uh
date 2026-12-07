@@ -8,6 +8,7 @@ use std::sync::RwLock;
 
 use serde::Serialize;
 
+use super::git_diff::CommitInfo;
 use super::queue::ReviewQueue;
 use super::settings::UiSettings;
 
@@ -120,6 +121,47 @@ pub(crate) struct ReviewSource {
     /// Local repository path on disk (for local diffs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
+    /// What is being compared, in plain words, with the command that reproduces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<CompareInfo>,
+    /// Commits in the comparison, newest first (local revision comparisons only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<CommitInfo>,
+}
+
+/// Plain description of a comparison for the header, the Overview and the Open / Compare dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct CompareInfo {
+    /// `"merge-base"`, `"direct"`, `"commit"`, `"uncommitted"`, `"staged"`, `"unstaged"`,
+    /// `"patch"`, `"dirs"`, `"pr"` or `"remote-commit"`.
+    pub kind: String,
+    /// One sentence saying what the diff shows.
+    pub summary: String,
+    /// Whether uncommitted changes are included on top of the head revision.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub include_uncommitted: bool,
+    /// Shell command that reopens this comparison (`None` when it cannot be reproduced,
+    /// such as a patch read from stdin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Specification accepted by `POST /api/compare` to reopen this comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    /// Checked-out branch when the comparison was made (local comparisons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Untracked files left out of an uncommitted-changes comparison.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub untracked: usize,
+}
+
+/// Serde predicate that skips serializing a zero count.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &usize"
+)]
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 /// GitHub CLI account status and saved settings embedded for the Settings modal.
@@ -179,6 +221,12 @@ pub(crate) struct ReviewFile {
     pub removed: u32,
     /// Whether the file is binary.
     pub binary: bool,
+    /// Old file mode (`100644`) when the patch records a mode change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_mode: Option<String>,
+    /// New file mode (`100755`) when the patch records a mode change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_mode: Option<String>,
     /// Unified diff hunks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hunks: Vec<DiffHunk>,
@@ -271,6 +319,10 @@ pub(crate) struct ReviewDagNode {
     pub topo_layer: u32,
     /// Whether this symbol is test code.
     pub is_test: bool,
+    /// Whether this node is a synthetic initializer that stands for top-level (module or
+    /// class) code rather than a declared function (omitted if `false`).
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub is_initializer: bool,
     /// Whether this symbol's file is generated.
     pub is_generated: bool,
     /// Whether this symbol changed in the active diff.

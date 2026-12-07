@@ -22,7 +22,7 @@ use uhdiff_hir::language::Registry;
 use crate::config;
 
 use super::cli::{
-    LanguageProvider, build_commit_payload_for_url, build_local_diff_payload,
+    LanguageProvider, ReviewOpener, build_commit_payload_for_url, build_local_diff_payload,
     build_pr_payload_for_url, local_gh_auth, open_url, render_html, repo_display_name,
 };
 use super::forge::{self, PrCoordinate};
@@ -33,7 +33,7 @@ use super::queue::{
     self, LocalDiffEntry, QueueStats, ReviewQueue, commit_queue_id, local_diff_id, now_unix_secs,
     pr_entry_from_metadata, stats_from_payload,
 };
-use super::server::{self, QueueAddRequest, QueueCheckResponse, QueueService};
+use super::server::{self, CompareService, QueueAddRequest, QueueCheckResponse, QueueService};
 use super::settings::{self, Settings};
 
 /// CLI arguments for `uhdiff queue`.
@@ -296,6 +296,7 @@ where
         gh_account.map(str::to_owned),
         registry,
     ));
+    let compare_svc = Arc::clone(&svc);
 
     server::serve_with_queue(
         port,
@@ -305,6 +306,7 @@ where
         None,
         language_provider,
         Some(svc),
+        Some(compare_svc.as_ref()),
         |addr| {
             let url = format!("http://{addr}");
             writeln!(out, "uhdiff queue UI listening at {url} (Ctrl-C to stop)")?;
@@ -724,6 +726,24 @@ impl LocalQueueService {
         current_queue.upsert_local(updated);
         queue::save_queue(&self.queue_path, &current_queue)?;
         Ok((payload, sym))
+    }
+}
+
+impl CompareService for LocalQueueService {
+    fn open_spec(
+        &self,
+        repo: &Path,
+        spec: &str,
+        progress: &dyn Fn(&str),
+    ) -> io::Result<(ReviewPayload, RepoSymbolIndex)> {
+        ReviewOpener {
+            registry: &self.registry,
+            cfg: self.cfg.clone(),
+            settings_path: self.settings_path.clone(),
+            repo_cache_dir: self.repo_cache_dir.clone(),
+            gh_account: self.gh_account.clone(),
+        }
+        .open_spec(repo, spec, progress)
     }
 }
 

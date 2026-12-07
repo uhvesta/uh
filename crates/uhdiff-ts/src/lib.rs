@@ -4,12 +4,16 @@ extern crate alloc;
 
 mod ast;
 pub mod extract;
+mod std_returns;
+mod typing;
 
 use std::path::Path;
 
 use tree_sitter::Language;
 use uhdiff_hir::hir;
-use uhdiff_hir::language::{Adapter, LambdaTarget, Subtyping};
+use uhdiff_hir::language::{
+    Adapter, FinishedType, LambdaTarget, LibraryCall, Subtyping, TypeOracle,
+};
 use uhdiff_hir::parse::treesitter::{ParseError, SourceParser};
 
 /// ECMAScript and web-platform (WHATWG / DOM / Node) global functions and constructors.
@@ -142,6 +146,82 @@ impl Adapter for TsAdapter {
         if self.javascript { "js" } else { "ts" }
     }
 
+    /// A member of an imported TS/JS module may itself be a namespace object
+    /// (`path.posix.join`): the default `true`.
+    fn external_module_members_are_namespaces(&self) -> bool {
+        true
+    }
+
+    /// TS/JS constructs with `new`, and a capitalized plain call is an ordinary function call:
+    /// the default `false`.
+    fn capitalized_calls_construct(&self) -> bool {
+        false
+    }
+
+    /// The method sets of external TS/JS base classes are not modelled: unknown (`None`).
+    fn external_base_member(&self, _base: &str, _method: &str) -> Option<bool> {
+        None
+    }
+
+    /// No standard-library method sets are modelled: unknown (`false`), the default.
+    fn lacks_stdlib_member(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// No standard-library signatures are modelled: unknown (`false`), the default.
+    fn stdlib_result_is_input(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// Library subtyping is not modelled, beyond a platform type a callback is handed being
+    /// itself ([`std_returns::is_callback_type`]): unknown (`None`) otherwise.
+    fn library_subtype(&self, sub: &str, base: &str) -> Option<bool> {
+        (sub == base && std_returns::is_callback_type(sub)).then_some(true)
+    }
+
+    /// Library member types by type argument are not modelled: `None`, the default.
+    fn library_member_type(
+        &self,
+        _owner: &str,
+        _receiver_type: &str,
+        _step: &str,
+        _arg_types: Option<&[Option<&str>]>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// The function type the platform gives a listener or Node.js callback
+    /// ([`ts_library_param_type`]); third-party libraries are not modelled.
+    fn library_param_type(&self, call: LibraryCall<'_>, arg_index: usize) -> Option<String> {
+        ts_library_param_type(call, arg_index)
+    }
+
+    /// The extractor writes no deferred type expressions: `None`, the default.
+    fn finish_type(
+        &self,
+        _expr: &str,
+        _callee: &str,
+        _file: u32,
+        _oracle: &mut dyn TypeOracle,
+    ) -> Option<FinishedType> {
+        None
+    }
+
+    /// A declaration file describes the module beside it ([`ts_declaration_stub_for`]).
+    fn declaration_stub_for(&self, rel_path: &str) -> Vec<String> {
+        ts_declaration_stub_for(rel_path)
+    }
+
+    /// Type arguments by unifying each parameter's declared type with its argument's
+    /// ([`typing::infer`]): `T[]` with `Pet[]` binds `T` to `Pet`.
+    fn infer_type_arguments(
+        &self,
+        type_params: &[&str],
+        pairs: &[(&str, &str)],
+    ) -> Vec<Option<String>> {
+        typing::infer(type_params, pairs)
+    }
+
     fn matches_path(&self, path: &Path) -> bool {
         let ext = path.extension().and_then(|ext| ext.to_str());
         if self.javascript {
@@ -163,16 +243,21 @@ impl Adapter for TsAdapter {
         }
     }
 
+    /// A Node.js builtin module, or a platform type a callback is handed
+    /// ([`std_returns::is_callback_type`]), which no file imports.
     fn is_stdlib_import(&self, import_path: &str) -> bool {
-        import_path.starts_with("node:")
+        is_node_builtin(import_path) || std_returns::is_callback_type(import_path)
     }
 
     fn is_builtin(&self, name: &str) -> bool {
         JS_BUILTINS.contains(&name)
     }
 
-    fn library_lambda_param(&self, _target: LambdaTarget<'_>, _param_index: u32) -> Option<String> {
-        None
+    /// A callback's parameter: what a function type written `(x: T) => R` declares
+    /// ([`typing::function_type_param`]), or what the platform hands a listener
+    /// ([`typing::library_callback_param`]).
+    fn library_lambda_param(&self, target: LambdaTarget<'_>, param_index: u32) -> Option<String> {
+        ts_lambda_param(target, param_index)
     }
 
     fn is_builtin_method(&self, name: &str) -> bool {
@@ -218,6 +303,16 @@ impl Adapter for TsAdapter {
 
     fn bare_call_global_fallback(&self) -> bool {
         false
+    }
+
+    /// A name nothing declares or imports is a global of the runtime or of a test framework
+    /// (`describe`, `it`, `expect`, `$`).
+    fn undeclared_bare_names_are_globals(&self) -> bool {
+        true
+    }
+
+    fn is_global_object(&self, name: &str) -> bool {
+        matches!(name, "window" | "globalThis" | "self" | "global")
     }
 
     fn self_calls_dispatch_to_overrides(&self) -> bool {
@@ -245,8 +340,58 @@ impl Adapter for TsAdapter {
     }
 
     /// Two globs bringing in one name are ambiguous here; neither shadows the other.
+    fn stdlib_type_alias(&self, _module: &str, _ty: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    fn stdlib_type_module(&self, _ty: &str) -> Option<&'static str> {
+        None
+    }
+    /// What an everyday ECMAScript, DOM or Node.js call or property returns
+    /// ([`std_returns::std_return`]); third-party libraries are not modelled.
+    fn external_member_return(
+        &self,
+        is_stdlib: bool,
+        owner: &str,
+        member: &str,
+        slot: usize,
+    ) -> Option<&'static str> {
+        (is_stdlib && slot == 0)
+            .then(|| std_returns::std_return(owner, member))
+            .flatten()
+    }
+    fn provided_method_trait(&self, _method: &str) -> Option<&'static str> {
+        None
+    }
+    fn enum_provided_method(&self, _method: &str) -> Option<(&'static str, bool)> {
+        None
+    }
     fn later_glob_imports_shadow(&self) -> bool {
         false
+    }
+    fn glob_import_exports(&self, name: &str) -> bool {
+        !name.is_empty()
+    }
+    fn index_reads_declared_element(&self) -> bool {
+        false
+    }
+    fn is_builtin_type(&self, _name: &str) -> bool {
+        false
+    }
+    fn is_builtin_type_method(&self, method: &str) -> bool {
+        self.is_builtin_method(method)
+    }
+    fn module_member_spec(&self, _spec: &str) -> Option<(String, String)> {
+        None
+    }
+    fn external_type_identity(
+        &self,
+        _written: &str,
+        _import: (&str, Option<&str>, Option<&str>),
+    ) -> Option<(String, Option<String>)> {
+        None
+    }
+    fn injected_definition_files(&self, _file_path: &str, _marker: &str) -> Vec<String> {
+        Vec::new()
     }
     fn locals_type_uses_before_them(&self) -> bool {
         true
@@ -269,6 +414,18 @@ impl Adapter for TsAdapter {
 
     fn bare_calls_search_imported_files(&self) -> bool {
         false
+    }
+
+    fn injected_binding_prefix(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn library_functional_arity(&self, _type_name: &str) -> Option<usize> {
+        None
+    }
+
+    fn universal_object_method_origin(&self, _method: &str) -> Option<&'static str> {
+        None
     }
 }
 
@@ -294,6 +451,82 @@ impl Adapter for TsxAdapter {
         if self.javascript { "jsx" } else { "tsx" }
     }
 
+    /// A member of an imported TS/JS module may itself be a namespace object
+    /// (`path.posix.join`): the default `true`.
+    fn external_module_members_are_namespaces(&self) -> bool {
+        true
+    }
+
+    /// TS/JS constructs with `new`, and a capitalized plain call is an ordinary function call:
+    /// the default `false`.
+    fn capitalized_calls_construct(&self) -> bool {
+        false
+    }
+
+    /// The method sets of external TS/JS base classes are not modelled: unknown (`None`).
+    fn external_base_member(&self, _base: &str, _method: &str) -> Option<bool> {
+        None
+    }
+
+    /// No standard-library method sets are modelled: unknown (`false`), the default.
+    fn lacks_stdlib_member(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// No standard-library signatures are modelled: unknown (`false`), the default.
+    fn stdlib_result_is_input(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// Library subtyping is not modelled, beyond a platform type a callback is handed being
+    /// itself ([`std_returns::is_callback_type`]): unknown (`None`) otherwise.
+    fn library_subtype(&self, sub: &str, base: &str) -> Option<bool> {
+        (sub == base && std_returns::is_callback_type(sub)).then_some(true)
+    }
+
+    /// Library member types by type argument are not modelled: `None`, the default.
+    fn library_member_type(
+        &self,
+        _owner: &str,
+        _receiver_type: &str,
+        _step: &str,
+        _arg_types: Option<&[Option<&str>]>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// The function type the platform gives a listener or Node.js callback
+    /// ([`ts_library_param_type`]); third-party libraries are not modelled.
+    fn library_param_type(&self, call: LibraryCall<'_>, arg_index: usize) -> Option<String> {
+        ts_library_param_type(call, arg_index)
+    }
+
+    /// The extractor writes no deferred type expressions: `None`, the default.
+    fn finish_type(
+        &self,
+        _expr: &str,
+        _callee: &str,
+        _file: u32,
+        _oracle: &mut dyn TypeOracle,
+    ) -> Option<FinishedType> {
+        None
+    }
+
+    /// A declaration file describes the module beside it ([`ts_declaration_stub_for`]).
+    fn declaration_stub_for(&self, rel_path: &str) -> Vec<String> {
+        ts_declaration_stub_for(rel_path)
+    }
+
+    /// Type arguments by unifying each parameter's declared type with its argument's
+    /// ([`typing::infer`]): `T[]` with `Pet[]` binds `T` to `Pet`.
+    fn infer_type_arguments(
+        &self,
+        type_params: &[&str],
+        pairs: &[(&str, &str)],
+    ) -> Vec<Option<String>> {
+        typing::infer(type_params, pairs)
+    }
+
     fn matches_path(&self, path: &Path) -> bool {
         let ext = path.extension().and_then(|ext| ext.to_str());
         if self.javascript {
@@ -315,16 +548,21 @@ impl Adapter for TsxAdapter {
         }
     }
 
+    /// A Node.js builtin module, or a platform type a callback is handed
+    /// ([`std_returns::is_callback_type`]), which no file imports.
     fn is_stdlib_import(&self, import_path: &str) -> bool {
-        import_path.starts_with("node:")
+        is_node_builtin(import_path) || std_returns::is_callback_type(import_path)
     }
 
     fn is_builtin(&self, name: &str) -> bool {
         JS_BUILTINS.contains(&name)
     }
 
-    fn library_lambda_param(&self, _target: LambdaTarget<'_>, _param_index: u32) -> Option<String> {
-        None
+    /// A callback's parameter: what a function type written `(x: T) => R` declares
+    /// ([`typing::function_type_param`]), or what the platform hands a listener
+    /// ([`typing::library_callback_param`]).
+    fn library_lambda_param(&self, target: LambdaTarget<'_>, param_index: u32) -> Option<String> {
+        ts_lambda_param(target, param_index)
     }
 
     fn is_builtin_method(&self, name: &str) -> bool {
@@ -370,6 +608,16 @@ impl Adapter for TsxAdapter {
 
     fn bare_call_global_fallback(&self) -> bool {
         false
+    }
+
+    /// A name nothing declares or imports is a global of the runtime or of a test framework
+    /// (`describe`, `it`, `expect`, `$`).
+    fn undeclared_bare_names_are_globals(&self) -> bool {
+        true
+    }
+
+    fn is_global_object(&self, name: &str) -> bool {
+        matches!(name, "window" | "globalThis" | "self" | "global")
     }
 
     fn self_calls_dispatch_to_overrides(&self) -> bool {
@@ -398,8 +646,58 @@ impl Adapter for TsxAdapter {
     }
 
     /// Two globs bringing in one name are ambiguous here; neither shadows the other.
+    fn stdlib_type_alias(&self, _module: &str, _ty: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    fn stdlib_type_module(&self, _ty: &str) -> Option<&'static str> {
+        None
+    }
+    /// What an everyday ECMAScript, DOM or Node.js call or property returns
+    /// ([`std_returns::std_return`]); third-party libraries are not modelled.
+    fn external_member_return(
+        &self,
+        is_stdlib: bool,
+        owner: &str,
+        member: &str,
+        slot: usize,
+    ) -> Option<&'static str> {
+        (is_stdlib && slot == 0)
+            .then(|| std_returns::std_return(owner, member))
+            .flatten()
+    }
+    fn provided_method_trait(&self, _method: &str) -> Option<&'static str> {
+        None
+    }
+    fn enum_provided_method(&self, _method: &str) -> Option<(&'static str, bool)> {
+        None
+    }
     fn later_glob_imports_shadow(&self) -> bool {
         false
+    }
+    fn glob_import_exports(&self, name: &str) -> bool {
+        !name.is_empty()
+    }
+    fn index_reads_declared_element(&self) -> bool {
+        false
+    }
+    fn is_builtin_type(&self, _name: &str) -> bool {
+        false
+    }
+    fn is_builtin_type_method(&self, method: &str) -> bool {
+        self.is_builtin_method(method)
+    }
+    fn module_member_spec(&self, _spec: &str) -> Option<(String, String)> {
+        None
+    }
+    fn external_type_identity(
+        &self,
+        _written: &str,
+        _import: (&str, Option<&str>, Option<&str>),
+    ) -> Option<(String, Option<String>)> {
+        None
+    }
+    fn injected_definition_files(&self, _file_path: &str, _marker: &str) -> Vec<String> {
+        Vec::new()
     }
     fn locals_type_uses_before_them(&self) -> bool {
         true
@@ -423,6 +721,74 @@ impl Adapter for TsxAdapter {
     fn bare_calls_search_imported_files(&self) -> bool {
         false
     }
+
+    fn injected_binding_prefix(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn library_functional_arity(&self, _type_name: &str) -> Option<usize> {
+        None
+    }
+
+    fn universal_object_method_origin(&self, _method: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+/// [`Adapter::library_lambda_param`] for TS/JS: the declared parameter of a function type, or
+/// what the platform hands a callback of one of its APIs called directly on a typed value.
+fn ts_lambda_param(target: LambdaTarget<'_>, param_index: u32) -> Option<String> {
+    match target {
+        LambdaTarget::Functional { type_text } => {
+            typing::function_type_param(type_text, param_index)
+        }
+        LambdaTarget::LibraryCall {
+            receiver_type,
+            steps,
+            method,
+            arg_count,
+            arg_index,
+        } => steps
+            .is_empty()
+            .then(|| {
+                typing::library_callback_param(
+                    receiver_type,
+                    method,
+                    (arg_index, arg_count),
+                    param_index,
+                )
+            })
+            .flatten(),
+    }
+}
+
+/// [`Adapter::declaration_stub_for`] for TS/JS: a declaration file `x.d.ts` (`.d.mts`,
+/// `.d.cts`) describes the module `x.ts` / `x.tsx` / `x.js` (`.mts` / `.mjs`, `.cts` /
+/// `.cjs`) beside it.
+fn ts_declaration_stub_for(rel_path: &str) -> Vec<String> {
+    for (suffix, sources) in [
+        (".d.ts", &["ts", "tsx", "js", "jsx"][..]),
+        (".d.mts", &["mts", "mjs"][..]),
+        (".d.cts", &["cts", "cjs"][..]),
+    ] {
+        if let Some(stem) = rel_path.strip_suffix(suffix) {
+            return sources.iter().map(|ext| format!("{stem}.{ext}")).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// [`Adapter::library_param_type`] for TS/JS: the function type the platform gives a callback
+/// argument of one of its APIs ([`typing::library_callback_type`]), read off by the core like
+/// a written one.
+fn ts_library_param_type(call: LibraryCall<'_>, arg_index: usize) -> Option<String> {
+    let arg_count = u32::try_from(call.arg_types.len()).ok()?;
+    typing::library_callback_type(
+        call.owner,
+        call.method,
+        (u32::try_from(arg_index).ok()?, arg_count),
+    )
+    .map(str::to_owned)
 }
 
 /// Returns the repo-relative files a relative module specifier (`./util`, `../a/b.js`) may bind,
@@ -483,6 +849,79 @@ fn source_exts_for(ext: &str) -> Option<&'static [&'static str]> {
         "cjs" => Some(&["cts"]),
         "ts" | "tsx" | "mts" | "cts" => Some(&[]),
         _ => None,
+    }
+}
+
+/// Node.js built-in modules (`module.builtinModules`), importable with or without the
+/// `node:` scheme; a subpath (`fs/promises`, `path/posix`) is its module's.
+const NODE_BUILTIN_MODULES: &[&str] = &[
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+/// Whether `import_path` names a Node.js built-in module (`fs`, `node:fs`, `fs/promises`,
+/// `node:test`): the platform's standard library, not an npm dependency.
+fn is_node_builtin(import_path: &str) -> bool {
+    if let Some(rest) = import_path.strip_prefix("node:") {
+        return !rest.is_empty();
+    }
+    let head = import_path.split('/').next().unwrap_or(import_path);
+    NODE_BUILTIN_MODULES.binary_search(&head).is_ok()
+}
+
+/// The specifier of a Node.js built-in module without its optional `node:` scheme
+/// (`node:fs/promises` is `fs/promises`), so both spellings name one module and one set of
+/// external boundaries; any other specifier unchanged.
+pub(crate) fn canonical_module_spec(spec: String) -> String {
+    match spec.strip_prefix("node:") {
+        Some(rest)
+            if NODE_BUILTIN_MODULES
+                .binary_search(&rest.split('/').next().unwrap_or(rest))
+                .is_ok() =>
+        {
+            rest.to_owned()
+        }
+        _ => spec,
     }
 }
 

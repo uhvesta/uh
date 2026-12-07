@@ -346,12 +346,18 @@ pub(crate) struct GoKindIds {
     pub(crate) const_spec: u16,
     /// Cached `continue_statement` kind ID.
     pub(crate) continue_statement: u16,
+    /// Cached `default_case` kind ID.
+    pub(crate) default_case: u16,
     /// Cached `empty_statement` kind ID.
     pub(crate) empty_statement: u16,
     /// Cached `escape_sequence` kind ID.
     pub(crate) escape_sequence: u16,
+    /// Cached `expression_case` kind ID.
+    pub(crate) expression_case: u16,
     /// Cached `expression_list` kind ID.
     pub(crate) expression_list: u16,
+    /// Cached `expression_switch_statement` kind ID.
+    pub(crate) expression_switch_statement: u16,
     /// Cached `fallthrough_statement` kind ID.
     pub(crate) fallthrough_statement: u16,
     /// Cached `false` kind ID.
@@ -362,6 +368,8 @@ pub(crate) struct GoKindIds {
     pub(crate) field_identifier: u16,
     /// Cached `float_literal` kind ID.
     pub(crate) float_literal: u16,
+    /// Cached `for_clause` kind ID.
+    pub(crate) for_clause: u16,
     /// Cached `for_statement` kind ID.
     pub(crate) for_statement: u16,
     /// Cached `func_literal` kind ID.
@@ -376,6 +384,8 @@ pub(crate) struct GoKindIds {
     pub(crate) goto_statement: u16,
     /// Cached `identifier` kind ID.
     pub(crate) identifier: u16,
+    /// Cached `if_statement` kind ID.
+    pub(crate) if_statement: u16,
     /// Cached `imaginary_literal` kind ID.
     pub(crate) imaginary_literal: u16,
     /// Cached `import_declaration` kind ID.
@@ -398,6 +408,8 @@ pub(crate) struct GoKindIds {
     pub(crate) keyed_element: u16,
     /// Cached `label_name` kind ID.
     pub(crate) label_name: u16,
+    /// Cached `labeled_statement` kind ID.
+    pub(crate) labeled_statement: u16,
     /// Cached `literal_element` kind ID.
     pub(crate) literal_element: u16,
     /// Cached `literal_value` kind ID.
@@ -436,12 +448,18 @@ pub(crate) struct GoKindIds {
     pub(crate) return_statement: u16,
     /// Cached `rune_literal` kind ID.
     pub(crate) rune_literal: u16,
+    /// Cached `select_statement` kind ID.
+    pub(crate) select_statement: u16,
     /// Cached `selector_expression` kind ID.
     pub(crate) selector_expression: u16,
     /// Cached `short_var_declaration` kind ID.
     pub(crate) short_var_declaration: u16,
+    /// Cached `slice_expression` kind ID.
+    pub(crate) slice_expression: u16,
     /// Cached `slice_type` kind ID.
     pub(crate) slice_type: u16,
+    /// Cached `statement_list` kind ID.
+    pub(crate) statement_list: u16,
     /// Cached `struct_type` kind ID.
     pub(crate) struct_type: u16,
     /// Cached `true` kind ID.
@@ -505,14 +523,18 @@ impl GoKindIds {
             const_declaration: id("const_declaration"),
             const_spec: id("const_spec"),
             continue_statement: id("continue_statement"),
+            default_case: id("default_case"),
             empty_statement: id("empty_statement"),
             escape_sequence: id("escape_sequence"),
+            expression_case: id("expression_case"),
             expression_list: id("expression_list"),
+            expression_switch_statement: id("expression_switch_statement"),
             fallthrough_statement: id("fallthrough_statement"),
             false_kw: id("false"),
             field_declaration: id("field_declaration"),
             field_identifier: id("field_identifier"),
             float_literal: id("float_literal"),
+            for_clause: id("for_clause"),
             for_statement: id("for_statement"),
             func_literal: id("func_literal"),
             function_declaration: id("function_declaration"),
@@ -520,6 +542,7 @@ impl GoKindIds {
             generic_type: id("generic_type"),
             goto_statement: id("goto_statement"),
             identifier: id("identifier"),
+            if_statement: id("if_statement"),
             imaginary_literal: id("imaginary_literal"),
             import_declaration: id("import_declaration"),
             import_spec: id("import_spec"),
@@ -531,6 +554,7 @@ impl GoKindIds {
             iota_kw: opt_id("iota"),
             keyed_element: id("keyed_element"),
             label_name: id("label_name"),
+            labeled_statement: id("labeled_statement"),
             literal_element: id("literal_element"),
             literal_value: id("literal_value"),
             map_type: id("map_type"),
@@ -550,9 +574,12 @@ impl GoKindIds {
             receive_statement: id("receive_statement"),
             return_statement: id("return_statement"),
             rune_literal: id("rune_literal"),
+            select_statement: id("select_statement"),
             selector_expression: id("selector_expression"),
             short_var_declaration: id("short_var_declaration"),
+            slice_expression: id("slice_expression"),
             slice_type: id("slice_type"),
+            statement_list: id("statement_list"),
             struct_type: id("struct_type"),
             true_kw: id("true"),
             type_alias: id("type_alias"),
@@ -574,6 +601,21 @@ impl GoKindIds {
             variadic_argument: id("variadic_argument"),
             variadic_parameter_declaration: id("variadic_parameter_declaration"),
         }
+    }
+
+    /// Returns `true` if `kind_id` is a block or a statement or clause that is an implicit
+    /// block, so it scopes the variables declared in it.
+    pub(crate) const fn is_scope(&self, kind_id: u16) -> bool {
+        kind_id == self.block
+            || kind_id == self.if_statement
+            || kind_id == self.for_statement
+            || kind_id == self.expression_switch_statement
+            || kind_id == self.type_switch_statement
+            || kind_id == self.select_statement
+            || kind_id == self.expression_case
+            || kind_id == self.default_case
+            || kind_id == self.type_case
+            || kind_id == self.communication_case
     }
 
     /// Returns `true` if `kind_id` is a leaf, literal, comment, or trivial statement node that
@@ -617,20 +659,30 @@ pub(crate) fn kinds() -> &'static GoKindIds {
 pub(crate) struct GoFieldIds {
     /// Cached `alias` field ID.
     pub(crate) alias: u16,
+    /// Cached `alternative` field ID.
+    pub(crate) alternative: u16,
     /// Cached `arguments` field ID.
     pub(crate) arguments: u16,
     /// Cached `body` field ID.
     pub(crate) body: u16,
     /// Cached `communication` field ID.
     pub(crate) communication: u16,
+    /// Cached `condition` field ID.
+    pub(crate) condition: u16,
+    /// Cached `consequence` field ID.
+    pub(crate) consequence: u16,
     /// Cached `field` field ID.
     pub(crate) field: u16,
     /// Cached `function` field ID.
     pub(crate) function: u16,
     /// Cached `index` field ID.
     pub(crate) index: u16,
+    /// Cached `initializer` field ID.
+    pub(crate) initializer: u16,
     /// Cached `key` field ID.
     pub(crate) key: u16,
+    /// Cached `label` field ID.
+    pub(crate) label: u16,
     /// Cached `left` field ID.
     pub(crate) left: u16,
     /// Cached `name` field ID.
@@ -657,6 +709,8 @@ pub(crate) struct GoFieldIds {
     pub(crate) type_arguments: u16,
     /// Cached `type_parameters` field ID.
     pub(crate) type_parameters: u16,
+    /// Cached `update` field ID.
+    pub(crate) update: u16,
     /// Cached `value` field ID.
     pub(crate) value: u16,
 }
@@ -668,13 +722,18 @@ impl GoFieldIds {
         let field = |name: &str| lang.field_id_for_name(name).map_or(0, NonZeroU16::get);
         Self {
             alias: field("alias"),
+            alternative: field("alternative"),
             arguments: field("arguments"),
             body: field("body"),
             communication: field("communication"),
+            condition: field("condition"),
+            consequence: field("consequence"),
             field: field("field"),
             function: field("function"),
             index: field("index"),
+            initializer: field("initializer"),
             key: field("key"),
+            label: field("label"),
             left: field("left"),
             name: field("name"),
             operand: field("operand"),
@@ -688,6 +747,7 @@ impl GoFieldIds {
             type_: field("type"),
             type_arguments: field("type_arguments"),
             type_parameters: field("type_parameters"),
+            update: field("update"),
             value: field("value"),
         }
     }
@@ -763,6 +823,18 @@ mod tests {
                 ("literal_element", ks.literal_element),
                 ("literal_value", ks.literal_value),
                 ("map_type", ks.map_type),
+                ("default_case", ks.default_case),
+                ("expression_case", ks.expression_case),
+                (
+                    "expression_switch_statement",
+                    ks.expression_switch_statement,
+                ),
+                ("for_clause", ks.for_clause),
+                ("if_statement", ks.if_statement),
+                ("labeled_statement", ks.labeled_statement),
+                ("select_statement", ks.select_statement),
+                ("slice_expression", ks.slice_expression),
+                ("statement_list", ks.statement_list),
             ],
         );
     }
@@ -829,13 +901,18 @@ mod tests {
             "field_ids",
             &[
                 ("alias", fs.alias),
+                ("alternative", fs.alternative),
                 ("arguments", fs.arguments),
                 ("body", fs.body),
                 ("communication", fs.communication),
+                ("condition", fs.condition),
+                ("consequence", fs.consequence),
                 ("field", fs.field),
                 ("function", fs.function),
                 ("index", fs.index),
+                ("initializer", fs.initializer),
                 ("key", fs.key),
+                ("label", fs.label),
                 ("left", fs.left),
                 ("name", fs.name),
                 ("operand", fs.operand),
@@ -849,6 +926,7 @@ mod tests {
                 ("type", fs.type_),
                 ("type_arguments", fs.type_arguments),
                 ("type_parameters", fs.type_parameters),
+                ("update", fs.update),
                 ("value", fs.value),
             ],
         );

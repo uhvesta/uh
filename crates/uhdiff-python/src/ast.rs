@@ -414,6 +414,14 @@ pub(crate) struct PythonKindIds {
     pub(crate) augmented_assignment: u16,
     /// Cached `await` kind ID.
     pub(crate) await_expr: u16,
+    /// Cached `yield` kind ID.
+    pub(crate) yield_expr: u16,
+    /// Cached `comparison_operator` kind ID.
+    pub(crate) comparison_operator: u16,
+    /// Cached `interpolation` kind ID (an f-string's `{expr}`).
+    pub(crate) interpolation: u16,
+    /// Cached `type` kind ID (an annotation).
+    pub(crate) type_node: u16,
     /// Cached `binary_operator` kind ID.
     pub(crate) binary_operator: u16,
     /// Cached `block` kind ID.
@@ -518,6 +526,8 @@ pub(crate) struct PythonKindIds {
     pub(crate) none_kw: u16,
     /// Cached `not_operator` kind ID.
     pub(crate) not_operator: u16,
+    /// Cached `pair` kind ID (a dictionary literal's `key: value`).
+    pub(crate) pair: u16,
     /// Cached `parenthesized_expression` kind ID.
     pub(crate) parenthesized_expression: u16,
     /// Cached `pass_statement` kind ID.
@@ -530,6 +540,8 @@ pub(crate) struct PythonKindIds {
     pub(crate) relative_import: u16,
     /// Cached `return_statement` kind ID.
     pub(crate) return_statement: u16,
+    /// Cached `set` kind ID (a set literal).
+    pub(crate) set: u16,
     /// Cached `set_comprehension` kind ID.
     pub(crate) set_comprehension: u16,
     /// Cached `slice` kind ID.
@@ -587,6 +599,10 @@ impl PythonKindIds {
             attribute: id("attribute"),
             augmented_assignment: id("augmented_assignment"),
             await_expr: id("await"),
+            yield_expr: id("yield"),
+            comparison_operator: id("comparison_operator"),
+            interpolation: id("interpolation"),
+            type_node: id("type"),
             binary_operator: id("binary_operator"),
             block: id("block"),
             boolean_operator: id("boolean_operator"),
@@ -639,12 +655,14 @@ impl PythonKindIds {
             named_expression: id("named_expression"),
             none_kw: id("none"),
             not_operator: id("not_operator"),
+            pair: id("pair"),
             parenthesized_expression: id("parenthesized_expression"),
             pass_statement: id("pass_statement"),
             pattern_list: id("pattern_list"),
             raise_statement: id("raise_statement"),
             relative_import: id("relative_import"),
             return_statement: id("return_statement"),
+            set: id("set"),
             set_comprehension: id("set_comprehension"),
             slice: id("slice"),
             string: id("string"),
@@ -869,6 +887,10 @@ mod tests {
                 ("attribute", ks.attribute),
                 ("augmented_assignment", ks.augmented_assignment),
                 ("await", ks.await_expr),
+                ("yield", ks.yield_expr),
+                ("comparison_operator", ks.comparison_operator),
+                ("interpolation", ks.interpolation),
+                ("type", ks.type_node),
                 ("binary_operator", ks.binary_operator),
                 ("block", ks.block),
                 ("boolean_operator", ks.boolean_operator),
@@ -930,12 +952,14 @@ mod tests {
                 ("named_expression", ks.named_expression),
                 ("none", ks.none_kw),
                 ("not_operator", ks.not_operator),
+                ("pair", ks.pair),
                 ("parenthesized_expression", ks.parenthesized_expression),
                 ("pass_statement", ks.pass_statement),
                 ("pattern_list", ks.pattern_list),
                 ("raise_statement", ks.raise_statement),
                 ("relative_import", ks.relative_import),
                 ("return_statement", ks.return_statement),
+                ("set", ks.set),
                 ("set_comprehension", ks.set_comprehension),
                 ("slice", ks.slice),
                 ("string", ks.string),

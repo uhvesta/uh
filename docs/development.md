@@ -61,7 +61,7 @@ Bazel is the primary build, test, lint, format and release system. Cargo builds 
 | :--- | :--- |
 | `rust_test` targets in each `crates/*/BUILD.bazel` | Unit and integration tests per crate. |
 | `//:boundary_test` | Black-box CLI test: `scripts/test_boundary.py --milestone all` builds synthetic multi-file Go repositories, runs `uh` as a subprocess, and checks DAG invariants. |
-| `//crates/uhdiff:ui_ux_snapshots_test` | Renders the 13 UI screens in headless Chromium and checks DOM assertions and PNG output. See [UI snapshots](#ui-snapshots). |
+| `//crates/uhdiff:ui_ux_snapshots_test` | Renders the 16 UI screens in headless Chromium and checks DOM assertions and PNG output. See [UI snapshots](#ui-snapshots). |
 | `//tools/lint:buildifier_check` | Starlark formatting and lint warnings in every BUILD, `.bzl` and `MODULE.bazel` file. |
 | Clippy and rustfmt checks | Run as build aspects on every Rust target. See [Lints](#lints). |
 
@@ -124,12 +124,12 @@ Biome's pinned version is in `tools/format/multitool.lock.json`. `biome.json` ex
 
 ## UI snapshots
 
-The UI snapshot harness is `crates/uhdiff/tests/ui_ux_snapshots.rs`. It starts the built `uh` binary for `uh queue`, `uh review` and `uh explore`, drives a pinned `chrome-headless-shell`, and captures 13 screens at 1440x920 (2x device pixel ratio).
+The UI snapshot harness is `crates/uhdiff/tests/ui_ux_snapshots.rs`. It starts the built `uh` binary for `uh queue`, `uh review` and `uh explore`, drives a pinned `chrome-headless-shell`, and captures 16 screens at 1440x920 (2x device pixel ratio).
 
 | Target | Kind | Effect |
 | :--- | :--- | :--- |
-| `//crates/uhdiff:ui_ux_snapshots_test` | `rust_test` | Captures all 13 screens into a temporary directory and fails on a DOM assertion, a missing screen or an invalid PNG. Writes nothing to the repo. |
-| `//crates/uhdiff:ui_ux_snapshots_update` | `rust_binary` | Captures all 13 screens into `docs/ui_snapshots/` in the workspace and prints a JSON summary. |
+| `//crates/uhdiff:ui_ux_snapshots_test` | `rust_test` | Captures all 16 screens into a temporary directory and fails on a DOM assertion, a missing screen or an invalid PNG. Writes nothing to the repo. |
+| `//crates/uhdiff:ui_ux_snapshots_update` | `rust_binary` | Captures all 16 screens into `docs/ui_snapshots/` in the workspace and prints a JSON summary. |
 
 ```bash
 bazel test //crates/uhdiff:ui_ux_snapshots_test

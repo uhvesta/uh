@@ -13,8 +13,12 @@ tree-sitter-rust.workspace = true
 uhdiff-hir.workspace = true
 
 [dev-dependencies]
+uhdiff-cpp.workspace = true
+uhdiff-go.workspace = true
+uhdiff-python.workspace = true
 uhdiff-report.workspace = true
 uhdiff-test-harness.workspace = true
+uhdiff-ts.workspace = true
 
 [lints]
 workspace = true

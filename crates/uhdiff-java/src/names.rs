@@ -1,7 +1,25 @@
 //! Canonical type keys: resolves Java type names to package-qualified, `.`-free keys.
 
+use alloc::borrow::Cow;
+
 use crate::ast::{AstNode, fields, for_each_named_child, kinds, two_fields};
+use crate::body::is_tabled_jdk_type;
 use crate::extract::Lowerer;
+use crate::jdk;
+
+/// Where a simple type name comes from when neither its file nor (as far as the file shows)
+/// its package declares it ([`Lowerer::on_demand`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OnDemand {
+    /// The JDK type of this key: exactly one of `java.lang` and the on-demand imports the
+    /// JDK's API table lists has it.
+    Jdk(String),
+    /// This dotted name: none of the listed packages has the name, and one on-demand import
+    /// of a package the table does not list (a library's or the workspace's) may.
+    Import(String),
+    /// No import, or several, may declare it.
+    Unknown,
+}
 
 /// Key of `java.lang.Object`, the implicit superclass.
 pub(crate) const OBJECT: &str = "java/lang/Object";
@@ -23,409 +41,82 @@ pub(crate) const ENUM: &str = "java/lang/Enum";
 pub(crate) const RECORD: &str = "java/lang/Record";
 /// Key of `java.lang.String`, the type of string literals.
 pub(crate) const STRING: &str = "java/lang/String";
+/// Non-yielding key for explicit `java.lang.String` references and string/text-block
+/// literals, immune to same-package `String` shadowing (JLS 6.4.1 / JAVA5-5).
+pub(crate) const STRING_EXPLICIT: &str = "java/lang#fqn/String";
+/// The argument type of a lambda or method reference (`map(s -> 1)`, `run(this::go)`): it
+/// passes only to a functional interface parameter, never to a class, array or primitive
+/// one ([`uhdiff_hir::CallSite::arg_types`]). Lambdas encode their syntactic parameter count
+/// as `<lambda>:N` so overloads can also be narrowed by SAM arity (JAVA5-7).
+pub(crate) const FUNCTION_ARG: &str = "<lambda>";
+
+/// Encodes [`FUNCTION_ARG`] with an optional syntactic parameter count (`<lambda>:N`).
+pub(crate) fn function_arg_with_arity(arity: Option<usize>) -> String {
+    arity.map_or_else(
+        || FUNCTION_ARG.to_owned(),
+        |count| format!("{FUNCTION_ARG}:{count}"),
+    )
+}
+
+/// Returns `true` if `ty` is [`FUNCTION_ARG`] or an arity-qualified `<lambda>:N` marker.
+pub(crate) fn is_function_arg(ty: &str) -> bool {
+    ty == FUNCTION_ARG
+        || ty
+            .strip_prefix(FUNCTION_ARG)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
 /// Key of `java.lang.Class`, the type of class literals.
 pub(crate) const CLASS: &str = "java/lang/Class";
+
+/// Whether the JDK type `key` (`java/lang/Thread`, `java/util/TimerTask`) declares or
+/// inherits a method named `method`, read from the JDK's API table ([`jdk::declares_method`]):
+/// `Some(true)` it does, `Some(false)` it surely does not. `None` when the table does not
+/// have the type (a library type, or a JDK type outside the table), whose members are
+/// unknown: a bare call of the name in a subclass may be the base's.
+pub(crate) fn jdk_type_declares(key: &str, method: &str) -> Option<bool> {
+    jdk::declares_method(key, method)
+}
+
+/// [`jdk_type_declares`] for a field (`out` of `java/io/FilterWriter`).
+pub(crate) fn jdk_type_has_field(key: &str, field: &str) -> Option<bool> {
+    jdk::declares_field(key, field)
+}
 
 /// Returns `true` if `key` names a JDK type (`java/...` or `javax/...`).
 pub(crate) fn is_jdk(key: &str) -> bool {
     key.starts_with("java/") || key.starts_with("javax/")
 }
 
-/// Public `java.lang` types, which every compilation unit imports implicitly.
-const JAVA_LANG: &[&str] = &[
-    "AbstractMethodError",
-    "Appendable",
-    "ArithmeticException",
-    "ArrayIndexOutOfBoundsException",
-    "ArrayStoreException",
-    "AssertionError",
-    "AutoCloseable",
-    "Boolean",
-    "Byte",
-    "CharSequence",
-    "Character",
-    "Class",
-    "ClassCastException",
-    "ClassLoader",
-    "ClassNotFoundException",
-    "CloneNotSupportedException",
-    "Cloneable",
-    "Comparable",
-    "Deprecated",
-    "Double",
-    "Enum",
-    "Error",
-    "Exception",
-    "ExceptionInInitializerError",
-    "Float",
-    "FunctionalInterface",
-    "IllegalAccessException",
-    "IllegalArgumentException",
-    "IllegalMonitorStateException",
-    "IllegalStateException",
-    "IndexOutOfBoundsException",
-    "InheritableThreadLocal",
-    "InstantiationException",
-    "Integer",
-    "InternalError",
-    "InterruptedException",
-    "Iterable",
-    "LinkageError",
-    "Long",
-    "Math",
-    "Module",
-    "NegativeArraySizeException",
-    "NoClassDefFoundError",
-    "NoSuchFieldException",
-    "NoSuchMethodException",
-    "NullPointerException",
-    "Number",
-    "NumberFormatException",
-    "Object",
-    "OutOfMemoryError",
-    "Override",
-    "Package",
-    "Process",
-    "ProcessBuilder",
-    "ProcessHandle",
-    "Readable",
-    "Record",
-    "ReflectiveOperationException",
-    "Runnable",
-    "Runtime",
-    "RuntimeException",
-    "SafeVarargs",
-    "SecurityException",
-    "Short",
-    "StackOverflowError",
-    "StackTraceElement",
-    "StackWalker",
-    "StrictMath",
-    "String",
-    "StringBuffer",
-    "StringBuilder",
-    "StringIndexOutOfBoundsException",
-    "SuppressWarnings",
-    "System",
-    "Thread",
-    "ThreadDeath",
-    "ThreadGroup",
-    "ThreadLocal",
-    "Throwable",
-    "TypeNotPresentException",
-    "UnsatisfiedLinkError",
-    "UnsupportedOperationException",
-    "VirtualMachineError",
-    "Void",
-];
-
-/// Returns `true` if `name` is a fundamental `java.lang` type (root types, primitive
-/// wrappers, standard exceptions/errors, or types inspected directly by the adapter) that
-/// should keep its canonical `java/lang/<name>` key rather than deferring to same-package
-/// lookup.
+/// Returns `true` if `name` is a `java.lang` type whose JDK identity the adapter relies on
+/// (the root types, the type of string and class literals, and the types its typing tables
+/// read), so it keeps its canonical `java/lang/<name>` key. Every other `java.lang` name
+/// defers to a same-package declaration first (JLS 6.4.1: a type declared in the
+/// compilation unit's package shadows the implicit `java.lang.*` import).
 fn is_core_java_lang(name: &str) -> bool {
     matches!(
         name,
         "AutoCloseable"
-            | "Boolean"
-            | "Byte"
             | "CharSequence"
-            | "Character"
             | "Class"
             | "Cloneable"
             | "Comparable"
-            | "Double"
             | "Enum"
-            | "Error"
-            | "Exception"
-            | "Float"
-            | "IllegalArgumentException"
-            | "Integer"
             | "Iterable"
-            | "Long"
-            | "Math"
-            | "Number"
             | "Object"
-            | "Runnable"
-            | "RuntimeException"
-            | "Short"
-            | "StrictMath"
             | "String"
             | "StringBuffer"
             | "StringBuilder"
-            | "System"
-            | "Thread"
             | "ThreadLocal"
-            | "Throwable"
-            | "Void"
     )
 }
 
-/// Public types of the JDK packages most often imported on demand (`import java.util.*;`).
-const JDK_GLOB_PACKAGES: &[(&str, &[&str])] = &[
-    (
-        "java.io",
-        &[
-            "BufferedInputStream",
-            "BufferedOutputStream",
-            "BufferedReader",
-            "BufferedWriter",
-            "ByteArrayInputStream",
-            "ByteArrayOutputStream",
-            "Closeable",
-            "DataInput",
-            "DataInputStream",
-            "DataOutput",
-            "DataOutputStream",
-            "EOFException",
-            "File",
-            "FileFilter",
-            "FileInputStream",
-            "FileNotFoundException",
-            "FileOutputStream",
-            "FileReader",
-            "FileWriter",
-            "FilenameFilter",
-            "FilterInputStream",
-            "FilterOutputStream",
-            "Flushable",
-            "IOException",
-            "InputStream",
-            "InputStreamReader",
-            "InterruptedIOException",
-            "ObjectInputStream",
-            "ObjectOutputStream",
-            "OutputStream",
-            "OutputStreamWriter",
-            "PrintStream",
-            "PrintWriter",
-            "PushbackInputStream",
-            "PushbackReader",
-            "RandomAccessFile",
-            "Reader",
-            "Serializable",
-            "StringReader",
-            "StringWriter",
-            "UncheckedIOException",
-            "UnsupportedEncodingException",
-            "Writer",
-        ],
-    ),
-    (
-        "java.lang.reflect",
-        &[
-            "AccessibleObject",
-            "AnnotatedElement",
-            "Array",
-            "Constructor",
-            "Executable",
-            "Field",
-            "GenericArrayType",
-            "InvocationHandler",
-            "InvocationTargetException",
-            "Member",
-            "Method",
-            "Modifier",
-            "Parameter",
-            "ParameterizedType",
-            "Proxy",
-            "Type",
-            "TypeVariable",
-            "WildcardType",
-        ],
-    ),
-    (
-        "java.nio.file",
-        &[
-            "DirectoryStream",
-            "FileSystem",
-            "FileSystems",
-            "FileVisitResult",
-            "Files",
-            "LinkOption",
-            "NoSuchFileException",
-            "OpenOption",
-            "Path",
-            "PathMatcher",
-            "Paths",
-            "SimpleFileVisitor",
-            "StandardCopyOption",
-            "StandardOpenOption",
-        ],
-    ),
-    (
-        "java.util",
-        &[
-            "AbstractCollection",
-            "AbstractList",
-            "AbstractMap",
-            "AbstractQueue",
-            "AbstractSequentialList",
-            "AbstractSet",
-            "ArrayDeque",
-            "ArrayList",
-            "Arrays",
-            "BitSet",
-            "Calendar",
-            "Collection",
-            "Collections",
-            "Comparator",
-            "ConcurrentModificationException",
-            "Date",
-            "Deque",
-            "Dictionary",
-            "EnumMap",
-            "EnumSet",
-            "Enumeration",
-            "EventListener",
-            "EventObject",
-            "Formatter",
-            "HashMap",
-            "HashSet",
-            "Hashtable",
-            "IdentityHashMap",
-            "Iterator",
-            "LinkedHashMap",
-            "LinkedHashSet",
-            "LinkedList",
-            "List",
-            "ListIterator",
-            "Locale",
-            "Map",
-            "MissingResourceException",
-            "NavigableMap",
-            "NavigableSet",
-            "NoSuchElementException",
-            "Objects",
-            "Optional",
-            "OptionalDouble",
-            "OptionalInt",
-            "OptionalLong",
-            "PriorityQueue",
-            "Properties",
-            "Queue",
-            "Random",
-            "RandomAccess",
-            "ResourceBundle",
-            "Scanner",
-            "ServiceLoader",
-            "Set",
-            "SortedMap",
-            "SortedSet",
-            "Spliterator",
-            "Spliterators",
-            "Stack",
-            "StringJoiner",
-            "StringTokenizer",
-            "TimeZone",
-            "Timer",
-            "TimerTask",
-            "TreeMap",
-            "TreeSet",
-            "UUID",
-            "Vector",
-            "WeakHashMap",
-        ],
-    ),
-    (
-        "java.util.concurrent",
-        &[
-            "BlockingDeque",
-            "BlockingQueue",
-            "Callable",
-            "CompletableFuture",
-            "CompletionException",
-            "CompletionStage",
-            "ConcurrentHashMap",
-            "ConcurrentLinkedDeque",
-            "ConcurrentLinkedQueue",
-            "ConcurrentMap",
-            "ConcurrentSkipListMap",
-            "ConcurrentSkipListSet",
-            "CopyOnWriteArrayList",
-            "CopyOnWriteArraySet",
-            "CountDownLatch",
-            "CyclicBarrier",
-            "Executor",
-            "ExecutorService",
-            "Executors",
-            "ExecutionException",
-            "ForkJoinPool",
-            "ForkJoinTask",
-            "Future",
-            "LinkedBlockingDeque",
-            "LinkedBlockingQueue",
-            "Phaser",
-            "RejectedExecutionException",
-            "ScheduledExecutorService",
-            "ScheduledFuture",
-            "Semaphore",
-            "ThreadFactory",
-            "ThreadLocalRandom",
-            "ThreadPoolExecutor",
-            "TimeUnit",
-            "TimeoutException",
-        ],
-    ),
-    (
-        "java.util.function",
-        &[
-            "BiConsumer",
-            "BiFunction",
-            "BiPredicate",
-            "BinaryOperator",
-            "BooleanSupplier",
-            "Consumer",
-            "DoubleFunction",
-            "DoubleSupplier",
-            "DoubleUnaryOperator",
-            "Function",
-            "IntBinaryOperator",
-            "IntConsumer",
-            "IntFunction",
-            "IntPredicate",
-            "IntSupplier",
-            "IntUnaryOperator",
-            "LongFunction",
-            "LongSupplier",
-            "LongUnaryOperator",
-            "ObjIntConsumer",
-            "Predicate",
-            "Supplier",
-            "ToDoubleFunction",
-            "ToIntFunction",
-            "ToLongFunction",
-            "UnaryOperator",
-        ],
-    ),
-    (
-        "java.util.regex",
-        &[
-            "MatchResult",
-            "Matcher",
-            "Pattern",
-            "PatternSyntaxException",
-        ],
-    ),
-    (
-        "java.util.stream",
-        &[
-            "Collector",
-            "Collectors",
-            "DoubleStream",
-            "IntStream",
-            "LongStream",
-            "Stream",
-            "StreamSupport",
-        ],
-    ),
-];
-
-/// Returns the index in [`JDK_GLOB_PACKAGES`] for `pkg`, if it is a tracked JDK package.
-pub(crate) fn jdk_glob_package_index(pkg: &str) -> Option<usize> {
-    JDK_GLOB_PACKAGES
-        .iter()
-        .position(|(candidate, _types)| *candidate == pkg)
+/// Whether `java.lang` has a public type named `name` (every compilation unit imports the
+/// package on demand).
+fn is_java_lang(name: &str) -> bool {
+    jdk::package_has_type("java/lang", name) == Some(true)
 }
 
 /// Converts a dotted package name (`a.b.c`) into key form (`a/b/c`).
@@ -461,9 +152,30 @@ pub(crate) fn fqn_to_key(dotted: &str) -> String {
     }
 }
 
+/// Strips any `#fqn/` non-yielding marker back to a canonical `/` separator.
+pub(crate) fn strip_fqn_marker(key: &str) -> Cow<'_, str> {
+    if key.contains("#fqn/") {
+        Cow::Owned(key.replace("#fqn/", "/"))
+    } else {
+        Cow::Borrowed(key)
+    }
+}
+
+/// Marks a JDK `fqn_to_key` result with `#fqn/` so explicit FQN references (`java.lang.String`,
+/// `java.util.List`) do not share a yielding synthetic import with unqualified names.
+pub(crate) fn fqn_explicit_key(fqn: &str) -> String {
+    if is_jdk(fqn)
+        && let Some((pkg, cls)) = fqn.rsplit_once('/')
+    {
+        format!("{pkg}#fqn/{cls}")
+    } else {
+        fqn.to_owned()
+    }
+}
+
 /// Converts a key (`a/b/Outer$Inner`) back into its dotted name (`a.b.Outer.Inner`).
 pub(crate) fn key_to_dotted(key: &str) -> String {
-    key.replace(['/', '$'], ".")
+    strip_fqn_marker(key).replace(['/', '$'], ".")
 }
 
 /// Strips generic arguments and array dimensions (`a/List<a/Foo>[]` to `a/List`) without allocating.
@@ -482,6 +194,25 @@ fn is_camel_case(name: &str) -> bool {
 }
 
 impl<'src> Lowerer<'src> {
+    /// The JDK key that `key` denotes when this file's package declares no type of its name
+    /// (a deferred `java.lang` or on-demand JDK name), otherwise `key` itself.
+    pub(crate) fn jdk_view(&self, key: &str) -> String {
+        let normalized = strip_fqn_marker(key);
+        let bare = strip_generics_str(normalized.as_ref());
+        if let Some(dotted) = self.jdk_fallbacks.get(bare) {
+            let rest = normalized.get(bare.len()..).unwrap_or_default();
+            format!("{}{rest}", fqn_to_key(dotted))
+        } else {
+            normalized.into_owned()
+        }
+    }
+
+    /// Whether `key` names a JDK type, reading a deferred JDK name ([`Self::jdk_view`]) as
+    /// the JDK type it denotes unless the package declares one of its name.
+    pub(crate) fn is_jdk_key(&self, key: &str) -> bool {
+        is_jdk(key) || self.jdk_fallbacks.contains_key(key)
+    }
+
     /// Returns `true` if `name` is a generic type parameter in scope.
     pub(crate) fn is_type_param(&self, name: &str) -> bool {
         self.call
@@ -499,6 +230,9 @@ impl<'src> Lowerer<'src> {
     pub(crate) fn may_be_repo_class(&self, key: &str) -> bool {
         if let Some(members) = self.declared.get(key) {
             return members.is_class;
+        }
+        if self.jdk_fallbacks.contains_key(key) {
+            return false;
         }
         let own: Vec<&str> = self.package.split('/').take(3).collect();
         let theirs: Vec<&str> = key.split('/').collect();
@@ -522,6 +256,15 @@ impl<'src> Lowerer<'src> {
         if !self.declared_simple_names.contains(name) {
             return None;
         }
+        // A local class in scope shadows member and top-level types of its name (JLS 6.4.1).
+        if let Some(local) = self
+            .local_types
+            .iter()
+            .rev()
+            .find(|local| local.name == name)
+        {
+            return Some(local.key.clone());
+        }
         for frame in self.frames.iter().rev() {
             let nested = format!("{}${name}", frame.key);
             if self
@@ -541,28 +284,54 @@ impl<'src> Lowerer<'src> {
         self.is_type_param(name)
             || self.declared_key(name).is_some()
             || self.imports.contains_key(name)
-            || JAVA_LANG.binary_search(&name).is_ok()
-            || self.jdk_glob_package(name).is_some()
+            || self.jdk_glob_key(name).is_some()
     }
 
-    /// Returns the JDK package of an on-demand import (`import java.util.*;`) that has a
-    /// public type named `name`, if exactly one such import does.
-    pub(crate) fn jdk_glob_package(&self, name: &str) -> Option<&'static str> {
-        if self.jdk_glob_imports.is_empty() {
-            return None;
+    /// Where the simple type name `name` comes from when this file neither declares nor
+    /// single-type-imports it and its package has no type of the name (JLS 6.4.1, 7.5.2): the
+    /// implicit `java.lang.*` and this file's on-demand imports, read from the JDK's API
+    /// table where it lists the imported package in full.
+    pub(crate) fn on_demand(&self, name: &str) -> OnDemand {
+        let mut found: Option<String> = None;
+        let mut ambiguous = false;
+        let mut unlisted: Vec<&str> = Vec::new();
+        if is_java_lang(name) {
+            found = Some(format!("java/lang/{name}"));
         }
-        let mut found = None;
-        for &pkg_idx in &self.jdk_glob_imports {
-            if let Some(&(pkg, types)) = JDK_GLOB_PACKAGES.get(pkg_idx)
-                && types.contains(&name)
-            {
-                if found.is_some() {
-                    return None;
+        for dotted in &self.glob_imports {
+            let package = dotted_to_path(dotted);
+            // `import java.util.Map.*;` brings in the member types of a class.
+            let member = format!("{}${name}", fqn_to_key(dotted));
+            let hit = match jdk::package_has_type(&package, name) {
+                Some(true) => Some(format!("{package}/{name}")),
+                Some(false) => None,
+                None if jdk::is_public(&member) => Some(member),
+                None if jdk::is_known(&fqn_to_key(dotted)) => None,
+                None => {
+                    unlisted.push(dotted.as_str());
+                    None
                 }
-                found = Some(pkg);
+            };
+            if let Some(key) = hit {
+                ambiguous |= found.as_ref().is_some_and(|known| *known != key);
+                found = Some(key);
             }
         }
-        found
+        match (found, unlisted.as_slice()) {
+            (Some(_), _) if ambiguous => OnDemand::Unknown,
+            (Some(key), _) => OnDemand::Jdk(key),
+            (None, [only]) => OnDemand::Import(format!("{only}.{name}")),
+            (None, _) => OnDemand::Unknown,
+        }
+    }
+
+    /// Returns the key of the JDK type the simple name `name` denotes through an on-demand
+    /// import (`import java.util.*;`) or the implicit `java.lang.*`.
+    pub(crate) fn jdk_glob_key(&self, name: &str) -> Option<String> {
+        match self.on_demand(name) {
+            OnDemand::Jdk(key) => Some(key),
+            OnDemand::Import(_) | OnDemand::Unknown => None,
+        }
     }
 
     /// Returns `true` if an identifier in expression position likely denotes a type.
@@ -578,21 +347,45 @@ impl<'src> Lowerer<'src> {
         if let Some(key) = self.declared_key(name) {
             return key;
         }
+        // JLS 6.4.1: a single-type import, then a type of this package, then the on-demand
+        // imports and `java.lang`. Another file of the package is not visible here, so a JDK
+        // name is keyed in this package with its JDK name as the fallback import.
         let key = self.imports.get(name).cloned().unwrap_or_else(|| {
-            if JAVA_LANG.binary_search(&name).is_ok() {
-                if self.package.is_empty() || is_core_java_lang(name) {
-                    format!("java/lang/{name}")
-                } else {
+            match self.on_demand(name) {
+                OnDemand::Jdk(jdk_key) => {
+                    let keep = if jdk_key.starts_with("java/lang/") {
+                        is_core_java_lang(name)
+                    } else {
+                        is_tabled_jdk_type(&jdk_key)
+                    };
+                    if self.package.is_empty() {
+                        return jdk_key;
+                    }
+                    if keep {
+                        // The JDK key the adapter's typing reads; the core gives the name
+                        // to a type of this package when there is one.
+                        if !jdk_key.contains('$') {
+                            let _new = self.yielding.insert(jdk_key.clone());
+                        }
+                        return jdk_key;
+                    }
                     let pkg_key = self.top_level_key(name);
                     let _prev = self
-                        .java_lang_fallbacks
-                        .insert(pkg_key.clone(), name.to_owned());
+                        .jdk_fallbacks
+                        .insert(pkg_key.clone(), key_to_dotted(&jdk_key));
                     pkg_key
                 }
-            } else if let Some(pkg) = self.jdk_glob_package(name) {
-                format!("{}/{name}", pkg.replace('.', "/"))
-            } else {
-                self.top_level_key(name)
+                // The package's own type of the name, if it has one (the core knows), else
+                // the one on-demand import that may declare it.
+                OnDemand::Import(dotted) => {
+                    let pkg_key = self.top_level_key(name);
+                    let _prev = self
+                        .import_fallbacks
+                        .entry(pkg_key.clone())
+                        .or_insert(dotted);
+                    pkg_key
+                }
+                OnDemand::Unknown => self.top_level_key(name),
             }
         });
         self.use_key(&key);
@@ -611,7 +404,8 @@ impl<'src> Lowerer<'src> {
             let base = self.resolve_simple(first);
             rest.iter().fold(base, |acc, seg| format!("{acc}${seg}"))
         } else {
-            fqn_to_key(&segs.join("."))
+            let fqn = fqn_to_key(&segs.join("."));
+            fqn_explicit_key(&fqn)
         };
         if key.is_empty() {
             key = segs.join("/");

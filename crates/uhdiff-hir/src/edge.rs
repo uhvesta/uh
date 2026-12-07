@@ -106,6 +106,44 @@ pub enum PossibleReason {
     /// A receiver annotated as a union of types (`A | B`) whose members reach different
     /// targets; which member the value holds is not known.
     UnionMember,
+    /// The receiver is a value external code returned, whose type nothing supplies, and a
+    /// workspace type that went into that code declares the called method.
+    ///
+    /// The type went in as a call argument, a type argument or class literal, or a type
+    /// argument of the declared type the value was reached through:
+    /// `verify(repo).findByName()`, `page.getContent().get(0).feed()` for a `Page<Pet>`.
+    /// Whether the external code hands that type back is not known.
+    ExternalPassthrough,
+}
+
+/// A chain of member calls on a value external code produced, whose type nothing supplies.
+///
+/// Neither the workspace nor the language adapter's tables type the value
+/// (`assertThat(x).isEqualTo(y).isNotNull()`, `logger := klog.FromContext(ctx);
+/// logger.Info(..)`).
+/// Such a call runs library code on a library object: it is not an unresolved workspace call,
+/// and no boundary id can name it (the receiver's type is unknown). The call that produced the
+/// value keeps its own boundary edge ([`Self::head`]). A call on such a value that a workspace
+/// type flowed into gets a [`PossibleReason::ExternalPassthrough`] edge instead of an entry
+/// here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct OpaqueChain {
+    /// Relative path of the file containing the chain.
+    pub file: String,
+    /// 1-based line number of the chain's calls.
+    pub line: u32,
+    /// The chain's longest call expression, as an unresolved call's is written.
+    pub expression: String,
+    /// The last known step the opaque value came from: the boundary id of the external call
+    /// that returned it (`ext::com.google.common.truth.Truth.assertThat`), or of the external
+    /// field or package variable it was read from (`ext::os.Stdout`).
+    pub head: String,
+    /// Whether [`Self::head`] is standard-library code ([`ExternalKind::Stdlib`]: the adapter's
+    /// return-type table has a gap there) or third-party code ([`ExternalKind::Dependency`]).
+    pub kind: ExternalKind,
+    /// Number of call sites on the opaque value the entry stands for (the chain's steps after
+    /// [`Self::head`]).
+    pub calls: u32,
 }
 
 /// A call site that could not be resolved to either an internal callable or an external boundary.

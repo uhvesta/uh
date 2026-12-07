@@ -1,6 +1,7 @@
 //! Walks Go function bodies and expressions to extract calls, local/global bindings,
 //! generic call sites, range loops, type switches, closures, and function tables.
 
+use uhdiff_hir::edge::PossibleReason;
 use uhdiff_hir::hir::{self, Binding, BindingSource, CallSite};
 use uhdiff_hir::parse::treesitter::Span;
 
@@ -8,7 +9,10 @@ use crate::ast::{
     AstNode, TreeCursor, fields, for_each_named_child, for_each_named_child_cursor, kinds,
     three_fields, two_fields,
 };
-use crate::extract::{extract_type_decl, func_results, split_group, unnamed_func_types};
+use crate::extract::{
+    anon_struct_type_text, extract_params_with_types, extract_type_decl, func_results,
+    named_results_with_types, split_group, unnamed_func_types,
+};
 
 /// Walks a block or expression subtree to collect all call sites and bindings.
 pub(crate) fn walk_node(
@@ -37,7 +41,9 @@ fn walk_cursor(
         return;
     }
 
-    let next_scope = if kind_id == ks.block {
+    // Blocks and the implicit blocks of `if`, `for`, `switch` and each case clause scope the
+    // variables declared in them (`for i := 0; ...` ends with the loop).
+    let next_scope = if ks.is_scope(kind_id) {
         node.span()
     } else {
         scope_span
@@ -63,6 +69,8 @@ fn walk_cursor(
         extract_type_switch_bindings(node, source, enclosing_callable, hir);
     } else if kind_id == ks.communication_case {
         extract_receive_case_bindings(node, source, enclosing_callable, hir);
+    } else if kind_id == ks.assignment_statement {
+        record_package_reassignments(node, source, enclosing_callable, next_scope, hir);
     } else {
         // Other expression or statement container.
     }
@@ -73,6 +81,25 @@ fn walk_cursor(
 
     for_each_named_child_cursor(cursor, |child_cursor| {
         walk_cursor(child_cursor, source, enclosing_callable, next_scope, hir);
+    });
+}
+
+/// Extracts the function references in a package-level declaration `node` (`var Now =
+/// realNow`, `RunE: runRoot`, `map[string]func(){"a": a}`), attributed to the file's
+/// `module_init` callable at `init` ([`hir::Callable::is_initializer`]).
+pub(crate) fn walk_function_references(
+    node: AstNode<'_>,
+    source: &str,
+    init: usize,
+    hir: &mut hir::File,
+) {
+    let kind_id = node.kind_id();
+    if kinds().is_walk_leaf(kind_id) {
+        return;
+    }
+    extract_function_references(node, kind_id, source, Some(init), hir);
+    for_each_named_child(node, |child| {
+        walk_function_references(child, source, init, hir);
     });
 }
 
@@ -103,7 +130,8 @@ pub(crate) fn extract_var_decl(
 
 /// Extracts typed package-level or local constants into [`Binding`]s. A spec that states
 /// neither type nor value repeats the previous spec's (`const ( A Kind = iota; B )` gives `B`
-/// the type `Kind`); untyped constants of literal values get no binding.
+/// the type `Kind`). Untyped package-level constants of literal values get no binding; every
+/// local constant does (of its default type), since it shadows like a variable.
 pub(crate) fn extract_const_decl(
     node: AstNode<'_>,
     source: &str,
@@ -141,7 +169,18 @@ pub(crate) fn extract_const_decl(
                 return;
             }
             let const_source = ty_node.map_or_else(
-                || const_value_source(values, pos, source),
+                || {
+                    let value = values.and_then(|list| list.named_child(pos));
+                    if enclosing_callable.is_some() {
+                        // A local constant shadows like a variable, typed or not.
+                        Some(value.map_or_else(
+                            || explicit_type("int"),
+                            |expr| declared_local_source(expr, source, 0, &mut hir.types),
+                        ))
+                    } else {
+                        const_value_source(values, pos, source, &mut hir.types)
+                    }
+                },
                 |ty| {
                     Some(BindingSource::ExplicitType {
                         type_name: ty.text(source).to_owned(),
@@ -194,7 +233,7 @@ fn extract_function_references(
         } else {
             element
         };
-        if let Some(site) = function_reference(value, source, enclosing_callable) {
+        if let Some(site) = function_reference(value, source, enclosing_callable, &mut hir.types) {
             hir.calls.push(site);
         }
     };
@@ -254,6 +293,7 @@ fn function_reference(
     node: AstNode<'_>,
     source: &str,
     enclosing_callable: Option<usize>,
+    types: &mut Vec<hir::TypeDecl>,
 ) -> Option<CallSite> {
     let ks = kinds();
     let fs = fields();
@@ -269,7 +309,10 @@ fn function_reference(
         let operand = operand_opt?;
         let field = field_opt?;
         (
-            Some(receiver_text(operand, source).unwrap_or_else(|| operand.text(source).to_owned())),
+            Some(
+                receiver_text(operand, source, types)
+                    .unwrap_or_else(|| operand.text(source).to_owned()),
+            ),
             field.text(source).to_owned(),
             Vec::new(),
         )
@@ -279,13 +322,13 @@ fn function_reference(
         if op_kind != ks.identifier && op_kind != ks.selector_expression {
             return None;
         }
-        let (qualifier, callee, type_args) = indexed_callee(node, source);
+        let (qualifier, callee, type_args) = indexed_callee(node, source, types);
         (qualifier, callee?, type_args)
     } else if kind_id == ks.type_instantiation_expression {
         let (qualifier, callee, type_args) = extract_generic_callee(node, source);
         (qualifier, callee?, type_args)
     } else if kind_id == ks.parenthesized_expression {
-        return function_reference(node.named_child(0)?, source, enclosing_callable);
+        return function_reference(node.named_child(0)?, source, enclosing_callable, types);
     } else {
         return None;
     };
@@ -301,7 +344,8 @@ fn function_reference(
     )
 }
 
-/// Extracts a `call_expression`, including generic `type_instantiation_expression` callees.
+/// Extracts a `call_expression`, including generic `type_instantiation_expression` callees and
+/// call-result callees (`Maybe(mw, f)(h)`).
 fn extract_call_expression(
     node: AstNode<'_>,
     source: &str,
@@ -322,17 +366,63 @@ fn extract_call_expression(
     } else if func_kind == ks.selector_expression {
         let (op_opt, field_opt) = two_fields(func_node, fs.operand, fs.field);
         (
-            op_opt
-                .map(|op| receiver_text(op, source).unwrap_or_else(|| op.text(source).to_owned())),
+            op_opt.map(|op| {
+                receiver_text(op, source, &mut hir.types)
+                    .unwrap_or_else(|| op.text(source).to_owned())
+            }),
             field_opt.map(|field| field.text(source).to_owned()),
             Vec::new(),
         )
     } else if func_kind == ks.index_expression {
-        indexed_callee(func_node, source)
+        indexed_callee(func_node, source, &mut hir.types)
     } else if func_kind == ks.type_instantiation_expression {
         extract_generic_callee(func_node, source)
     } else {
-        (None, None, Vec::new())
+        // Call-result callee (`Maybe(mw, f)(h)` or `(Maybe(mw, f))(h)`): emit a synthetic
+        // `CallReturn` slot covering `node` and an outer `CallSite` starting after `made_span`.
+        let mut inner = func_node;
+        while inner.kind_id() == ks.parenthesized_expression {
+            let Some(child) = inner.named_child(0) else {
+                break;
+            };
+            inner = child;
+        }
+        let inner_kind = inner.kind_id();
+        let is_call_result = inner_kind == ks.call_expression
+            || (inner_kind == ks.type_conversion_expression
+                && inner
+                    .child_by_field_id(fs.type_)
+                    .is_some_and(|ty| ty.kind_id() == ks.generic_type));
+        if is_call_result {
+            let made_span = inner.span();
+            let node_span = node.span();
+            let outer_span = Span::new(
+                made_span.end_line,
+                node_span.end_line,
+                made_span.end_byte,
+                node_span.end_byte,
+            );
+            let slot = inner.text(source).to_owned();
+            hir.bindings.push(Binding::new(
+                slot.clone(),
+                BindingSource::CallReturn {
+                    expr: slot.clone(),
+                    return_index: 0,
+                },
+                enclosing_callable,
+                node_span,
+                made_span,
+            ));
+            let (callback_args, arg_count, _) =
+                collect_call_args(args_opt, source, false, &mut hir.types);
+            let site = CallSite::new(slot, None, Vec::new(), enclosing_callable, outer_span)
+                .with_callback_args(callback_args);
+            hir.calls.push(match arg_count {
+                Some(count) => site.with_arg_count(count),
+                None => site,
+            });
+        }
+        return;
     };
     // A multi-argument instantiation (`pkg.F[A, B]()`) hangs its arguments off the call.
     if let Some(args) = type_args_opt
@@ -342,35 +432,13 @@ fn extract_call_expression(
     }
 
     if let Some(callee_name) = callee {
-        let mut callback_args = Vec::new();
-        let mut arg_count = None;
-        if let Some(args_node) = args_opt {
-            let mut non_comment_count = 0_usize;
-            let mut has_spread = false;
-            let mut first_is_call = false;
-            for_each_named_child(args_node, |arg| {
-                let arg_kind = arg.kind_id();
-                if arg_kind == ks.comment {
-                    return;
-                }
-                if non_comment_count == 0 && arg_kind == ks.call_expression {
-                    first_is_call = true;
-                }
-                if arg_kind == ks.variadic_argument {
-                    has_spread = true;
-                } else if arg_kind == ks.identifier {
-                    callback_args.push(arg.text(source).to_owned());
-                } else {
-                    // Other argument expression.
-                }
-                non_comment_count = non_comment_count.saturating_add(1);
-            });
-            let sole_call = non_comment_count == 1 && first_is_call;
-            if !has_spread && !sole_call {
-                arg_count = u32::try_from(non_comment_count).ok();
-            }
-        }
-        let call = CallSite::new(
+        // A gRPC registration (`pb.RegisterFooServer(s, impl)`, `s.RegisterService(&desc,
+        // impl)`) proves `impl` serves the service: its arguments are kept as expressions
+        // for the resolver to type.
+        let registers = qualifier.is_some() && callee_name.starts_with("Register");
+        let (callback_args, arg_count, registered) =
+            collect_call_args(args_opt, source, registers, &mut hir.types);
+        let site = CallSite::new(
             callee_name,
             qualifier,
             type_args,
@@ -378,11 +446,86 @@ fn extract_call_expression(
             node.span(),
         )
         .with_callback_args(callback_args);
+        let call = if registered.len() == 2 && registered.iter().any(Option::is_some) {
+            site.with_arg_types(registered)
+        } else {
+            site
+        };
         hir.calls.push(match arg_count {
             Some(count) => call.with_arg_count(count),
             None => call,
         });
     }
+}
+
+/// Collects callback argument identifiers, effective argument count, and (for registration
+/// calls) expression-typed argument strings from a call's `arguments` node.
+fn collect_call_args(
+    args_opt: Option<AstNode<'_>>,
+    source: &str,
+    registers: bool,
+    types: &mut Vec<hir::TypeDecl>,
+) -> (Vec<String>, Option<u32>, Vec<Option<String>>) {
+    let ks = kinds();
+    let mut callback_args = Vec::new();
+    let mut arg_count = None;
+    let mut registered = Vec::new();
+    if let Some(args_node) = args_opt {
+        let mut non_comment_count = 0_usize;
+        let mut has_spread = false;
+        let mut first_is_call = false;
+        for_each_named_child(args_node, |arg| {
+            let arg_kind = arg.kind_id();
+            if arg_kind == ks.comment {
+                return;
+            }
+            if registers {
+                registered.push(registered_arg_text(arg, source, types));
+            }
+            if non_comment_count == 0 && arg_kind == ks.call_expression {
+                first_is_call = true;
+            }
+            if arg_kind == ks.variadic_argument {
+                has_spread = true;
+            } else if arg_kind == ks.identifier {
+                callback_args.push(arg.text(source).to_owned());
+            } else {
+                // Other argument expression.
+            }
+            non_comment_count = non_comment_count.saturating_add(1);
+        });
+        let sole_call = non_comment_count == 1 && first_is_call;
+        if !has_spread && !sole_call {
+            arg_count = u32::try_from(non_comment_count).ok();
+        }
+    }
+    (callback_args, arg_count, registered)
+}
+
+/// An argument of a registration call as the expression the resolver types
+/// (`#expr:<chain>`): `&x` as `x`, a composite literal or `new(T)` as a conversion
+/// ([`receiver_text`]). `None` for an argument that is no value chain (a function literal).
+fn registered_arg_text(
+    arg: AstNode<'_>,
+    source: &str,
+    types: &mut Vec<hir::TypeDecl>,
+) -> Option<String> {
+    let ks = kinds();
+    let fs = fields();
+    let mut value = arg;
+    if value.kind_id() == ks.unary_expression {
+        let (op_opt, operand_opt) = two_fields(value, fs.operator, fs.operand);
+        if op_opt?.text(source) != "&" {
+            return None;
+        }
+        value = operand_opt?;
+    }
+    let kind_id = value.kind_id();
+    if kind_id == ks.func_literal || kind_id == ks.variadic_argument {
+        return None;
+    }
+    let text = receiver_text(value, source, types).unwrap_or_else(|| value.text(source).to_owned());
+    Some(format!("#expr:{text}"))
 }
 
 /// Splits an indexed callee (`F[T]()`, `pkg.F[T]()`) into `(qualifier, callee, type_args)`.
@@ -394,6 +537,7 @@ fn extract_call_expression(
 fn indexed_callee(
     node: AstNode<'_>,
     source: &str,
+    types: &mut Vec<hir::TypeDecl>,
 ) -> (Option<String>, Option<String>, Vec<String>) {
     let ks = kinds();
     let fs = fields();
@@ -406,8 +550,9 @@ fn indexed_callee(
     if op_kind == ks.selector_expression {
         let (op_opt, field_opt) = two_fields(operand, fs.operand, fs.field);
         (
-            op_opt
-                .map(|op| receiver_text(op, source).unwrap_or_else(|| op.text(source).to_owned())),
+            op_opt.map(|op| {
+                receiver_text(op, source, types).unwrap_or_else(|| op.text(source).to_owned())
+            }),
             field_opt.map(|field| field.text(source).to_owned()),
             type_args,
         )
@@ -422,16 +567,22 @@ fn indexed_callee(
 /// when the receiver needs no rewrite.
 ///
 /// A composite literal becomes a conversion (`T{}` -> `(T)(_)`, `&T{}` -> `(*T)(_)`), as does
-/// an allocation (`new(T)` -> `(*T)(_)`), redundant parentheses are dropped, and a
-/// parenthesized dereference (`(*c)[i]`, `(*sv.validator.Load()).M()`) loses the `*`, since
-/// indexing and selecting see through pointers.
-fn receiver_text(node: AstNode<'_>, source: &str) -> Option<String> {
+/// an allocation (`new(T)` -> `(*T)(_)`), anonymous structs are synthesized into `__anon_<byte>`
+/// types, redundant parentheses are dropped, and a parenthesized dereference (`(*c)[i]`,
+/// `(*sv.validator.Load()).M()`) loses the `*`, since indexing and selecting see through pointers.
+pub(crate) fn receiver_text(
+    node: AstNode<'_>,
+    source: &str,
+    types: &mut Vec<hir::TypeDecl>,
+) -> Option<String> {
     let ks = kinds();
     let fs = fields();
     let kind_id = node.kind_id();
     if kind_id == ks.composite_literal {
         let ty = node.child_by_field_id(fs.type_)?;
-        Some(format!("({})(_)", ty.text(source)))
+        let ty_name =
+            anon_struct_type_text(ty, source, types).unwrap_or_else(|| ty.text(source).to_owned());
+        Some(format!("({ty_name})(_)"))
     } else if kind_id == ks.call_expression {
         // The builtin `new(T)` allocates a `*T`, like `&T{}`.
         let (func_opt, args_opt) = two_fields(node, fs.function, fs.arguments);
@@ -453,7 +604,9 @@ fn receiver_text(node: AstNode<'_>, source: &str) -> Option<String> {
         if count == 1
             && let Some(ty) = sole
         {
-            Some(format!("(*{})(_)", ty.text(source)))
+            let ty_name = anon_struct_type_text(ty, source, types)
+                .unwrap_or_else(|| ty.text(source).to_owned());
+            Some(format!("(*{ty_name})(_)"))
         } else {
             None
         }
@@ -464,7 +617,9 @@ fn receiver_text(node: AstNode<'_>, source: &str) -> Option<String> {
         let op_kind = operand.kind_id();
         if op == "&" && op_kind == ks.composite_literal {
             let ty = operand.child_by_field_id(fs.type_)?;
-            Some(format!("(*{})(_)", ty.text(source)))
+            let ty_name = anon_struct_type_text(ty, source, types)
+                .unwrap_or_else(|| ty.text(source).to_owned());
+            Some(format!("(*{ty_name})(_)"))
         } else if op == "&"
             && (op_kind == ks.identifier
                 || op_kind == ks.selector_expression
@@ -473,11 +628,17 @@ fn receiver_text(node: AstNode<'_>, source: &str) -> Option<String> {
             // Taking the address of an addressable operand (`(&i.data).M()`) selects from
             // the same method set as the operand itself: Go calls pointer methods on
             // addressable values, and `&p` of a pointer `p` has no methods at all.
-            Some(receiver_text(operand, source).unwrap_or_else(|| operand.text(source).to_owned()))
+            Some(
+                receiver_text(operand, source, types)
+                    .unwrap_or_else(|| operand.text(source).to_owned()),
+            )
         } else if op == "*" {
             // A dereferenced receiver (`(*c)[i]`, `(*sv.validator.Load()).M()`) drops the
             // `*`, since indexing and selecting see through pointers.
-            Some(receiver_text(operand, source).unwrap_or_else(|| operand.text(source).to_owned()))
+            Some(
+                receiver_text(operand, source, types)
+                    .unwrap_or_else(|| operand.text(source).to_owned()),
+            )
         } else {
             None
         }
@@ -489,22 +650,25 @@ fn receiver_text(node: AstNode<'_>, source: &str) -> Option<String> {
             || inner_kind == ks.index_expression
             || inner_kind == ks.call_expression
         {
-            Some(receiver_text(inner, source).unwrap_or_else(|| inner.text(source).to_owned()))
+            Some(
+                receiver_text(inner, source, types)
+                    .unwrap_or_else(|| inner.text(source).to_owned()),
+            )
         } else if inner_kind == ks.composite_literal
             || inner_kind == ks.unary_expression
             || inner_kind == ks.parenthesized_expression
         {
-            receiver_text(inner, source)
+            receiver_text(inner, source, types)
         } else {
             None
         }
     } else if kind_id == ks.selector_expression {
         let (operand_opt, field_opt) = two_fields(node, fs.operand, fs.field);
-        let base = receiver_text(operand_opt?, source)?;
+        let base = receiver_text(operand_opt?, source, types)?;
         Some(format!("{base}.{}", field_opt?.text(source)))
     } else if kind_id == ks.index_expression {
         let (operand_opt, index_opt) = two_fields(node, fs.operand, fs.index);
-        let base = receiver_text(operand_opt?, source)?;
+        let base = receiver_text(operand_opt?, source, types)?;
         Some(format!("{base}[{}]", index_opt?.text(source)))
     } else {
         None
@@ -628,16 +792,250 @@ fn extract_receive_case_bindings(
             continue;
         }
         let return_index = u32::try_from(idx).unwrap_or(u32::MAX);
-        if let Some(binding_source) = classify_expr(right, source, return_index) {
-            hir.bindings.push(Binding::new(
-                name.to_owned(),
-                binding_source,
-                enclosing_callable,
-                scope,
-                left_span,
-            ));
-        }
+        let source_val = declared_local_source(right, source, return_index, &mut hir.types);
+        hir.bindings.push(Binding::new(
+            name.to_owned(),
+            source_val,
+            enclosing_callable,
+            scope,
+            left_span,
+        ));
     }
+}
+
+/// Records package-level variable reassignments inside functions or literals:
+/// - unqualified `Hook = rhs` (when no local or parameter shadows `Hook`), emitting `{set}Hook`
+///   plus legacy `Hook` when `rhs` is not a `func_literal`;
+/// - package-qualified `pkg.Hook = rhs` (when `pkg` is an unshadowed import), emitting both
+///   `{set}Hook` and `{set-in}Hook`.
+///
+/// Local variable reassignments are handled separately by [`crate::flow`].
+fn record_package_reassignments(
+    node: AstNode<'_>,
+    source: &str,
+    enclosing_callable: Option<usize>,
+    block_span: Span,
+    hir: &mut hir::File,
+) {
+    let ks = kinds();
+    let fs = fields();
+    let (op_opt, left_opt, right_opt) = three_fields(node, fs.operator, fs.left, fs.right);
+    let (Some(left), Some(right)) = (left_opt, right_opt) else {
+        return;
+    };
+    if op_opt.is_some_and(|op| op.text(source) != "=")
+        || left.named_child_count() != right.named_child_count()
+    {
+        return;
+    }
+    let mut targets: Vec<AstNode<'_>> = Vec::new();
+    for_each_named_child(left, |target| targets.push(target));
+    let mut values: Vec<AstNode<'_>> = Vec::new();
+    for_each_named_child(right, |value| values.push(value));
+    let at = node.span();
+
+    for (target, value) in targets.into_iter().zip(values) {
+        let value_kind = value.kind_id();
+        if !(value_kind == ks.identifier
+            || value_kind == ks.selector_expression
+            || value_kind == ks.func_literal)
+        {
+            continue;
+        }
+        record_one_package_reassignment(
+            target,
+            value,
+            enclosing_callable,
+            block_span,
+            at,
+            source,
+            hir,
+        );
+    }
+}
+
+/// Emits `{set}<Var>` / `{set-in}<Var>` (and legacy unqualified reassignment binding) for a
+/// single `(target, value)` pair when `target` is an unshadowed package variable or
+/// `pkg.Var`.
+fn record_one_package_reassignment(
+    target: AstNode<'_>,
+    value: AstNode<'_>,
+    enclosing_callable: Option<usize>,
+    block_span: Span,
+    at: Span,
+    source: &str,
+    hir: &mut hir::File,
+) {
+    let ks = kinds();
+    let fs = fields();
+    let value_kind = value.kind_id();
+    let has_local = |bindings: &[Binding], name: &str| -> bool {
+        bindings.iter().any(|binding| {
+            binding.name == name
+                && binding.enclosing_callable == enclosing_callable
+                && binding.scope_span.start_byte <= at.start_byte
+                && at.end_byte <= binding.scope_span.end_byte
+                && (enclosing_callable.is_some()
+                    || binding.scope_span.end_byte <= block_span.end_byte)
+        })
+    };
+
+    let target_kind = target.kind_id();
+    if target_kind == ks.identifier {
+        let name = target.text(source);
+        if name == "_" || has_local(&hir.bindings, name) {
+            return;
+        }
+        if let Some(set_source) =
+            package_reassign_source(value, source, &has_local, &hir.bindings, &mut hir.types)
+        {
+            let mut set_binding = Binding::new(
+                format!("{}{name}", hir::GO_PKG_VAR_SET_PREFIX),
+                set_source,
+                None,
+                at,
+                at,
+            );
+            set_binding.possible = Some(PossibleReason::ReassignableBinding);
+            hir.bindings.push(set_binding);
+        }
+        if value_kind != ks.func_literal
+            && let Some(legacy_source) = classify_expr(value, source, 0, &mut hir.types)
+        {
+            let mut binding = Binding::new(name.to_owned(), legacy_source, None, at, at);
+            binding.possible = Some(PossibleReason::ReassignableBinding);
+            hir.bindings.push(binding);
+        }
+    } else if target_kind == ks.selector_expression {
+        let (Some(op), Some(field)) = two_fields(target, fs.operand, fs.field) else {
+            return;
+        };
+        if op.kind_id() != ks.identifier {
+            return;
+        }
+        let pkg = op.text(source);
+        if has_local(&hir.bindings, pkg) || !has_package_import(&hir.imports, pkg) {
+            return;
+        }
+        let var_name = field.text(source);
+        if var_name == "_" {
+            return;
+        }
+        let Some(set_source) =
+            package_reassign_source(value, source, &has_local, &hir.bindings, &mut hir.types)
+        else {
+            return;
+        };
+        let mut set_binding = Binding::new(
+            format!("{}{var_name}", hir::GO_PKG_VAR_SET_PREFIX),
+            set_source,
+            None,
+            at,
+            at,
+        );
+        set_binding.possible = Some(PossibleReason::ReassignableBinding);
+        hir.bindings.push(set_binding);
+
+        let mut in_binding = Binding::new(
+            format!("{}{var_name}", hir::GO_PKG_VAR_SET_IN_PREFIX),
+            BindingSource::Alias {
+                target: pkg.to_owned(),
+            },
+            None,
+            at,
+            at,
+        );
+        in_binding.possible = Some(PossibleReason::ReassignableBinding);
+        hir.bindings.push(in_binding);
+    } else {
+        // Index or dereference target.
+    }
+}
+
+/// Classifies the RHS of a package-variable assignment for `{set}<Var>`.
+fn package_reassign_source(
+    value: AstNode<'_>,
+    source: &str,
+    has_local: &dyn Fn(&[Binding], &str) -> bool,
+    bindings: &[Binding],
+    types: &mut Vec<hir::TypeDecl>,
+) -> Option<BindingSource> {
+    let ks = kinds();
+    let value_kind = value.kind_id();
+    if value_kind == ks.func_literal {
+        return Some(BindingSource::FunctionValue {
+            target: "<closure>".to_owned(),
+        });
+    }
+    if value_kind == ks.identifier {
+        let rhs_name = value.text(source);
+        if matches!(rhs_name, "nil" | "true" | "false" | "iota" | "_") {
+            return None;
+        }
+        if has_local(bindings, rhs_name) {
+            return Some(BindingSource::FunctionValue {
+                target: "<closure>".to_owned(),
+            });
+        }
+        return Some(BindingSource::FunctionValue {
+            target: rhs_name.to_owned(),
+        });
+    }
+    classify_expr(value, source, 0, types)
+}
+
+/// Returns `true` if `imports` brings a package into scope under the local name `pkg`.
+fn has_package_import(imports: &[hir::Import], pkg: &str) -> bool {
+    imports.iter().any(|import| {
+        if import.is_glob {
+            return false;
+        }
+        match import.alias.as_deref() {
+            Some("_") => false,
+            Some(alias) => alias == pkg,
+            None => import.path.rsplit('/').next() == Some(pkg),
+        }
+    })
+}
+
+/// The hidden name [`bind_closure_signature`] binds a closure-valued local's signature under:
+/// no Go identifier starts with `{`.
+fn closure_signature_name(local: &str) -> String {
+    format!("{{sig}}{local}")
+}
+
+/// Records the function type of the literal a local is bound to (`serve := func(t *T)
+/// http.Header { ... }`), under [`closure_signature_name`] beside the local's own
+/// [`BindingSource::FunctionValue`] binding, so a call of the local (`h := serve(t)`) has
+/// the literal's declared result ([`called_result`]).
+fn bind_closure_signature(
+    name: &str,
+    expr: AstNode<'_>,
+    source: &str,
+    enclosing_callable: Option<usize>,
+    (scope, span): (Span, Span),
+    hir: &mut hir::File,
+) {
+    let fs = fields();
+    if enclosing_callable.is_none() || expr.kind_id() != kinds().func_literal {
+        return;
+    }
+    let (Some(result), Some(body)) = two_fields(expr, fs.result, fs.body) else {
+        return;
+    };
+    let Some(signature) = source.get(expr.start_byte()..body.start_byte()) else {
+        return;
+    };
+    if result.end_byte() > body.start_byte() {
+        return;
+    }
+    hir.bindings.push(Binding::new(
+        closure_signature_name(name),
+        explicit_type(&unnamed_func_types(signature.trim())),
+        enclosing_callable,
+        scope,
+        span,
+    ));
 }
 
 /// Extracts bindings from a `short_var_declaration` (`a, b := expr`).
@@ -679,21 +1077,34 @@ fn extract_short_var_decl(
             0
         };
         if let Some(expr) = rhs_node {
-            extract_function_table_entries(name, expr, source, enclosing_callable, scope_span, hir);
-            if let Some(binding_source) = stdlib_func_result(expr, source, return_index)
-                .map(|type_name| BindingSource::ExplicitType {
-                    type_name: type_name.to_owned(),
-                })
-                .or_else(|| classify_expr(expr, source, return_index))
-            {
-                hir.bindings.push(Binding::new(
-                    name.to_owned(),
-                    binding_source,
-                    enclosing_callable,
-                    var_scope,
-                    node_span,
-                ));
-            }
+            extract_function_table_entries(
+                name,
+                expr,
+                source,
+                enclosing_callable,
+                var_scope,
+                node_span,
+                hir,
+            );
+            bind_closure_signature(
+                name,
+                expr,
+                source,
+                enclosing_callable,
+                (var_scope, node_span),
+                hir,
+            );
+            let binding_source = stdlib_func_result(expr, source, return_index).map_or_else(
+                || declared_local_source(expr, source, return_index, &mut hir.types),
+                explicit_type,
+            );
+            hir.bindings.push(Binding::new(
+                name.to_owned(),
+                binding_source,
+                enclosing_callable,
+                var_scope,
+                node_span,
+            ));
         }
     }
 }
@@ -754,7 +1165,10 @@ fn extract_var_spec(
         scope_span
     };
     let (ty_opt, value_list) = two_fields(spec, fs.type_, fs.value);
-    let explicit_type = ty_opt.map(|ty_node| ty_node.text(source));
+    let explicit_type = ty_opt.map(|ty_node| {
+        anon_struct_type_text(ty_node, source, &mut hir.types)
+            .unwrap_or_else(|| ty_node.text(source).to_owned())
+    });
     let values_count = value_list.map_or(0, AstNode::named_child_count);
     let single_val = value_list
         .filter(|_| values_count == 1)
@@ -771,11 +1185,11 @@ fn extract_var_spec(
         if name == "_" {
             continue;
         }
-        if let Some(type_name) = explicit_type {
+        if let Some(type_name) = explicit_type.as_ref() {
             hir.bindings.push(Binding::new(
                 name.to_owned(),
                 BindingSource::ExplicitType {
-                    type_name: type_name.to_owned(),
+                    type_name: type_name.clone(),
                 },
                 enclosing_callable,
                 var_scope,
@@ -801,10 +1215,30 @@ fn extract_var_spec(
                     expr,
                     source,
                     enclosing_callable,
-                    scope_span,
+                    var_scope,
+                    spec_span,
                     hir,
                 );
-                if let Some(binding_source) = classify_expr(expr, source, return_index) {
+                bind_closure_signature(
+                    name,
+                    expr,
+                    source,
+                    enclosing_callable,
+                    (var_scope, spec_span),
+                    hir,
+                );
+                // A local always shadows; a package-level value is only bound when typed.
+                let bound = if enclosing_callable.is_some() {
+                    Some(declared_local_source(
+                        expr,
+                        source,
+                        return_index,
+                        &mut hir.types,
+                    ))
+                } else {
+                    classify_expr(expr, source, return_index, &mut hir.types)
+                };
+                if let Some(binding_source) = bound {
                     hir.bindings.push(Binding::new(
                         name.to_owned(),
                         binding_source,
@@ -826,6 +1260,7 @@ fn extract_function_table_entries(
     source: &str,
     enclosing_callable: Option<usize>,
     scope_span: Span,
+    decl_span: Span,
     hir: &mut hir::File,
 ) {
     let ks = kinds();
@@ -863,7 +1298,7 @@ fn extract_function_table_entries(
                 },
                 enclosing_callable,
                 scope_span,
-                inner.span(),
+                decl_span,
             ));
         }
     });
@@ -897,9 +1332,8 @@ fn extract_for_range_bindings(
     // A lone range variable is the element of a channel or an iterator function, but the
     // index of a slice, array or string and the key of a map: [`map_range_keys`] retracts it
     // unless the collection is a call or this file shows it is a channel. The key variable
-    // binds the collection's key (a map's key type; an index has none), so it shadows
-    // same-named types and functions, except over a call, where it is an iterator's key and
-    // the core may still type it by name.
+    // binds the collection's key (a map's key type, an iterator's first value; an index has
+    // none), so it shadows same-named types and functions.
     let lhs_names = collect_lhs_identifiers(left, source);
     let body_span = body.span();
     let range_span = range.span();
@@ -920,9 +1354,8 @@ fn extract_for_range_bindings(
         2 => lhs_names.get(1).copied(),
         _ => None,
     };
-    let right_is_call = right.kind_id() == ks.call_expression;
     for &name in &lhs_names {
-        if name != "_" && Some(name) != elem_name && !right_is_call {
+        if name != "_" && Some(name) != elem_name {
             hir.bindings.push(Binding::new(
                 name.to_owned(),
                 BindingSource::CollectionKey {
@@ -970,29 +1403,38 @@ fn extract_type_switch_bindings(
         return;
     }
 
+    // The asserted operand (`v` of `v.(type)`): the alias has its type where no single type
+    // narrows it.
+    let operand = switch_node.child_by_field_id(fs.value);
     for_each_named_child(switch_node, |case_node| {
-        if case_node.kind_id() != ks.type_case {
+        let case_kind = case_node.kind_id();
+        if case_kind != ks.type_case && case_kind != ks.default_case {
             return;
         }
-        let Some(case_type) = case_node.child_by_field_id(fs.type_) else {
-            return;
+        let case_type = case_node.child_by_field_id(fs.type_);
+        // In `case A, B:`, `case nil:` and `default:` the alias keeps the switch operand's
+        // (interface) type, so binding it to a listed type would resolve its method calls to
+        // the wrong receiver. It is still declared there, so it shadows.
+        let single_type = case_type.filter(|ty| {
+            ty.text(source) != "nil"
+                && !source
+                    .get(ty.end_byte()..)
+                    .is_some_and(|rest| rest.trim_start().starts_with(','))
+        });
+        let (binding_source, span) = match (single_type, operand) {
+            (Some(ty), _) => (explicit_type(ty.text(source)), ty.span()),
+            (None, Some(value)) => (
+                declared_local_source(value, source, 0, &mut hir.types),
+                case_type.map_or_else(|| case_node.span(), AstNode::span),
+            ),
+            (None, None) => return,
         };
-        // In `case A, B:` the alias keeps the switch operand's (interface) type, so binding it
-        // to the first listed type would resolve its method calls to the wrong receiver.
-        let lists_more_types = source
-            .get(case_type.end_byte()..)
-            .is_some_and(|rest| rest.trim_start().starts_with(','));
-        if lists_more_types {
-            return;
-        }
         hir.bindings.push(Binding::new(
             alias_name.to_owned(),
-            BindingSource::ExplicitType {
-                type_name: case_type.text(source).to_owned(),
-            },
+            binding_source,
             enclosing_callable,
             case_node.span(),
-            case_type.span(),
+            span,
         ));
     });
 }
@@ -1005,27 +1447,48 @@ fn collect_lhs_identifiers<'src>(expr_list: AstNode<'_>, source: &'src str) -> V
 }
 
 /// Classifies the right-hand side expression of a binding into a [`BindingSource`].
-fn classify_expr(expr: AstNode<'_>, source: &str, return_index: u32) -> Option<BindingSource> {
+pub(crate) fn classify_expr(
+    expr: AstNode<'_>,
+    source: &str,
+    return_index: u32,
+    types: &mut Vec<hir::TypeDecl>,
+) -> Option<BindingSource> {
     let ks = kinds();
     let fs = fields();
     let kind_id = expr.kind_id();
+    let comma_ok = return_index == 1
+        && (kind_id == ks.index_expression
+            || kind_id == ks.type_assertion_expression
+            || kind_id == ks.unary_expression);
+    if comma_ok {
+        // The second variable of `v, ok := m[k]`, `v, ok := x.(T)` and `v, ok := <-ch`.
+        return Some(explicit_type("bool"));
+    }
+    if let Some(type_name) = untyped_default_type(expr, source) {
+        return Some(explicit_type(type_name));
+    }
     if kind_id == ks.composite_literal {
-        expr.child_by_field_id(fs.type_)
-            .map(|ty_node| BindingSource::ExplicitType {
-                type_name: ty_node.text(source).to_owned(),
-            })
+        expr.child_by_field_id(fs.type_).map(|ty_node| {
+            let type_name = anon_struct_type_text(ty_node, source, types)
+                .unwrap_or_else(|| ty_node.text(source).to_owned());
+            BindingSource::ExplicitType { type_name }
+        })
     } else if kind_id == ks.unary_expression {
         let (op_opt, operand_opt) = two_fields(expr, fs.operator, fs.operand);
         let op = operand_opt?;
-        if op_opt.is_some_and(|operator| operator.text(source) == "<-") {
+        let operator = op_opt.map_or("", |operator| operator.text(source));
+        if operator == "<-" {
             // `v := <-ch` is the channel's element; `v, ok := <-ch` adds a bool.
-            return (return_index == 0).then(|| BindingSource::CollectionElem {
+            return Some(BindingSource::CollectionElem {
                 collection: op.text(source).to_owned(),
             });
         }
-        classify_expr(op, source, return_index)
+        if operator == "!" {
+            return Some(explicit_type("bool"));
+        }
+        classify_expr(op, source, return_index, types)
     } else if kind_id == ks.call_expression {
-        Some(classify_call_expr(expr, source, return_index))
+        Some(classify_call_expr(expr, source, return_index, types))
     } else if kind_id == ks.type_conversion_expression {
         expr.child_by_field_id(fs.type_).map(|ty_node| {
             if ty_node.kind_id() == ks.generic_type {
@@ -1034,29 +1497,40 @@ fn classify_expr(expr: AstNode<'_>, source: &str, return_index: u32) -> Option<B
                     return_index,
                 }
             } else {
-                BindingSource::ExplicitType {
-                    type_name: ty_node.text(source).to_owned(),
-                }
+                let type_name = anon_struct_type_text(ty_node, source, types)
+                    .unwrap_or_else(|| ty_node.text(source).to_owned());
+                BindingSource::ExplicitType { type_name }
             }
         })
     } else if kind_id == ks.type_assertion_expression {
-        expr.child_by_field_id(fs.type_)
-            .map(|ty_node| BindingSource::ExplicitType {
-                type_name: ty_node.text(source).to_owned(),
-            })
-    } else if kind_id == ks.selector_expression {
-        Some(BindingSource::FieldAccess {
-            expr: expr.text(source).to_owned(),
+        expr.child_by_field_id(fs.type_).map(|ty_node| {
+            let type_name = anon_struct_type_text(ty_node, source, types)
+                .unwrap_or_else(|| ty_node.text(source).to_owned());
+            BindingSource::ExplicitType { type_name }
         })
+    } else if kind_id == ks.selector_expression {
+        let (op_opt, field_opt) = two_fields(expr, fs.operand, fs.field);
+        let expr_text = match (op_opt, field_opt) {
+            (Some(op), Some(field)) => receiver_text(op, source, types).map_or_else(
+                || expr.text(source).to_owned(),
+                |recv| format!("{recv}.{}", field.text(source)),
+            ),
+            _ => expr.text(source).to_owned(),
+        };
+        Some(BindingSource::FieldAccess { expr: expr_text })
     } else if kind_id == ks.index_expression {
         expr.child_by_field_id(fs.operand)
             .map(|op| BindingSource::CollectionElem {
                 collection: op.text(source).to_owned(),
             })
+    } else if kind_id == ks.slice_expression {
+        // Slicing keeps the operand's type (a named slice stays named, a string a string);
+        // an array becomes a slice of its element, which selects the same methods.
+        classify_expr(expr.child_by_field_id(fs.operand)?, source, 0, types)
     } else if kind_id == ks.binary_expression {
-        classify_binary_expr(expr, source)
+        classify_binary_expr(expr, source, types)
     } else if kind_id == ks.parenthesized_expression {
-        classify_expr(expr.named_child(0)?, source, return_index)
+        classify_expr(expr.named_child(0)?, source, return_index, types)
     } else if kind_id == ks.func_literal {
         Some(BindingSource::FunctionValue {
             target: "<closure>".to_owned(),
@@ -1074,7 +1548,11 @@ fn classify_expr(expr: AstNode<'_>, source: &str, return_index: u32) -> Option<B
 /// the left operand's, since Go gives both operands of an arithmetic operator one type and a
 /// shift the type of its left operand. A literal left operand is untyped and takes the right
 /// operand's type, except in a shift, where the result stays untyped.
-fn classify_binary_expr(expr: AstNode<'_>, source: &str) -> Option<BindingSource> {
+fn classify_binary_expr(
+    expr: AstNode<'_>,
+    source: &str,
+    types: &mut Vec<hir::TypeDecl>,
+) -> Option<BindingSource> {
     let fs = fields();
     let (op_opt, left_opt, right_opt) = three_fields(expr, fs.operator, fs.left, fs.right);
     let operator = op_opt?.text(source);
@@ -1088,14 +1566,15 @@ fn classify_binary_expr(expr: AstNode<'_>, source: &str) -> Option<BindingSource
     }
     let left = left_opt?;
     if !is_untyped_literal(left, source) {
-        return classify_expr(left, source, 0);
+        return classify_expr(left, source, 0, types);
     }
     if matches!(operator, "<<" | ">>") {
-        return None;
+        // `1 << n` with a variable `n` takes the type the constant would alone (`int`).
+        return untyped_default_type(left, source).map(explicit_type);
     }
     let right = right_opt?;
     (!is_untyped_literal(right, source))
-        .then(|| classify_expr(right, source, 0))
+        .then(|| classify_expr(right, source, 0, types))
         .flatten()
 }
 
@@ -1130,6 +1609,83 @@ fn is_untyped_literal(node: AstNode<'_>, source: &str) -> bool {
     }
 }
 
+/// The default type a variable declared from the untyped constant expression `node` gets
+/// (`n := 0` is an `int`, `s := "x"` a `string`), or `None` when `node` is not one. Go picks
+/// the kind of the "largest" constant operand: complex over float over rune over integer;
+/// strings and booleans only combine with their own kind.
+fn untyped_default_type(node: AstNode<'_>, source: &str) -> Option<&'static str> {
+    /// Ranks of the numeric default types, in the order Go's constant kinds combine.
+    const NUMERIC: [&str; 4] = ["int", "rune", "float64", "complex128"];
+    if !is_untyped_literal(node, source) {
+        return None;
+    }
+    let ks = kinds();
+    let fs = fields();
+    let kind_id = node.kind_id();
+    if kind_id == ks.interpreted_string_literal || kind_id == ks.raw_string_literal {
+        Some("string")
+    } else if kind_id == ks.true_kw || kind_id == ks.false_kw {
+        Some("bool")
+    } else if kind_id == ks.rune_literal {
+        Some("rune")
+    } else if kind_id == ks.float_literal {
+        Some("float64")
+    } else if kind_id == ks.imaginary_literal {
+        Some("complex128")
+    } else if kind_id == ks.parenthesized_expression {
+        untyped_default_type(node.named_child(0)?, source)
+    } else if kind_id == ks.unary_expression {
+        let (op_opt, operand_opt) = two_fields(node, fs.operator, fs.operand);
+        if op_opt.is_some_and(|op| op.text(source) == "!") {
+            return Some("bool");
+        }
+        untyped_default_type(operand_opt?, source)
+    } else if kind_id == ks.binary_expression {
+        let (op_opt, left_opt, right_opt) = three_fields(node, fs.operator, fs.left, fs.right);
+        let operator = op_opt?.text(source);
+        if matches!(
+            operator,
+            "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+        ) {
+            return Some("bool");
+        }
+        let left = untyped_default_type(left_opt?, source)?;
+        if matches!(operator, "<<" | ">>") {
+            return Some(left);
+        }
+        let right = untyped_default_type(right_opt?, source)?;
+        let rank = |ty: &str| NUMERIC.iter().position(|numeric| *numeric == ty);
+        match (rank(left), rank(right)) {
+            (Some(left_rank), Some(right_rank)) => NUMERIC.get(left_rank.max(right_rank)).copied(),
+            _ => Some(left),
+        }
+    } else {
+        // An integer literal or `iota`.
+        Some("int")
+    }
+}
+
+/// An [`BindingSource::ExplicitType`] of `type_name`.
+fn explicit_type(type_name: &str) -> BindingSource {
+    BindingSource::ExplicitType {
+        type_name: type_name.to_owned(),
+    }
+}
+
+/// How a declared local is bound when [`classify_expr`] cannot type its value: as the value's
+/// expression ([`BindingSource::Alias`] of its text), which the core types where it can. Every
+/// declared local gets a binding, so it always shadows same-named functions and packages.
+fn declared_local_source(
+    expr: AstNode<'_>,
+    source: &str,
+    return_index: u32,
+    types: &mut Vec<hir::TypeDecl>,
+) -> BindingSource {
+    classify_expr(expr, source, return_index, types).unwrap_or_else(|| BindingSource::Alias {
+        target: expr.text(source).to_owned(),
+    })
+}
+
 /// Extracts parameter bindings from a `func_literal` (`func(flag *Flag) { ... }`).
 fn extract_func_literal_params(
     func_node: AstNode<'_>,
@@ -1137,42 +1693,43 @@ fn extract_func_literal_params(
     enclosing_callable: Option<usize>,
     hir: &mut hir::File,
 ) {
-    let ks = kinds();
     let fs = fields();
-    let Some(params) = func_node.child_by_field_id(fs.parameters) else {
-        return;
-    };
+    let (params_opt, result_opt) = two_fields(func_node, fs.parameters, fs.result);
     let scope_span = func_node.span();
-
-    for_each_named_child(params, |param| {
-        if param.kind_id() != ks.parameter_declaration {
-            return;
-        }
-        let Some(ty_node) = param.child_by_field_id(fs.type_) else {
-            return;
-        };
-        let type_name = ty_node.text(source);
-        for_each_named_child(param, |name_node| {
-            if name_node.kind_id() == ks.identifier {
-                let name = name_node.text(source);
-                if name != "_" {
-                    hir.bindings.push(Binding::new(
-                        name.to_owned(),
-                        BindingSource::ExplicitType {
-                            type_name: type_name.to_owned(),
-                        },
-                        enclosing_callable,
-                        scope_span,
-                        name_node.span(),
-                    ));
-                }
-            }
-        });
+    // Parameters (a variadic `args ...T` is a `[]T` inside) and named results are the
+    // literal's locals.
+    let params = params_opt.map_or_else(Vec::new, |params| {
+        extract_params_with_types(params, source, &mut hir.types)
     });
+    for param in
+        params
+            .into_iter()
+            .chain(named_results_with_types(result_opt, source, &mut hir.types))
+    {
+        let Some(name) = param.name.filter(|name| name != "_") else {
+            continue;
+        };
+        let type_name = param
+            .type_name
+            .strip_prefix("...")
+            .map_or_else(|| param.type_name.clone(), |elem| format!("[]{elem}"));
+        hir.bindings.push(Binding::new(
+            name,
+            BindingSource::ExplicitType { type_name },
+            enclosing_callable,
+            scope_span,
+            scope_span,
+        ));
+    }
 }
 
 /// Classifies a `call_expression` RHS, special-casing Go's `new(T)` and `make(T, ...)`.
-fn classify_call_expr(expr: AstNode<'_>, source: &str, return_index: u32) -> BindingSource {
+fn classify_call_expr(
+    expr: AstNode<'_>,
+    source: &str,
+    return_index: u32,
+    types: &mut Vec<hir::TypeDecl>,
+) -> BindingSource {
     let ks = kinds();
     let fs = fields();
     let (func_opt, args_opt) = two_fields(expr, fs.function, fs.arguments);
@@ -1181,9 +1738,9 @@ fn classify_call_expr(expr: AstNode<'_>, source: &str, return_index: u32) -> Bin
             && let Some(args) = args_opt
             && let Some(first_arg) = args.named_child(0)
         {
-            return BindingSource::ExplicitType {
-                type_name: first_arg.text(source).to_owned(),
-            };
+            let type_name = anon_struct_type_text(first_arg, source, types)
+                .unwrap_or_else(|| first_arg.text(source).to_owned());
+            return BindingSource::ExplicitType { type_name };
         }
         // `v := func() *version { ...; return v }()`: an immediately called literal returns what
         // its own signature declares.
@@ -1338,7 +1895,9 @@ fn called_result(
     {
         return (return_index == 0).then(|| name.to_owned());
     }
-    let results = func_results(visible_type(hir, name, enclosing, at)?)?;
+    let func_type = visible_type(hir, name, enclosing, at)
+        .or_else(|| visible_type(hir, &closure_signature_name(name), enclosing, at))?;
+    let results = func_results(func_type)?;
     results
         .get(usize::try_from(return_index).ok()?)
         .filter(|result| !result.is_empty())
@@ -1673,12 +2232,13 @@ fn const_value_source(
     values: Option<AstNode<'_>>,
     position: usize,
     source: &str,
+    types: &mut Vec<hir::TypeDecl>,
 ) -> Option<BindingSource> {
     let value = values?.named_child(position)?;
-    if value.text(source) == "iota" {
+    if is_untyped_literal(value, source) {
         return None;
     }
-    classify_expr(value, source, 0)
+    classify_expr(value, source, 0, types)
 }
 
 /// Retracts the element type from a lone range variable (`for k := range m`), which is an
@@ -2094,6 +2654,7 @@ mod tests {
             [
                 ("d", elem("r.ch")),
                 ("e", elem("r.ch")),
+                ("ok", explicit("bool")),
                 ("c", elem("r.calls"))
             ]
         );
@@ -2308,11 +2869,68 @@ mod tests {
         assert_eq!(sources_of(&hir, "B"), [explicit("Kind")]);
         assert_eq!(sources_of(&hir, "C"), [explicit("Kind")]);
         assert_eq!(sources_of(&hir, "ok"), [explicit("bool")]);
-        assert!(
-            !sources_of(&hir, "s")
-                .iter()
-                .any(|bound| matches!(bound, BindingSource::ExplicitType { type_name: _ }))
+        // A non-constant shift of an untyped constant has the type the constant would take
+        // alone: `s := 1` is an `int`.
+        assert_eq!(sources_of(&hir, "s"), [explicit("int")]);
+    }
+
+    #[test]
+    fn every_local_declaration_binds_even_untyped_ones() {
+        let source = concat!(
+            "package p\n",
+            "func f(v any, ch chan int, m map[string]int, xs []T) {\n",
+            "    name := \"local\"\n",
+            "    count, ratio := 0, 1.5\n",
+            "    var limit = 10\n",
+            "    const max = 'x'\n",
+            "    tail := xs[1:]\n",
+            "    neg := !ok2\n",
+            "    for step := 0; step < 3; step++ {}\n",
+            "    if flag := 1 + 2.0; flag > 0 {}\n",
+            "    got, found := m[name]\n",
+            "    switch w := v.(type) {\n",
+            "    case int, string:\n",
+            "    case nil:\n",
+            "    default:\n",
+            "    }\n",
+            "    select { case r, open := <-ch: _ = r }\n",
+            "    g := func(args ...int) (total int) { return }\n",
+            "    for k := range m {}\n",
+            "    _, _, _, _, _, _, _, _ = name, count, ratio, limit, tail, neg, got, found\n",
+            "    _, _ = g, open\n",
+            "}\n",
         );
+        let hir = file(source).expect("valid Go should extract");
+        assert_eq!(sources_of(&hir, "name"), [explicit("string")]);
+        assert_eq!(sources_of(&hir, "count"), [explicit("int")]);
+        assert_eq!(sources_of(&hir, "ratio"), [explicit("float64")]);
+        assert_eq!(sources_of(&hir, "limit"), [explicit("int")]);
+        assert_eq!(sources_of(&hir, "max"), [explicit("rune")]);
+        assert_eq!(sources_of(&hir, "step"), [explicit("int")]);
+        assert_eq!(sources_of(&hir, "flag"), [explicit("float64")]);
+        assert_eq!(sources_of(&hir, "neg"), [explicit("bool")]);
+        assert_eq!(sources_of(&hir, "found"), [explicit("bool")]);
+        assert_eq!(sources_of(&hir, "open"), [explicit("bool")]);
+        assert_eq!(sources_of(&hir, "args"), [explicit("[]int")]);
+        assert_eq!(sources_of(&hir, "total"), [explicit("int")]);
+        assert_eq!(sources_of(&hir, "k").len(), 1);
+        let sliced = BindingSource::Alias {
+            target: "xs".to_owned(),
+        };
+        assert_eq!(sources_of(&hir, "tail"), [sliced]);
+        // Each case of the type switch declares `w`: the multi-type, `nil` and default cases
+        // keep the operand's type.
+        let alias = BindingSource::Alias {
+            target: "v".to_owned(),
+        };
+        assert_eq!(sources_of(&hir, "w"), [alias.clone(), alias.clone(), alias]);
+        // The `for` clause's variable is scoped to the loop, not the rest of the body.
+        let step = hir
+            .bindings
+            .iter()
+            .find(|binding| binding.name == "step")
+            .expect("step is bound");
+        assert_eq!(step.scope_span.end_line, 9);
     }
 
     #[test]

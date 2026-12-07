@@ -6,16 +6,17 @@ use core::net::SocketAddr;
 use std::collections::HashMap;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
 use uhdiff_ast_diff::{AstDiffOptions, AstDiffResult};
 
-use super::cli::LanguageProvider;
+use super::cli::{self, LanguageProvider};
 use super::forge::{self, DraftReviewComment, ForgeReviewSubmission, ReviewEvent};
+use super::git_diff;
 use super::github;
 use super::model::{
     DiffHunk, GhAuthState, PeekResponse, RefsResponse, RepoLineLink, RepoSymbolIndex,
@@ -119,6 +120,43 @@ pub(crate) trait QueueService: Send + Sync {
     fn load_review(&self, id: &str) -> io::Result<(ReviewPayload, RepoSymbolIndex)>;
 }
 
+/// Backend hook that opens a different comparison in a running server (`POST /api/compare`).
+pub(crate) trait CompareService: Sync {
+    /// Builds the review named by `spec` (the words `uh review` accepts: a pull request, a
+    /// revision, a range, `--uncommitted`, ...) relative to the repository directory `repo`,
+    /// reporting coarse progress through `progress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] when `spec` is ambiguous or names nothing, and
+    /// other errors when `git`, `gh` or graph extraction fails.
+    fn open_spec(
+        &self,
+        repo: &Path,
+        spec: &str,
+        progress: &dyn Fn(&str),
+    ) -> io::Result<(ReviewPayload, RepoSymbolIndex)>;
+}
+
+/// Request body accepted by `POST /api/compare`.
+#[derive(Debug, Deserialize)]
+struct CompareRequest {
+    /// Repository directory (defaults to the active review's repository, else the server's
+    /// working directory).
+    repo: Option<String>,
+    /// What to compare, in the words `uh review` accepts.
+    spec: String,
+}
+
+/// JSON response for `GET /api/compare/status`.
+#[derive(Debug, Serialize)]
+struct CompareStatus {
+    /// Whether a comparison is being built right now.
+    busy: bool,
+    /// What the build is doing, in plain words (empty when idle).
+    status: String,
+}
+
 /// In-memory cached review payload + symbol index for a queued item.
 struct CachedReview {
     /// Full review payload.
@@ -150,8 +188,12 @@ struct AstDiffCacheKey {
 
 /// Shared server state (review payload, editable settings, response caches, and symbol index).
 struct ServerState {
-    /// Pre-rendered HTML document served at `/`.
-    html: String,
+    /// Pre-rendered HTML document served at `/` (re-rendered when the comparison changes).
+    html: RwLock<Arc<str>>,
+    /// What the comparison being built by `POST /api/compare` is doing (empty when idle).
+    compare_status: RwLock<String>,
+    /// Held while `POST /api/compare` builds a comparison, so only one runs at a time.
+    compare_lock: Mutex<()>,
     /// Active review payload serialized for `/api/review` and `/api/settings`.
     payload: RwLock<ReviewPayload>,
     /// Cached serialized JSON for `GET /api/review` (invalidated on `POST /api/settings` or review switch).
@@ -188,6 +230,10 @@ struct SettingsUpdate {
 }
 
 /// Starts a blocking HTTP/1.1 server on `127.0.0.1:<port>` after calling `on_ready(addr)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "server startup wiring passes optional caches, providers, and readiness callback"
+)]
 pub(crate) fn serve(
     port: u16,
     html: String,
@@ -195,6 +241,7 @@ pub(crate) fn serve(
     settings_path: Option<PathBuf>,
     symbol_index: Option<RepoSymbolIndex>,
     language_provider: Option<LanguageProvider>,
+    compare_service: Option<&dyn CompareService>,
     on_ready: impl FnOnce(SocketAddr) -> io::Result<()>,
 ) -> io::Result<()> {
     serve_with_queue(
@@ -205,6 +252,7 @@ pub(crate) fn serve(
         symbol_index,
         language_provider,
         None,
+        compare_service,
         on_ready,
     )
 }
@@ -222,14 +270,17 @@ pub(crate) fn serve_with_queue(
     symbol_index: Option<RepoSymbolIndex>,
     language_provider: Option<LanguageProvider>,
     queue_service: Option<Arc<dyn QueueService>>,
+    compare_service: Option<&dyn CompareService>,
     on_ready: impl FnOnce(SocketAddr) -> io::Result<()>,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
     on_ready(addr)?;
 
-    let shared = Arc::new(ServerState {
-        html,
+    let shared = ServerState {
+        html: RwLock::new(Arc::from(html)),
+        compare_status: RwLock::new(String::new()),
+        compare_lock: Mutex::new(()),
         payload: RwLock::new(payload),
         review_json_cache: RwLock::new(None),
         links_cache: RwLock::new(HashMap::new()),
@@ -241,23 +292,29 @@ pub(crate) fn serve_with_queue(
         language_provider,
         queue_service,
         cached_reviews: RwLock::new(HashMap::new()),
-    });
+    };
+    let state = &shared;
 
-    for stream_res in listener.incoming() {
-        let Ok(stream) = stream_res else {
-            continue;
-        };
-        drop(stream.set_nodelay(true));
-        let state = Arc::clone(&shared);
-        drop(thread::spawn(move || {
-            drop(handle_connection(stream, &state));
-        }));
-    }
+    thread::scope(|scope| {
+        for stream_res in listener.incoming() {
+            let Ok(stream) = stream_res else {
+                continue;
+            };
+            drop(stream.set_nodelay(true));
+            drop(scope.spawn(move || {
+                drop(handle_connection(stream, state, compare_service));
+            }));
+        }
+    });
     Ok(())
 }
 
 /// Parses one HTTP request and writes a `Connection: close` response.
-fn handle_connection(mut stream: TcpStream, state: &ServerState) -> io::Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &ServerState,
+    compare_service: Option<&dyn CompareService>,
+) -> io::Result<()> {
     let reader_stream = stream.try_clone()?;
     let mut reader = BufReader::new(reader_stream);
 
@@ -296,12 +353,24 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> io::Result<(
     }
 
     match (method, path) {
-        ("GET", "/" | "/index.html") => write_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            state.html.as_bytes(),
-        ),
+        ("GET", "/" | "/index.html") => {
+            let html = {
+                let guard = state
+                    .html
+                    .read()
+                    .map_err(|_poison| io::Error::other("lock poisoned"))?;
+                Arc::clone(&guard)
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )
+        }
+        ("GET", "/api/git/refs") => handle_git_refs_get(&mut stream, state, query),
+        ("POST", "/api/compare") => handle_compare_post(&mut stream, state, compare_service, &body),
+        ("GET", "/api/compare/status") => handle_compare_status_get(&mut stream, state),
         ("GET", "/api/review") => handle_review_get(&mut stream, state, query),
         ("GET", "/api/queue") => handle_queue_get(&mut stream, state),
         ("POST", "/api/queue/add") => handle_queue_add(&mut stream, state, &body),
@@ -377,6 +446,158 @@ fn activate_review(
         cache.clear();
     }
     Ok(())
+}
+
+/// Picks the repository directory for a git request: the `repo` given, else the active
+/// review's repository, else the server's working directory.
+fn request_repo_dir(state: &ServerState, repo: Option<&str>) -> PathBuf {
+    if let Some(given) = repo.map(str::trim).filter(|val| !val.is_empty()) {
+        return PathBuf::from(given);
+    }
+    state
+        .payload
+        .read()
+        .ok()
+        .and_then(|guard| guard.source.repo_path.clone())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Serves `GET /api/git/refs[?repo=<dir>]`: branches, tags and recent commits to compare.
+fn handle_git_refs_get(stream: &mut TcpStream, state: &ServerState, query: &str) -> io::Result<()> {
+    let repo = request_repo_dir(state, query_param(query, "repo").as_deref());
+    if !repo.is_dir() {
+        return write_json_error(
+            stream,
+            "400 Bad Request",
+            &format!("{} is not a directory", repo.display()),
+        );
+    }
+    match git_diff::list_refs(&repo) {
+        Ok(listing) => {
+            let json = serde_json::to_vec(&listing).map_err(io::Error::other)?;
+            write_response(stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
+        Err(err) => write_json_error(stream, "400 Bad Request", &err.to_string()),
+    }
+}
+
+/// Serves `GET /api/compare/status`: whether a comparison is loading and what it is doing.
+fn handle_compare_status_get(stream: &mut TcpStream, state: &ServerState) -> io::Result<()> {
+    let status = state
+        .compare_status
+        .read()
+        .map_or_else(|_poison| String::new(), |guard| guard.clone());
+    let body = CompareStatus {
+        busy: !status.is_empty(),
+        status,
+    };
+    let json = serde_json::to_vec(&body).map_err(io::Error::other)?;
+    write_response(stream, "200 OK", "application/json; charset=utf-8", &json)
+}
+
+/// Records what the comparison being built is doing, for `GET /api/compare/status`.
+fn set_compare_status(state: &ServerState, status: &str) {
+    if let Ok(mut guard) = state.compare_status.write() {
+        status.clone_into(&mut guard);
+    }
+}
+
+/// Serves `POST /api/compare`: builds another comparison and makes it the active review,
+/// without restarting the server.
+fn handle_compare_post(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    compare_service: Option<&dyn CompareService>,
+    body: &[u8],
+) -> io::Result<()> {
+    let Some(service) = compare_service else {
+        return write_json_error(
+            stream,
+            "501 Not Implemented",
+            "this page cannot open another comparison: start it with `uh review` or `uh queue`",
+        );
+    };
+    let Ok(request) = serde_json::from_slice::<CompareRequest>(body) else {
+        return write_json_error(
+            stream,
+            "400 Bad Request",
+            "invalid JSON: expected {\"spec\": \"<what to compare>\", \"repo\": \"<dir>\"}",
+        );
+    };
+    let repo = request_repo_dir(state, request.repo.as_deref());
+    if !repo.is_dir() {
+        return write_json_error(
+            stream,
+            "400 Bad Request",
+            &format!("{} is not a directory", repo.display()),
+        );
+    }
+    let Ok(_running) = state.compare_lock.try_lock() else {
+        return write_json_error(
+            stream,
+            "409 Conflict",
+            "another comparison is still loading; wait for it to finish",
+        );
+    };
+
+    set_compare_status(state, "Starting");
+    let built = service.open_spec(&repo, request.spec.trim(), &|status| {
+        set_compare_status(state, status);
+    });
+    let (mut payload, symbol_index) = match built {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            set_compare_status(state, "");
+            let kind = err.kind();
+            let status = if kind == io::ErrorKind::InvalidInput {
+                "400 Bad Request"
+            } else if kind == io::ErrorKind::NotFound {
+                "404 Not Found"
+            } else {
+                "500 Internal Server Error"
+            };
+            return write_json_error(stream, status, &err.to_string());
+        }
+    };
+
+    set_compare_status(state, "Preparing the page");
+    {
+        let guard = state
+            .payload
+            .read()
+            .map_err(|_poison| io::Error::other("lock poisoned"))?;
+        payload.ui_settings.clone_from(&guard.ui_settings);
+        payload.gh_auth.theme.clone_from(&guard.gh_auth.theme);
+    }
+    let finished = finish_compare(state, payload, symbol_index);
+    set_compare_status(state, "");
+    let json = finished?;
+    write_response(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        json.as_ref(),
+    )
+}
+
+/// Makes `payload` the active review and, outside queue mode, re-renders the page so a
+/// reload shows the new comparison. Returns the serialized payload.
+fn finish_compare(
+    state: &ServerState,
+    payload: ReviewPayload,
+    symbol_index: RepoSymbolIndex,
+) -> io::Result<Arc<[u8]>> {
+    let json: Arc<[u8]> = Arc::from(serde_json::to_vec(&payload).map_err(io::Error::other)?);
+    if state.queue_service.is_none() {
+        let html = cli::render_html(&payload)?;
+        let mut guard = state
+            .html
+            .write()
+            .map_err(|_poison| io::Error::other("lock poisoned"))?;
+        *guard = Arc::from(html);
+    }
+    activate_review(state, payload, Arc::clone(&json), Arc::new(symbol_index))?;
+    Ok(json)
 }
 
 /// Writes a JSON error response with the given HTTP status line.
@@ -1427,14 +1648,18 @@ fn write_response(
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeMap;
-    use std::io::{Read as _, Write as _};
+    use std::io::{self, Read as _, Write as _};
     use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{self, Command};
     use std::sync::mpsc;
     use std::thread;
+    use std::{env, fs};
 
     use serde_json::Value;
 
-    use super::{percent_decode, query_param, serve};
+    use super::{CompareService, percent_decode, query_param, serve};
+    use crate::cli::render_html;
     use crate::model::{
         GhAuthState, LayerDag, REVIEW_SCHEMA_VERSION, RepoLineLink, RepoReference, RepoSymbol,
         RepoSymbolIndex, ReviewPayload, ReviewSource,
@@ -1537,6 +1762,7 @@ mod tests {
                 None,
                 Some(index),
                 None,
+                None,
                 on_ready,
             ));
         }));
@@ -1632,6 +1858,8 @@ mod tests {
             added: 5,
             removed: 1,
             binary: false,
+            old_mode: None,
+            new_mode: None,
             hunks: vec![DiffHunk {
                 header: "@@ -1,3 +1,7 @@".to_owned(),
                 old_start: 1,
@@ -1728,6 +1956,7 @@ mod tests {
                 None,
                 None,
                 Some(provider),
+                None,
                 on_ready,
             ));
         }));
@@ -1917,6 +2146,7 @@ mod tests {
                 None,
                 None,
                 Some(svc),
+                None,
                 on_ready,
             ));
         }));
@@ -1993,5 +2223,190 @@ mod tests {
             rm_json["queue"]["local_diffs"].as_array().map(Vec::len),
             Some(0)
         );
+    }
+
+    fn titled_payload(title: &str, repo_path: Option<String>) -> ReviewPayload {
+        ReviewPayload {
+            schema_version: REVIEW_SCHEMA_VERSION,
+            mode: "diff".to_owned(),
+            source: ReviewSource {
+                kind: "git".to_owned(),
+                title: title.to_owned(),
+                repo: "scratch".to_owned(),
+                repo_path,
+                ..ReviewSource::default()
+            },
+            gh_auth: GhAuthState::default(),
+            ui_settings: super::UiSettings::default(),
+            queue: None,
+            files: Vec::new(),
+            functions_dag: LayerDag::default(),
+            types_dag: LayerDag::default(),
+            source_cache: BTreeMap::new(),
+            base_source_cache: BTreeMap::new(),
+            static_data: None,
+        }
+    }
+
+    /// Opens any spec as a payload titled after it, except the two it is told to refuse.
+    struct EchoCompare;
+
+    impl CompareService for EchoCompare {
+        fn open_spec(
+            &self,
+            repo: &Path,
+            spec: &str,
+            progress: &dyn Fn(&str),
+        ) -> io::Result<(ReviewPayload, RepoSymbolIndex)> {
+            progress("Reading the diff");
+            if spec == "nonsense" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "'nonsense' is not a revision",
+                ));
+            }
+            if spec == "#404" {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no pull request #404",
+                ));
+            }
+            Ok((
+                titled_payload(&format!("opened {spec}"), Some(repo.display().to_string())),
+                RepoSymbolIndex::default(),
+            ))
+        }
+    }
+
+    fn post_json(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn json_body(resp: &str) -> Value {
+        serde_json::from_str(resp.split_once("\r\n\r\n").expect("split").1).expect("json body")
+    }
+
+    fn scratch_repo_with_two_branches() -> PathBuf {
+        let repo = env::temp_dir().join(format!("uhdiff_compare_srv_{}", process::id()));
+        drop(fs::remove_dir_all(&repo));
+        fs::create_dir_all(&repo).expect("create repo dir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=Tester", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "one\n").expect("write file");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "first"]);
+        git(&["branch", "feature"]);
+        repo
+    }
+
+    #[test]
+    fn server_opens_another_comparison_and_explains_what_it_cannot_open() {
+        let repo = scratch_repo_with_two_branches();
+        let repo_dir = repo.display().to_string();
+
+        let start = |with_service: bool, repo_path: Option<String>| {
+            let (tx, rx) = mpsc::channel();
+            drop(thread::spawn(move || {
+                let payload = titled_payload("started", repo_path);
+                let html = render_html(&payload).expect("render html");
+                let service: &dyn CompareService = &EchoCompare;
+                let compare = with_service.then_some(service);
+                drop(serve(0, html, payload, None, None, None, compare, |addr| {
+                    tx.send(addr).expect("send addr");
+                    Ok(())
+                }));
+            }));
+            let addr = rx.recv().expect("recv addr");
+            move |req: &str| -> String {
+                let mut stream = TcpStream::connect(addr).expect("connect");
+                stream.write_all(req.as_bytes()).expect("write");
+                let mut resp = String::new();
+                let _: usize = stream.read_to_string(&mut resp).expect("read");
+                resp
+            }
+        };
+
+        // A page served without a compare service (explore, static tests) says so.
+        let plain = start(false, None);
+        let unsupported = plain(&post_json("/api/compare", r#"{"spec":"main...feature"}"#));
+        assert!(unsupported.starts_with("HTTP/1.1 501"));
+        assert!(
+            json_body(&unsupported)["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("uh review"))
+        );
+
+        let fetch = start(true, Some(repo_dir.clone()));
+        let idle = fetch("GET /api/compare/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(json_body(&idle)["busy"], false);
+
+        // Branches for the dialog come from the review's own repository by default.
+        let refs = fetch("GET /api/git/refs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(refs.starts_with("HTTP/1.1 200 OK"));
+        let listing = json_body(&refs);
+        assert_eq!(listing["current_branch"], "main");
+        let names: Vec<&str> = listing["branches"]
+            .as_array()
+            .expect("branches")
+            .iter()
+            .filter_map(|branch| branch["name"].as_str())
+            .collect();
+        assert!(names.contains(&"main") && names.contains(&"feature"));
+        let no_repo =
+            fetch("GET /api/git/refs?repo=%2Fno%2Fsuch%2Fdir HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(no_repo.starts_with("HTTP/1.1 400"));
+
+        // Requests that cannot be opened keep the current review and say why.
+        let not_json = fetch(&post_json("/api/compare", "spec=main"));
+        assert!(not_json.starts_with("HTTP/1.1 400"));
+        let bad_dir = fetch(&post_json(
+            "/api/compare",
+            r#"{"spec":"main","repo":"/no/such/dir"}"#,
+        ));
+        assert!(bad_dir.starts_with("HTTP/1.1 400"));
+        assert!(
+            json_body(&bad_dir)["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("is not a directory"))
+        );
+        let bad_spec = fetch(&post_json("/api/compare", r#"{"spec":"nonsense"}"#));
+        assert!(bad_spec.starts_with("HTTP/1.1 400"));
+        assert_eq!(
+            json_body(&bad_spec)["error"],
+            "'nonsense' is not a revision"
+        );
+        let missing = fetch(&post_json("/api/compare", r##"{"spec":"#404"}"##));
+        assert!(missing.starts_with("HTTP/1.1 404"));
+        let still = fetch("GET /api/review HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(json_body(&still)["source"]["title"], "started");
+
+        // A good request replaces the review: the response, `/api/review` and the page.
+        let opened = fetch(&post_json("/api/compare", r#"{"spec":" main...feature "}"#));
+        assert!(opened.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            json_body(&opened)["source"]["title"],
+            "opened main...feature"
+        );
+        assert_eq!(json_body(&opened)["source"]["repo_path"], repo_dir.as_str());
+        let now = fetch("GET /api/review HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(json_body(&now)["source"]["title"], "opened main...feature");
+        let page = fetch("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(page.contains("opened main...feature"));
+        let done = fetch("GET /api/compare/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(json_body(&done)["busy"], false);
+
+        drop(fs::remove_dir_all(&repo));
     }
 }

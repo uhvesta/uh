@@ -30,5 +30,8 @@ uhdiff-swift.workspace = true
 uhdiff-ts.workspace = true
 uhdiff-zig.workspace = true
 
+[dev-dependencies]
+uhdiff-test-harness.workspace = true
+
 [lints]
 workspace = true

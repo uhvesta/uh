@@ -23,6 +23,15 @@ use crate::ast::{
 };
 use crate::extract::{ELEM, impl_owner, type_param_names};
 
+/// Lexical scope in which a `use` entry was declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseScope {
+    /// Declared at file or inline-module scope.
+    Module,
+    /// Declared inside a function, method, or block body.
+    Body,
+}
+
 /// One flattened `use` entry: the full path segments plus the name it binds locally.
 #[derive(Debug, Clone)]
 pub(crate) struct UseEntry {
@@ -39,6 +48,8 @@ pub(crate) struct UseEntry {
     pub(crate) is_pub: bool,
     /// `true` when every enclosing inline `mod` is `pub` and not `#[cfg(test)]`.
     pub(crate) in_pub_inline_mod: bool,
+    /// Whether the `use` was declared at module scope or inside a body.
+    pub(crate) scope: UseScope,
     /// Source span of the entry.
     pub(crate) span: Span,
 }
@@ -75,6 +86,9 @@ pub(crate) struct ClosureMacroRule {
 pub(crate) struct FileCtx {
     /// Names of `mod` items declared anywhere in the file.
     pub(crate) local_mods: BTreeSet<String>,
+    /// Top-level inline modules whose body includes generated code (`include_proto!`,
+    /// `include!`): a path through one names an item the file does not declare.
+    generated_mods: BTreeSet<String>,
     /// Out-of-line `mod x;` items at the file's top level (child modules in their own files).
     pub(crate) file_mods: BTreeSet<String>,
     /// Crate-internal imports at file level: local name -> full path segments.
@@ -82,8 +96,24 @@ pub(crate) struct FileCtx {
     /// Crate-internal imports inside inline `mod`s: the innermost module's item span, the
     /// local name and the full path segments. They name items only in that module.
     inline_internal: Vec<(Span, String, Vec<String>)>,
+    /// Renamed crate-internal imports inside inline `mod`s (`use crate::x::Thing as Run;`):
+    /// the module's item span, the local name, the `::`-free spelling of the full path
+    /// (`crate__x__Thing`) and the `use` span. Calls and types through the alias are spelled
+    /// that way, bound by a synthesized [`Import`], because a type lookup by the local name
+    /// cannot tell the module's alias from a same-named item of the file.
+    inline_renamed: Vec<(Span, String, String, Vec<String>, Span)>,
     /// Item spans of the inline `mod`s seen during the scan.
     inline_mods: Vec<Span>,
+    /// Every `mod` item of the file (inline or `mod x;`): the item span of the inline `mod`
+    /// it is declared in (`None` at file level), its name, and its own item span when it is
+    /// inline. This is the file's module tree, which [`Self::normalize_path`] reads paths
+    /// against.
+    mod_tree: Vec<(Option<Span>, String, Option<Span>)>,
+    /// Item spans of the inline `mod`s that glob-import their parent (`use super::*;`), so
+    /// every name in scope there is in scope in them too.
+    super_glob_mods: Vec<Span>,
+    /// Item spans of the inline `mod`s enclosing the item being scanned, outermost first.
+    scan_mod_stack: Vec<Span>,
     /// Item span of the innermost inline `mod` being lowered (`None` at file level), which
     /// selects that module's imports in [`Self::alias`].
     pub(crate) current_mod: Option<Span>,
@@ -124,6 +154,8 @@ pub(crate) struct FileCtx {
     pub(crate) local_macros: BTreeSet<String>,
     /// Same-file `macro_rules!` closure-dispatch rules (`($e:expr, |$x:ident| $b:expr) => { ... }`).
     pub(crate) closure_macros: BTreeMap<String, ClosureMacroRule>,
+    /// C-ABI `extern "C"` declarations `(inline_mod_span, rust_name, c_symbol)` in this file.
+    pub(crate) extern_c_fns: Vec<(Option<Span>, String, String)>,
     /// Whether the file declares an out-of-line `mod x;` (a child module in another file,
     /// which may reach this file's private items).
     pub(crate) has_child_mod_files: bool,
@@ -140,6 +172,60 @@ pub(crate) struct FileCtx {
     inline_mod_depth: u32,
     /// Whether all currently enclosing inline `mod` bodies are `pub` and not `#[cfg(test)]`.
     in_pub_inline_mod: bool,
+    /// Nesting depth of function, method, or block bodies during [`Self::scan`].
+    in_body_depth: u32,
+}
+
+/// Unwraps `#[...]` / `#![...]` and an optional Rust 2024 `unsafe(...)` wrapper around an attribute.
+fn unwrap_attr_inner(attr_text: &str) -> &str {
+    let trimmed = attr_text.trim();
+    let inner = trimmed
+        .strip_prefix("#![")
+        .or_else(|| trimmed.strip_prefix("#["))
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map_or("", str::trim);
+    if let Some(after_unsafe) = inner.strip_prefix("unsafe") {
+        let rest = after_unsafe.trim_start();
+        if let Some(inside) = rest
+            .strip_prefix('(')
+            .and_then(|text| text.strip_suffix(')'))
+        {
+            return inside.trim();
+        }
+    }
+    inner
+}
+
+/// Returns `true` when `attr_text` is `#[no_mangle]` or `#[unsafe(no_mangle)]`.
+pub(crate) fn is_no_mangle_attr(attr_text: &str) -> bool {
+    unwrap_attr_inner(attr_text) == "no_mangle"
+}
+
+/// Extracts the string literal value of `#[<key> = "..."]` or `#[unsafe(<key> = "...")]`.
+pub(crate) fn extract_attr_string_value(attr_text: &str, key: &str) -> Option<String> {
+    let inner = unwrap_attr_inner(attr_text);
+    let after_key = inner.strip_prefix(key)?.trim_start();
+    let after_eq = after_key.strip_prefix('=')?.trim();
+    let quoted = after_eq.strip_prefix('"')?.strip_suffix('"')?;
+    (!quoted.is_empty()).then(|| quoted.to_owned())
+}
+
+/// Returns `true` when `foreign_mod` is a C-ABI `extern` block (`extern "C"`, `extern "system"`,
+/// or `extern { ... }`).
+pub(crate) fn is_c_abi_foreign_mod(foreign_mod: AstNode<'_>, src: &str) -> bool {
+    let ks = kinds();
+    for child in foreign_mod.named_children() {
+        if child.kind_id() == ks.extern_modifier {
+            for sub in child.named_children() {
+                if sub.kind_id() == ks.string_literal {
+                    let abi = sub.text(src).trim_matches('"');
+                    return matches!(abi, "C" | "C-unwind" | "system" | "system-unwind");
+                }
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` when `attr_text` is a test-only `#[cfg(...)]` attribute, such as
@@ -312,6 +398,15 @@ impl FileCtx {
         let mut cursor = root.walk();
         ctx.scan(&mut cursor, src, &mut uses);
         collect_used_lowercase_types(root, src, &mut ctx.used_types);
+        for entry in &uses {
+            if entry.is_glob
+                && entry.scope == UseScope::Module
+                && entry.segments == ["super"]
+                && let Some(module) = ctx.innermost_mod(entry.span)
+            {
+                ctx.super_glob_mods.push(module);
+            }
+        }
         for entry in uses {
             ctx.classify_use(entry);
         }
@@ -320,13 +415,8 @@ impl FileCtx {
 
     /// Recursively records modules, types, functions, macros and `use` entries using a single
     /// reusable `TreeCursor`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "dispatches every Rust declaration kind during the file pre-scan"
-    )]
     fn scan(&mut self, cursor: &mut TreeCursor<'_>, src: &str, uses: &mut Vec<UseEntry>) {
         let ks = kinds();
-        let fs = field_ids();
         let mut pending_cfg_test = false;
         let mut pending_cfg_windows = false;
         let mut pending_mod_path: Option<String> = None;
@@ -348,103 +438,215 @@ impl FileCtx {
             let is_cfg_windows = mem::take(&mut pending_cfg_windows);
             let mod_path = mem::take(&mut pending_mod_path);
             let derives = mem::take(&mut pending_derives);
-            if kind == ks.mod_item {
-                let name = child
-                    .child_by_field_id(fs.name)
-                    .map(|name_node| name_node.text(src).to_owned());
-                self.scan_mod(
-                    child,
-                    name,
-                    is_cfg_test,
-                    is_cfg_windows,
-                    mod_path,
-                    src,
-                    uses,
-                );
-            } else if kind == ks.use_declaration {
-                if let Some(arg) = child.child_by_field_id(fs.argument) {
-                    let first = uses.len();
-                    collect_use_tree(arg, src, &[], uses);
-                    let is_pub = has_vis_modifier(child) && !is_cfg_test;
-                    for entry in uses.get_mut(first..).into_iter().flatten() {
-                        entry.is_pub = is_pub;
-                        entry.in_pub_inline_mod = self.in_pub_inline_mod;
-                    }
+            self.scan_child(
+                child_cursor,
+                child,
+                is_cfg_test,
+                is_cfg_windows,
+                mod_path,
+                &derives,
+                src,
+                uses,
+            );
+        });
+    }
+
+    /// Dispatches one top-level or nested CST child encountered during [`Self::scan`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "processes per-item pending attributes without duplicating scan state"
+    )]
+    fn scan_child(
+        &mut self,
+        child_cursor: &mut TreeCursor<'_>,
+        child: AstNode<'_>,
+        is_cfg_test: bool,
+        is_cfg_windows: bool,
+        mod_path: Option<String>,
+        derives: &[String],
+        src: &str,
+        uses: &mut Vec<UseEntry>,
+    ) {
+        let ks = kinds();
+        let fs = field_ids();
+        let kind = child.kind_id();
+        let at_mod_scope = self.in_body_depth == 0;
+        let use_scope = if at_mod_scope {
+            UseScope::Module
+        } else {
+            UseScope::Body
+        };
+        if kind == ks.use_declaration || kind == ks.extern_crate_declaration {
+            self.scan_use_or_extern(child, is_cfg_test, use_scope, src, uses);
+        } else if kind == ks.mod_item && at_mod_scope {
+            let name = child
+                .child_by_field_id(fs.name)
+                .map(|name_node| name_node.text(src).to_owned());
+            self.scan_mod(
+                child,
+                name,
+                is_cfg_test,
+                is_cfg_windows,
+                mod_path,
+                src,
+                uses,
+            );
+        } else if kind == ks.function_item {
+            if at_mod_scope && let Some(name_node) = child.child_by_field_id(fs.name) {
+                let fn_name = name_node.text(src).to_owned();
+                self.record_fn_return_shape(None, &fn_name, child, src);
+                let _: bool = self.local_fns.insert(fn_name);
+            }
+            // `use` items (for span-scoped `Import`s) may appear inside bodies.
+            if let Some(body) = child.child_by_field_id(fs.body) {
+                self.in_body_depth = self.in_body_depth.saturating_add(1);
+                let mut body_cursor = body.walk();
+                self.scan(&mut body_cursor, src, uses);
+                self.in_body_depth = self.in_body_depth.saturating_sub(1);
+            }
+        } else if kind == ks.block {
+            self.in_body_depth = self.in_body_depth.saturating_add(1);
+            self.scan(child_cursor, src, uses);
+            self.in_body_depth = self.in_body_depth.saturating_sub(1);
+        } else if kind == ks.expression_statement || kind == ks.declaration_list {
+            self.scan(child_cursor, src, uses);
+        } else if at_mod_scope {
+            self.scan_mod_scope_decl(child, derives, src, uses);
+        } else {
+            // Body-local type/trait/impl/macro declarations are scoped in Lowerer/BodyWalker.
+        }
+    }
+
+    /// Collects `use` and `extern crate` entries during [`Self::scan`].
+    fn scan_use_or_extern(
+        &self,
+        child: AstNode<'_>,
+        is_cfg_test: bool,
+        use_scope: UseScope,
+        src: &str,
+        uses: &mut Vec<UseEntry>,
+    ) {
+        let ks = kinds();
+        let fs = field_ids();
+        if child.kind_id() == ks.use_declaration {
+            if let Some(arg) = child.child_by_field_id(fs.argument) {
+                let first = uses.len();
+                collect_use_tree(arg, src, &[], uses);
+                let is_pub = has_vis_modifier(child) && !is_cfg_test;
+                for entry in uses.get_mut(first..).into_iter().flatten() {
+                    entry.is_pub = is_pub;
+                    entry.in_pub_inline_mod = self.in_pub_inline_mod;
+                    entry.scope = use_scope;
                 }
-            } else if kind == ks.extern_crate_declaration {
-                // `pub extern crate helper_searcher as searcher;` binds the crate like a `use`.
-                let name = child
-                    .child_by_field_id(fs.name)
-                    .map(|name_node| name_node.text(src).to_owned());
-                if let Some(krate) = name.filter(|krate| krate != "self") {
-                    let local = child
-                        .child_by_field_id(fs.alias)
-                        .map_or_else(|| krate.clone(), |alias| alias.text(src).to_owned());
-                    let is_pub = has_vis_modifier(child);
-                    uses.push(UseEntry {
-                        segments: vec![krate],
-                        local,
-                        is_glob: false,
-                        inline_depth: 0,
-                        is_pub,
-                        in_pub_inline_mod: self.in_pub_inline_mod,
-                        span: child.span(),
-                    });
-                }
-            } else if kind == ks.struct_item
-                || kind == ks.enum_item
-                || kind == ks.union_item
-                || kind == ks.type_item
-                || kind == ks.trait_item
-            {
-                if let Some(name_node) = child.child_by_field_id(fs.name) {
-                    let type_name = name_node.text(src).to_owned();
-                    if (kind == ks.struct_item || kind == ks.enum_item || kind == ks.union_item)
-                        && !derives.is_empty()
-                    {
-                        self.record_derived_std_traits(&type_name, &derives);
-                    }
-                    if kind == ks.trait_item {
-                        self.scan_trait_methods(child, &type_name, src);
-                    }
-                    let _: bool = self.local_types.insert(type_name);
+            }
+            return;
+        }
+        // `pub extern crate helper_searcher as searcher;` binds the crate like a `use`.
+        let name = child
+            .child_by_field_id(fs.name)
+            .map(|name_node| name_node.text(src).to_owned());
+        if let Some(krate) = name.filter(|krate| krate != "self") {
+            let local = child
+                .child_by_field_id(fs.alias)
+                .map_or_else(|| krate.clone(), |alias| alias.text(src).to_owned());
+            let is_pub = has_vis_modifier(child);
+            uses.push(UseEntry {
+                segments: vec![krate],
+                local,
+                is_glob: false,
+                inline_depth: 0,
+                is_pub,
+                in_pub_inline_mod: self.in_pub_inline_mod,
+                scope: use_scope,
+                span: child.span(),
+            });
+        }
+    }
+
+    /// Records module/file-level type, trait, impl, and macro declarations during [`Self::scan`].
+    fn scan_mod_scope_decl(
+        &mut self,
+        child: AstNode<'_>,
+        derives: &[String],
+        src: &str,
+        uses: &mut Vec<UseEntry>,
+    ) {
+        let ks = kinds();
+        let fs = field_ids();
+        let kind = child.kind_id();
+        if kind == ks.struct_item
+            || kind == ks.enum_item
+            || kind == ks.union_item
+            || kind == ks.type_item
+            || kind == ks.trait_item
+        {
+            if let Some(name_node) = child.child_by_field_id(fs.name) {
+                let type_name = name_node.text(src).to_owned();
+                if (kind == ks.struct_item || kind == ks.enum_item || kind == ks.union_item)
+                    && !derives.is_empty()
+                {
+                    self.record_derived_std_traits(&type_name, derives);
                 }
                 if kind == ks.trait_item {
-                    self.scan_method_bodies(child, src, uses);
+                    self.scan_trait_methods(child, &type_name, src);
                 }
-            } else if kind == ks.function_item {
-                if let Some(name_node) = child.child_by_field_id(fs.name) {
-                    let fn_name = name_node.text(src).to_owned();
-                    self.record_fn_return_shape(None, &fn_name, child, src);
-                    let _: bool = self.local_fns.insert(fn_name);
-                }
-                // Items (`mod kw { .. }`, helper fns) may be declared inside bodies.
-                if let Some(body) = child.child_by_field_id(fs.body) {
-                    let mut body_cursor = body.walk();
-                    self.scan(&mut body_cursor, src, uses);
-                }
-            } else if kind == ks.block
-                || kind == ks.expression_statement
-                || kind == ks.declaration_list
-            {
-                self.scan(child_cursor, src, uses);
-            } else if kind == ks.macro_definition {
-                self.scan_macro_def(child, src);
-            } else if kind == ks.macro_invocation {
-                for (_, name) in macro_declared_types(child, src) {
-                    let _: bool = self.local_types.insert(name);
-                }
-            } else if kind == ks.impl_item {
-                self.scan_impl(child, src);
-                self.scan_method_bodies(child, src, uses);
-            } else if child.is_error()
-                && let Some((name, _)) = parse_trait_alias(child.text(src))
-            {
-                let _: bool = self.local_types.insert(name);
-            } else {
-                // Other statements/items do not declare names or imports.
+                let _: bool = self.local_types.insert(type_name);
             }
-        });
+            if kind == ks.trait_item {
+                self.scan_method_bodies(child, src, uses);
+            }
+        } else if kind == ks.macro_definition {
+            self.scan_macro_def(child, src);
+        } else if kind == ks.macro_invocation {
+            for (_, name) in macro_declared_types(child, src) {
+                let _: bool = self.local_types.insert(name);
+            }
+        } else if kind == ks.impl_item {
+            self.scan_impl(child, src);
+            self.scan_method_bodies(child, src, uses);
+        } else if kind == ks.foreign_mod_item {
+            self.scan_foreign_mod(child, src);
+        } else if child.is_error()
+            && let Some((name, _)) = parse_trait_alias(child.text(src))
+        {
+            let _: bool = self.local_types.insert(name);
+        } else {
+            // Other module items do not declare local types or methods.
+        }
+    }
+
+    /// Records `extern "C"` function declarations and `#[link_name = "..."]` overrides.
+    fn scan_foreign_mod(&mut self, node: AstNode<'_>, src: &str) {
+        if !is_c_abi_foreign_mod(node, src) {
+            return;
+        }
+        let ks = kinds();
+        let fs = field_ids();
+        let Some(body) = node.child_by_field_id(fs.body) else {
+            return;
+        };
+        let mod_span = self.scan_mod_stack.last().copied();
+        let mut pending_link_name: Option<String> = None;
+        for child in body.named_children() {
+            let kind = child.kind_id();
+            if kind == ks.attribute_item {
+                if let Some(link) = extract_attr_string_value(child.text(src), "link_name") {
+                    pending_link_name = Some(link);
+                }
+                continue;
+            }
+            if kind == ks.line_comment || kind == ks.block_comment {
+                continue;
+            }
+            let link_name = pending_link_name.take();
+            if kind == ks.function_signature_item
+                && let Some(name_node) = child.child_by_field_id(fs.name)
+            {
+                let rust_name = name_node.text(src).to_owned();
+                let c_sym = link_name.unwrap_or_else(|| rust_name.clone());
+                self.extern_c_fns.push((mod_span, rust_name, c_sym));
+            }
+        }
     }
 
     /// Records a `macro_rules!` name and any closure-dispatch rule (`($e:expr, |$x:ident| $b:expr)`).
@@ -476,11 +678,29 @@ impl FileCtx {
         src: &str,
         uses: &mut Vec<UseEntry>,
     ) {
+        let body_node = child.child_by_field_id(field_ids().body);
         if let Some(mod_name) = name.clone() {
+            self.mod_tree.push((
+                self.scan_mod_stack.last().copied(),
+                mod_name.clone(),
+                body_node.map(|_| child.span()),
+            ));
+            // XL3-2: a top-level inline module that includes generated code
+            // (`pub mod pb { tonic::include_proto!("x.v1"); }`) holds names this file
+            // does not declare.
+            if self.scan_mod_stack.is_empty()
+                && body_node.is_some_and(|body| {
+                    let text = body.text(src);
+                    text.contains("include_proto!") || text.contains("include!")
+                })
+            {
+                let _: bool = self.generated_mods.insert(mod_name.clone());
+            }
             let _: bool = self.local_mods.insert(mod_name);
         }
-        if let Some(body) = child.child_by_field_id(field_ids().body) {
+        if let Some(body) = body_node {
             self.inline_mods.push(child.span());
+            self.scan_mod_stack.push(child.span());
             let prev_pub = self.in_pub_inline_mod;
             let mod_is_pub = has_vis_modifier(child) && !is_cfg_test;
             self.in_pub_inline_mod = if self.inline_mod_depth == 0 {
@@ -497,6 +717,7 @@ impl FileCtx {
             }
             self.inline_mod_depth = self.inline_mod_depth.saturating_sub(1);
             self.in_pub_inline_mod = prev_pub;
+            let _: Option<Span> = self.scan_mod_stack.pop();
         } else {
             self.has_child_mod_files = true;
             if self.inline_mod_depth == 0
@@ -561,8 +782,10 @@ impl FileCtx {
             if item.kind_id() == fn_kind
                 && let Some(body) = item.child_by_field_id(body_field)
             {
+                self.in_body_depth = self.in_body_depth.saturating_add(1);
                 let mut body_cursor = body.walk();
                 self.scan(&mut body_cursor, src, uses);
+                self.in_body_depth = self.in_body_depth.saturating_sub(1);
             }
         });
     }
@@ -685,6 +908,39 @@ impl FileCtx {
         }
     }
 
+    /// Sorts one body-scoped `use` entry into span-scoped `internal_uses`/`external_uses` without
+    /// mutating module/file-level lookup tables.
+    fn classify_body_use(&mut self, entry: UseEntry, internal: bool) {
+        if !internal {
+            self.external_uses.push(entry);
+            return;
+        }
+        let file_relative = self.file_relative(&entry);
+        let is_pub = entry.is_pub && (entry.inline_depth == 0 || entry.in_pub_inline_mod);
+        if entry.is_glob
+            && let Some(segments) = file_relative
+        {
+            let of_type = segments.last().is_some_and(|last| is_type_like(last));
+            if is_pub || !of_type {
+                self.internal_globs.push(UseEntry {
+                    segments,
+                    is_pub,
+                    ..entry
+                });
+            }
+        } else if !entry.is_glob
+            && let Some(segments) = file_relative
+        {
+            self.internal_uses.push(UseEntry {
+                segments,
+                is_pub,
+                ..entry
+            });
+        } else {
+            // Unmappable body-local glob import stays local to BodyWalker.
+        }
+    }
+
     /// Sorts one `use` entry into the internal or external map.
     fn classify_use(&mut self, entry: UseEntry) {
         let Some(first) = entry.segments.first() else {
@@ -694,6 +950,10 @@ impl FileCtx {
             || self.local_mods.contains(first)
             || self.local_types.contains(first)
             || self.internal.contains_key(first);
+        if entry.scope == UseScope::Body {
+            self.classify_body_use(entry, internal);
+            return;
+        }
         if internal {
             self.has_internal_glob |= entry.is_glob;
             // Inside an inline `mod`, the core scopes the import to that module; its path is
@@ -724,15 +984,31 @@ impl FileCtx {
                         inline_depth: entry.inline_depth,
                         is_pub,
                         in_pub_inline_mod: entry.in_pub_inline_mod,
+                        scope: UseScope::Module,
                         span: entry.span,
                     });
                 }
                 match self.innermost_mod(entry.span) {
-                    Some(module) => self.inline_internal.push((
-                        module,
-                        entry.local,
-                        file_relative.unwrap_or(expanded),
-                    )),
+                    Some(module) => {
+                        if let Some(segments) = file_relative.as_ref()
+                            && let Some((real, parents)) = segments.split_last()
+                            && *real != entry.local
+                            && parents.len() > 1
+                        {
+                            self.inline_renamed.push((
+                                module,
+                                entry.local.clone(),
+                                segments.join("__"),
+                                segments.clone(),
+                                entry.span,
+                            ));
+                        }
+                        self.inline_internal.push((
+                            module,
+                            entry.local,
+                            file_relative.unwrap_or(expanded),
+                        ));
+                    }
                     // Keep the first binding when mutually-exclusive `#[cfg]` `use` items share
                     // a local name (`#[cfg(feature = "std")] use with_std::f;` before `not(std)`).
                     None => {
@@ -757,16 +1033,130 @@ impl FileCtx {
     /// directly inside a top-level inline `mod`. `None` for any other `self`/`super` path
     /// of an inline `mod`, which the file layout does not show.
     fn file_relative(&self, entry: &UseEntry) -> Option<Vec<String>> {
-        let (first, rest) = entry.segments.split_first()?;
-        match (entry.inline_depth, first.as_str()) {
-            (0, _) => Some(self.expand_internal(&entry.segments)),
-            (_, "crate") => Some(entry.segments.clone()),
-            (1, "super") => {
-                let mut segments = vec!["self".to_owned()];
-                segments.extend(rest.iter().cloned());
-                Some(segments)
+        if entry.inline_depth == 0 {
+            return Some(self.expand_internal(&entry.segments));
+        }
+        self.normalize_path(self.innermost_mod(entry.span), &entry.segments)
+    }
+
+    /// The item spans of the inline `mod`s enclosing `scope` (itself last), outermost first.
+    fn mod_chain(&self, scope: Option<Span>) -> Vec<Span> {
+        let Some(inner) = scope else {
+            return Vec::new();
+        };
+        let mut chain: Vec<Span> = self
+            .inline_mods
+            .iter()
+            .filter(|module| {
+                module.start_byte <= inner.start_byte && inner.end_byte <= module.end_byte
+            })
+            .copied()
+            .collect();
+        chain.sort_by_key(|module| module.start_byte);
+        chain
+    }
+
+    /// The name of the inline `mod` whose item span is `module`.
+    fn mod_name(&self, module: Span) -> Option<&str> {
+        self.mod_tree
+            .iter()
+            .find(|(_, _, own)| *own == Some(module))
+            .map(|(_, name, _)| name.as_str())
+    }
+
+    /// Whether the module `scope` (`None`: the file's own) declares a `mod <name>`, inline
+    /// or in its own file.
+    fn declares_mod(&self, scope: Option<Span>, name: &str) -> bool {
+        self.mod_tree
+            .iter()
+            .any(|(parent, child, _)| *parent == scope && child == name)
+    }
+
+    /// The path `segments`, written in the module `scope` (the item span of an inline `mod`,
+    /// `None` for the file's own module), spelled relative to the file's module: rooted at
+    /// `crate`, at `self` (the file's module, then the inline `mod`s on the way down) or at
+    /// one `super` per module above the file's. Rust reads a path's first segment as
+    /// `crate`/`self`/`super`, as a name the module imports, or as a module it declares, and
+    /// an inline `mod` that has `use super::*;` also sees its parent's names. `None` for a
+    /// path whose first segment is none of those (another crate, or a name the file layout
+    /// does not show).
+    pub(crate) fn normalize_path(
+        &self,
+        scope: Option<Span>,
+        segments: &[String],
+    ) -> Option<Vec<String>> {
+        let (first, tail) = segments.split_first()?;
+        if first == "crate" {
+            return Some(segments.to_vec());
+        }
+        let chain = self.mod_chain(scope);
+        if matches!(first.as_str(), "self" | "super") {
+            let mut depth = chain.len();
+            let mut above_file = 0_usize;
+            let mut rest = segments;
+            while let Some((lead, after)) = rest.split_first() {
+                match lead.as_str() {
+                    "self" => {}
+                    "super" if depth > 0 => depth = depth.saturating_sub(1),
+                    "super" => above_file = above_file.saturating_add(1),
+                    _ => break,
+                }
+                rest = after;
             }
-            _ => None,
+            let mut out: Vec<String> = if above_file == 0 {
+                vec!["self".to_owned()]
+            } else {
+                vec!["super".to_owned(); above_file]
+            };
+            for module in chain.iter().take(depth) {
+                out.push(self.mod_name(*module)?.to_owned());
+            }
+            out.extend(rest.iter().cloned());
+            return Some(out);
+        }
+        // A name the scope imports or a module it declares, looking outwards through
+        // `use super::*;`.
+        let mut depth = chain.len();
+        loop {
+            let module = depth.checked_sub(1).and_then(|idx| chain.get(idx)).copied();
+            let imported = module.map_or_else(
+                || self.internal.get(first),
+                |span| {
+                    self.inline_internal
+                        .iter()
+                        .rev()
+                        .find(|(owner, name, _)| *owner == span && name == first)
+                        .map(|(_, _, path)| path)
+                },
+            );
+            if let Some(prefix) = imported {
+                let mut out = prefix.clone();
+                out.extend(tail.iter().cloned());
+                if !out
+                    .first()
+                    .is_some_and(|root| matches!(root.as_str(), "crate" | "self" | "super"))
+                {
+                    // A file-level import through a module the file declares (`simd::x`).
+                    if !self.declares_mod(None, out.first()?) {
+                        return None;
+                    }
+                    out.insert(0, "self".to_owned());
+                }
+                return Some(out);
+            }
+            if self.declares_mod(module, first) {
+                let mut out = vec!["self".to_owned()];
+                for outer in chain.iter().take(depth) {
+                    out.push(self.mod_name(*outer)?.to_owned());
+                }
+                out.extend(segments.iter().cloned());
+                return Some(out);
+            }
+            let sees_parent = module.is_some_and(|span| self.super_glob_mods.contains(&span));
+            if !sees_parent {
+                return None;
+            }
+            depth = depth.saturating_sub(1);
         }
     }
 
@@ -794,6 +1184,17 @@ impl FileCtx {
                     .map(|(_, _, segments)| segments)
             })
             .or_else(|| self.internal.get(local))
+    }
+
+    /// The `::`-free path spelling (`crate__x__Thing`) of a renamed import of the inline
+    /// `mod` being lowered, bound by an [`Import`] from [`Self::internal_imports`].
+    fn inline_renamed_spelling(&self, local: &str) -> Option<&str> {
+        let module = self.current_mod?;
+        self.inline_renamed
+            .iter()
+            .rev()
+            .find(|(scope, name, ..)| *scope == module && name == local)
+            .map(|(_, _, spelling, ..)| spelling.as_str())
     }
 
     /// Returns `true` when `local` names a crate-internal import where it is lowered.
@@ -875,15 +1276,25 @@ impl FileCtx {
             let Some(first) = parents.first() else {
                 continue;
             };
+            // A path through an inline `mod` of the file (`pub use inner::deep;`,
+            // `pub use hidden::Orig as Renamed;`): what it names is reached under the new
+            // name from other files, and under a new name in this one.
+            let through_inline_mod = entry.inline_depth == 0
+                && !self.file_mods.contains(first)
+                && self.mod_tree.iter().any(|(parent, name, own)| {
+                    matches!((parent, own), (None, Some(_))) && name == first
+                })
+                && (entry.is_pub || *symbol != entry.local || self.generated_mods.contains(first));
             if matches!(symbol.as_str(), "self" | "super" | "crate")
                 || (self.local_mods.contains(symbol)
-                    && !parents.iter().any(|parent_seg| parent_seg == symbol))
+                    && !parents.iter().any(|parent_seg| parent_seg == symbol)
+                    && !through_inline_mod)
             {
                 continue;
             }
             let path = if matches!(first.as_str(), "crate" | "self" | "super") {
                 parents.join("::")
-            } else if self.file_mods.contains(first) {
+            } else if self.file_mods.contains(first) || through_inline_mod {
                 format!("self::{}", parents.join("::"))
             } else {
                 continue;
@@ -907,6 +1318,20 @@ impl FileCtx {
                 Import::new(path, Some(symbol.clone()), alias, false, entry.span)
                     .with_private(!entry.is_pub),
             );
+        }
+        for (_, _, spelling, segments, span) in &self.inline_renamed {
+            if let Some((real, parents)) = segments.split_last() {
+                out.push(
+                    Import::new(
+                        parents.join("::"),
+                        Some(real.clone()),
+                        Some(spelling.clone()),
+                        false,
+                        *span,
+                    )
+                    .with_private(true),
+                );
+            }
         }
         // `pub use self::h1::*`: every public item of `h1` is reachable through this module;
         // `use crate::traits::*`: every public item of `traits` is in scope in this one.
@@ -937,6 +1362,14 @@ impl FileCtx {
         parents: &[String],
         in_inline_mod: bool,
     ) -> Option<String> {
+        if in_inline_mod && let Some(module) = self.current_mod {
+            // Inside an inline `mod` the path is read against the file's module tree.
+            let full = self.normalize_path(Some(module), parents)?;
+            if full.iter().any(|seg| is_type_like(seg)) {
+                return None;
+            }
+            return Some(full.join("::"));
+        }
         let full = self.expand_internal(parents);
         let first = full.first()?;
         if full.iter().any(|seg| is_type_like(seg)) || full == ["self"] {
@@ -948,8 +1381,7 @@ impl FileCtx {
         if matches!(first.as_str(), "crate" | "self" | "super") {
             return Some(full.join("::"));
         }
-        self.file_mods
-            .contains(first)
+        (self.file_mods.contains(first) || (!in_inline_mod && self.declares_mod(None, first)))
             .then(|| format!("self::{}", full.join("::")))
     }
 
@@ -979,7 +1411,22 @@ impl FileCtx {
         if first == "Self" {
             return PathRoot::SelfType;
         }
+        if let Some(spelling) = self.inline_renamed_spelling(first)
+            && segments.len() == 1
+            && spelling.rsplit("__").next().is_some_and(is_type_like)
+        {
+            return PathRoot::Internal(Some(spelling.to_owned()));
+        }
         if let Some(prefix) = self.alias(first) {
+            // `BError::new` with `use b::Error as BError`: the type is spelled by its local
+            // name, which the core resolves through the import to `b::Error`; the declared
+            // name alone would bind to any other `Error` in scope.
+            if prefix.last().is_some_and(|real| real != first)
+                && is_type_like(first)
+                && !segments.iter().skip(1).any(|seg| self.is_type_name(seg))
+            {
+                return PathRoot::Internal(Some(first.clone()));
+            }
             let mut full = prefix.clone();
             full.extend(segments.iter().skip(1).cloned());
             return PathRoot::Internal(self.last_type_name(&full));
@@ -1017,11 +1464,18 @@ impl FileCtx {
         full
     }
 
-    /// Returns the real name a locally imported crate-internal item was declared with.
+    /// Returns the real name a locally imported crate-internal item was declared with, when
+    /// the import keeps that name. A renamed import (`use b::Error as BError`) returns `None`:
+    /// the local name stays the spelling, so the core resolves it through the import's alias
+    /// to the item it names (`b::Error`) rather than to any other item called `Error`.
     pub(crate) fn internal_real_name(&self, local: &str) -> Option<&str> {
+        if let Some(spelling) = self.inline_renamed_spelling(local) {
+            return Some(spelling);
+        }
         self.alias(local)
             .and_then(|segments| segments.last())
             .map(String::as_str)
+            .filter(|real| *real == local)
     }
 
     /// Returns the real (declared) name of an externally imported item.
@@ -1030,6 +1484,65 @@ impl FileCtx {
             .get(local)
             .and_then(|segments| segments.last())
             .map(String::as_str)
+    }
+
+    /// Returns the C-ABI symbol name for an `extern "C"` declaration visible in the current
+    /// module scope (or imported from a same-file inline `mod`).
+    pub(crate) fn extern_c_symbol(&self, rust_name: &str) -> Option<&str> {
+        if let Some((_, _, c_sym)) = self
+            .extern_c_fns
+            .iter()
+            .rev()
+            .find(|(scope, name, _)| *scope == self.current_mod && name == rust_name)
+        {
+            return Some(c_sym.as_str());
+        }
+        if let Some(alias_path) = self.alias(rust_name)
+            && let [root, rest @ ..] = alias_path.as_slice()
+            && root == "self"
+            && let Some((target_name, mod_segs)) = rest.split_last()
+            && !mod_segs.is_empty()
+        {
+            return self.extern_c_symbol_in_mod_path(mod_segs, target_name);
+        }
+        None
+    }
+
+    /// Returns the C-ABI symbol name for `rust_name` declared inside inline module `mod_segs`
+    /// (relative to `self.current_mod` or the file root).
+    pub(crate) fn extern_c_symbol_in_mod_path(
+        &self,
+        mod_segs: &[String],
+        rust_name: &str,
+    ) -> Option<&str> {
+        let trimmed = match mod_segs.first().map(String::as_str) {
+            Some("crate" | "self") => mod_segs.get(1..).unwrap_or(&[]),
+            _ => mod_segs,
+        };
+        let lookup_from = |start: Option<Span>, segs: &[String]| -> Option<&str> {
+            let mut cursor = start;
+            for seg in segs {
+                let found = self
+                    .mod_tree
+                    .iter()
+                    .find(|(parent, name, own)| *parent == cursor && name == seg && own.is_some())
+                    .and_then(|(_, _, own)| *own)?;
+                cursor = Some(found);
+            }
+            let target_span = cursor?;
+            self.extern_c_fns
+                .iter()
+                .rev()
+                .find(|(scope, name, _)| *scope == Some(target_span) && name == rust_name)
+                .map(|(_, _, c_sym)| c_sym.as_str())
+        };
+        if !matches!(mod_segs.first().map(String::as_str), Some("crate"))
+            && self.current_mod.is_some()
+            && let Some(found) = lookup_from(self.current_mod, trimmed)
+        {
+            return Some(found);
+        }
+        lookup_from(None, trimmed)
     }
 }
 
@@ -1100,7 +1613,7 @@ fn deref_target_shape(node: AstNode<'_>, impl_params: &[String], src: &str) -> O
 
 /// Whether `name` is spelled as a `const`/`static` (`FLAGS`, `MAX_LEN`): two or more
 /// characters and no lowercase letter.
-fn is_constant_name(name: &str) -> bool {
+pub(crate) fn is_constant_name(name: &str) -> bool {
     name.chars().nth(1).is_some() && !name.chars().any(char::is_lowercase)
 }
 
@@ -1316,16 +1829,61 @@ fn spec_module<'spec>(
     Some(module)
 }
 
+/// Prefix of the name a test-only `#[path = "x.rs"] mod name;` is recorded under: the
+/// written path follows. No module path spells it, so only the file lookup reads it.
+pub(crate) const MOD_AT_PATH: &str = "#path:";
+
+/// Prefix of the name a test-only out-of-line module inside an inline one is recorded
+/// under (`mod tests { mod helpers; }`): the `/`-joined module path from the file follows.
+pub(crate) const MOD_NESTED: &str = "#nested:";
+
 /// The files that may hold the module `name` of an out-of-line `mod name;` in `declarer`.
 ///
 /// A crate root (`src/lib.rs`, `src/main.rs`, `src/bin/x.rs`, `tests/x.rs`, `build.rs`) or a
 /// `mod.rs` holds its modules beside it (`src/de.rs`); any other file in a directory named
 /// after it (`src/de.rs` -> `src/de/read.rs`). A `lib.rs` or `main.rs` elsewhere may be
-/// either, so both are candidates and the core links only when one exists.
+/// either, so both are candidates and the core links only when one exists. A test-only
+/// module recorded by its location ([`MOD_AT_PATH`], [`MOD_NESTED`]) is where that says.
 pub(crate) fn mod_file_candidates(declarer: &str, name: &str) -> Vec<String> {
     let Some(stem) = declarer.strip_suffix(".rs") else {
         return Vec::new();
     };
+    let beside_declarer = stem
+        .rsplit_once('/')
+        .map_or_else(String::new, |(dir, _)| format!("{dir}/"));
+    if let Some(written) = name.strip_prefix(MOD_AT_PATH) {
+        // `#[path = "x.rs"]` is relative to the directory of the declaring file.
+        let mut parts: Vec<&str> = beside_declarer
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        for part in written.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Vec::new();
+                    }
+                }
+                other => parts.push(other),
+            }
+        }
+        return vec![parts.join("/")];
+    }
+    if let Some(nested) = name.strip_prefix(MOD_NESTED) {
+        // `mod tests { mod helpers; }`: under the directory of the inline module, which
+        // is beside a `mod.rs`-like file and under the stem of any other.
+        let file = stem.rsplit('/').next().unwrap_or(stem);
+        let base = if matches!(file, "mod" | "lib" | "main") {
+            beside_declarer
+        } else {
+            format!("{stem}/")
+        };
+        return vec![
+            format!("{base}{nested}.rs"),
+            format!("{base}{nested}/mod.rs"),
+        ];
+    }
     let segments: Vec<&str> = stem.split('/').collect();
     let Some((file, dirs)) = segments.split_last() else {
         return Vec::new();
@@ -1569,6 +2127,7 @@ fn collect_use_tree(node: AstNode<'_>, src: &str, prefix: &[String], out: &mut V
                 inline_depth: 0,
                 is_pub: false,
                 in_pub_inline_mod: false,
+                scope: UseScope::Module,
                 span: node.span(),
             });
         }
@@ -1591,6 +2150,7 @@ fn collect_use_tree(node: AstNode<'_>, src: &str, prefix: &[String], out: &mut V
                 inline_depth: 0,
                 is_pub: false,
                 in_pub_inline_mod: false,
+                scope: UseScope::Module,
                 span: node.span(),
             });
         }
@@ -1605,6 +2165,7 @@ fn collect_use_tree(node: AstNode<'_>, src: &str, prefix: &[String], out: &mut V
             inline_depth: 0,
             is_pub: false,
             in_pub_inline_mod: false,
+            scope: UseScope::Module,
             span: node.span(),
         });
     } else if kind == ks.scoped_use_list {

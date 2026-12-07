@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 
 use crate::scc::condense_to_dag;
 use std::path::Path;
-use uhdiff_hir::edge::{Confidence, DispatchKind, PossibleReason};
+use uhdiff_hir::edge::{Confidence, DispatchKind, ExternalKind, PossibleReason};
 use uhdiff_hir::hir::{
     self, BindingSource, CallSite, Callable, CallableKind, Field, ImplementsEvidence, Import,
     MethodSig, ModDecl, Param, TypeDecl, TypeKind,
@@ -315,7 +315,7 @@ impl Adapter for TestLang {
         Ok(hir::File::default())
     }
     fn is_stdlib_import(&self, _import_path: &str) -> bool {
-        false
+        self.on("stdlib_imports")
     }
     fn is_builtin(&self, name: &str) -> bool {
         name == "println!"
@@ -331,6 +331,12 @@ impl Adapter for TestLang {
     }
     fn bare_call_global_fallback(&self) -> bool {
         !self.on("no_global_fallback")
+    }
+    fn undeclared_bare_names_are_globals(&self) -> bool {
+        self.on("runtime_globals")
+    }
+    fn is_global_object(&self, name: &str) -> bool {
+        self.on("runtime_globals") && name == "window"
     }
     fn self_calls_dispatch_to_overrides(&self) -> bool {
         self.on("overrides")
@@ -361,8 +367,42 @@ impl Adapter for TestLang {
     fn module_imports_scope_unknown_types(&self) -> bool {
         self.on("module_scope")
     }
+    fn stdlib_type_module(&self, _ty: &str) -> Option<&'static str> {
+        None
+    }
+    fn provided_method_trait(&self, method: &str) -> Option<&'static str> {
+        (self.on("provided") && method == "clone").then_some("Clone")
+    }
+    fn enum_provided_method(&self, _method: &str) -> Option<(&'static str, bool)> {
+        None
+    }
     fn later_glob_imports_shadow(&self) -> bool {
         self.on("later_globs")
+    }
+    fn glob_import_exports(&self, name: &str) -> bool {
+        !name.is_empty()
+    }
+    fn index_reads_declared_element(&self) -> bool {
+        false
+    }
+    fn is_builtin_type(&self, _name: &str) -> bool {
+        false
+    }
+    fn is_builtin_type_method(&self, method: &str) -> bool {
+        self.is_builtin_method(method)
+    }
+    fn module_member_spec(&self, _spec: &str) -> Option<(String, String)> {
+        None
+    }
+    fn external_type_identity(
+        &self,
+        _written: &str,
+        _import: (&str, Option<&str>, Option<&str>),
+    ) -> Option<(String, Option<String>)> {
+        None
+    }
+    fn injected_definition_files(&self, _file_path: &str, _marker: &str) -> Vec<String> {
+        Vec::new()
     }
     fn is_stdlib_qualifier(&self, name: &str) -> bool {
         self.on("stdlib_string") && name == "String"
@@ -1128,11 +1168,12 @@ fn a_call_through_an_interface_literal_dispatches_to_every_structural_implemente
     assert!(out.edges.iter().any(|edge| edge.line == 2
         && edge.dispatch == DispatchKind::DynamicDispatch
         && edge.possible == Some(PossibleReason::DispatchNoEvidence)));
-    // A listed method with no implementer is silent; `Other` is not listed and is reported
-    // as on any builtin receiver.
+    // A listed method with no workspace implementer runs on a type from outside: reported
+    // unresolved, never dropped. `Other` is not listed and is reported as on any builtin
+    // receiver.
     assert_eq!(calls_at(&index, &out, 4), Vec::<String>::new());
     let lines: Vec<u32> = out.unresolved.iter().map(|call| call.line).collect();
-    assert_eq!(lines, vec![3], "{:?}", out.unresolved);
+    assert_eq!(lines, vec![3, 4], "{:?}", out.unresolved);
     // The listed method's declared result types the call: `f, err := g.File()` binds a `*F`.
     assert_eq!(
         calls_at(&index, &out, 6),
@@ -1921,12 +1962,11 @@ fn a_submodule_the_file_loads_is_an_attribute_of_its_imported_package() {
 }
 
 #[test]
-fn a_chain_headed_by_an_external_call_is_an_external_boundary() {
+fn a_chain_headed_by_an_external_call_without_a_known_type_is_opaque() {
     // e.g. pkg/dependencies/utils.py `logger.error(..)` on `logging.getLogger(..)`,
-    // and pkg/_wrap.py `re.compile(..).match(..).span()`: a chain whose head is an
-    // external import is a boundary named by the chain, never `ext::re.span`. A chain through
-    // a generic wrapper, an element accessor or a workspace type may hand back a workspace
-    // value: unresolved.
+    // and pkg/_wrap.py `re.compile(..).match(..).span()` with no adapter typing the external
+    // calls: no boundary id may be built from the access path (`ext::re.compile.match.span`
+    // names nothing real), and no workspace source could type the value.
     let index = ws(vec![
         Src::new("a.py", "python", None)
             .import("logging", None, None)
@@ -1949,16 +1989,148 @@ fn a_chain_headed_by_an_external_call_is_an_external_boundary() {
             .call(1, Some("functools.partial(f)"), "run", 14)
             .call(1, Some("re.compile(p).get()"), "run", 15)
             .call(1, Some("re.compile(Job)"), "run", 16)
+            .call(1, Some("re.compile(Job).run()"), "run", 17)
+            .call(1, Some("re.compile(Job)"), "other", 18)
             .done(),
     ]);
     let out = resolve(&index);
     let ids: Vec<&str> = out.externals.iter().map(|hit| hit.id.as_str()).collect();
+    assert!(ids.is_empty(), "{ids:?}");
+    // The steps of a chain external code produced are opaque external chain steps, headed
+    // at the last call whose receiver was known; none is an unresolved call.
+    let opaque: Vec<(u32, &str)> = out
+        .opaque
+        .iter()
+        .map(|step| (step.line, step.head.as_str()))
+        .collect();
     assert_eq!(
-        ids,
-        vec!["ext::logging.getLogger.error", "ext::re.compile.match.span"]
+        opaque,
+        vec![
+            (12, "ext::logging.getLogger"),
+            (13, "ext::re.compile"),
+            (17, "ext::re.compile"),
+            (18, "ext::re.compile"),
+        ],
+        "{:?}",
+        out.opaque
     );
-    assert!(out.edges.is_empty(), "{:?}", edges(&index, &out));
-    assert_eq!(out.unresolved.len(), 3, "{:?}", out.unresolved);
+    assert!(
+        out.opaque
+            .iter()
+            .all(|step| step.kind == ExternalKind::Dependency && step.calls == 1),
+        "{:?}",
+        out.opaque
+    );
+    // A generic wrapper or an element accessor may hand back a workspace value the walk
+    // could not see flow in (`f`, `p` are untyped): a workspace reason, still unresolved.
+    let unresolved: Vec<(u32, &str)> = out
+        .unresolved
+        .iter()
+        .map(|entry| (entry.line, entry.reason.as_str()))
+        .collect();
+    assert_eq!(
+        unresolved,
+        vec![(14, "unknown receiver type"), (15, "unknown receiver type")],
+        "{:?}",
+        out.unresolved
+    );
+    // `Job` flowed into `re.compile(Job)` and declares `run`: a possible edge, at line 16
+    // only. At line 17 `run` is a method the chain already called on the external value, and
+    // `other` (line 18) is no method of `Job`.
+    let passthrough: Vec<(u32, Option<PossibleReason>)> = out
+        .edges
+        .iter()
+        .map(|edge| (edge.line, edge.possible))
+        .collect();
+    assert_eq!(
+        passthrough,
+        vec![(16, Some(PossibleReason::ExternalPassthrough))],
+        "{:?}",
+        edges(&index, &out)
+    );
+    assert!(
+        has_edge(&index, &out, "use", "Job.run"),
+        "{:?}",
+        edges(&index, &out)
+    );
+}
+
+#[test]
+fn an_opaque_chain_headed_in_the_standard_library_is_counted_as_a_table_gap() {
+    // `os.popen(c).fetch().strip()`: the adapter's table types neither step, so the chain is
+    // opaque, but a standard-library head is a gap a language table can close: kept apart
+    // from third-party chains in the entry's kind and in the stats.
+    let source = || {
+        Src::new("a.py", "python", None)
+            .import("os", None, None)
+            .func(None, "use", &[], 10)
+            .call(0, Some("os.popen(c)"), "fetch", 11)
+            .call(0, Some("os.popen(c).fetch()"), "strip", 11)
+            .call(0, Some("os.popen(c)"), "close", 12)
+            .done()
+    };
+    let stdlib = TestLang {
+        id: "python",
+        hooks: &["stdlib_imports"],
+    };
+    let index = ws(vec![source()]);
+    let dag = condense_to_dag(&index, resolve_with(&index, stdlib));
+    let chains: Vec<(u32, &str, &str, ExternalKind, u32)> = dag
+        .opaque_external_chains
+        .iter()
+        .map(|chain| {
+            (
+                chain.line,
+                chain.expression.as_str(),
+                chain.head.as_str(),
+                chain.kind,
+                chain.calls,
+            )
+        })
+        .collect();
+    // One entry per chain: the two steps written on line 11 are one chain of two calls.
+    assert_eq!(
+        chains,
+        vec![
+            (
+                11,
+                "os.popen(c).fetch().strip()",
+                "ext::os.popen",
+                ExternalKind::Stdlib,
+                2
+            ),
+            (
+                12,
+                "os.popen(c).close()",
+                "ext::os.popen",
+                ExternalKind::Stdlib,
+                1
+            ),
+        ]
+    );
+    assert_eq!(
+        (
+            dag.stats.unresolved,
+            dag.stats.opaque_external,
+            dag.stats.untyped_stdlib
+        ),
+        (0, 0, 3)
+    );
+    assert!(
+        dag.unresolved_internal.is_empty(),
+        "{:?}",
+        dag.unresolved_internal
+    );
+    // The same chain headed in third-party code counts as opaque external.
+    let third_party = condense_to_dag(&index, resolve(&index));
+    assert_eq!(
+        (
+            third_party.stats.unresolved,
+            third_party.stats.opaque_external,
+            third_party.stats.untyped_stdlib
+        ),
+        (0, 3, 0)
+    );
 }
 
 #[test]
@@ -2085,8 +2257,9 @@ fn explicit_external_symbol_import_shadows_a_same_directory_type() {
         !has_edge(&index, &out, "shadowed", "Path.__init__"),
         "{got:?}"
     );
+    // A Python module sees a sibling module's class only through an import (PY-4 / RES-3).
     assert!(
-        has_edge(&index, &out, "sibling", "Path.__init__"),
+        !has_edge(&index, &out, "sibling", "Path.__init__"),
         "{got:?}"
     );
 }
@@ -3576,7 +3749,7 @@ fn missing_method_on_resolved_receiver_is_provided_when_enabled() {
             .iter()
             .map(|hit| hit.target.as_str())
             .collect::<Vec<_>>(),
-        vec!["provided.Config.clone"]
+        vec!["Clone.clone"]
     );
     let off = resolve_with(
         &index,
@@ -4228,8 +4401,16 @@ fn proto_api() -> ExtractedFile {
         .func(Some("Cas"), "FindMissing", &["Sub"], 9)
         .generated(java("build/v1/Digest", "Digest"))
         .generated(java("build/v1/Sub", "Sub"))
-        .generated(java("build/v1/CasGrpc$CasBlockingStub", "Cas").with_rpcs(stub_rpcs.clone()))
-        .generated(java("build/v1/CasGrpc$CasImplBase", "Cas").with_rpcs(stub_rpcs))
+        .generated(
+            java("build/v1/CasGrpc$CasBlockingStub", "Cas")
+                .with_rpcs(stub_rpcs.clone())
+                .with_role(hir::GeneratedRole::Client),
+        )
+        .generated(
+            java("build/v1/CasGrpc$CasImplBase", "Cas")
+                .with_rpcs(stub_rpcs)
+                .with_role(hir::GeneratedRole::Server),
+        )
         .generated(hir::GeneratedName::new(
             "go".to_owned(),
             Some("github.com/acme/proto/build/v1".to_owned()),
@@ -4322,12 +4503,13 @@ fn generated_go_names_resolve_only_through_the_generated_import() {
     ]);
     let out = resolve(&index);
     let ids: Vec<&str> = out.externals.iter().map(|hit| hit.id.as_str()).collect();
-    // `Sub` has no Go generated name, so it stays an ordinary external.
+    // `Sub` has no Go generated name in `api.proto`, but `github.com/acme/proto/build/v1` is a
+    // generated Go module, so un-extracted symbols stay `ext::generated::...` rather than third-party.
     assert_eq!(
         ids,
         vec![
             "ext::generated::proto/build/v1/api.proto::build.v1.Digest.GetHash",
-            "ext::github.com/acme/proto/build/v1.GetX"
+            "ext::generated::github.com/acme/proto/build/v1.Sub.GetX"
         ]
     );
     assert_eq!(out.edges.len(), 0);
@@ -4799,7 +4981,8 @@ fn a_go_method_naming_a_different_declared_type_does_not_satisfy_the_interface()
     // interface{ Put(*Span) }`. b declares its own `type Span struct{}`; It's `Span() *Span`
     // and `Put(*Span)` name b.Span, Value's `Span() a.Span` drops the pointer, and Ok's
     // `Span() *a.Span` / `Put(*a.Span)` name a.Span. Ext's `Span() *ext.Span` names an
-    // external type and is compared by name, as before.
+    // external type, which is never the workspace's a.Span (identity spells a workspace type
+    // by its package), so it does not satisfy Getter either.
     let method = |owner: &str, name: &str, params: &[&str], returns: &[&str], line: u32| {
         Callable::new(
             name.to_owned(),
@@ -4866,7 +5049,7 @@ fn a_go_method_naming_a_different_declared_type_does_not_satisfy_the_interface()
             .map(|impl_id| index.types[impl_id.idx()].name.as_str())
             .collect()
     };
-    assert_eq!(impls("Getter"), vec!["Ok", "Ext"]);
+    assert_eq!(impls("Getter"), vec!["Ok"]);
     assert_eq!(impls("Putter"), vec!["Ok"]);
 }
 
@@ -6099,12 +6282,14 @@ fn a_call_on_a_subclass_reaches_only_overrides_below_it() {
         found.sort_unstable_by_key(|(_, to, _)| *to);
         found
     };
-    // `Mid` runs `Base.m` itself or an override below it, never `Right.m`.
+    // `Mid` runs `Base.m` itself or an override below it, never `Right.m`. The inherited
+    // body is bound as is (`non_virtual`: its own override edges, which reach `Right.m`, are
+    // not followed); `Left.m` runs by dispatch on the value's runtime class.
     assert_eq!(
         at(52),
         vec![
             (DispatchKind::NonVirtual, 2, true),
-            (DispatchKind::Direct, 21, true)
+            (DispatchKind::DynamicDispatch, 21, true)
         ]
     );
     // Nothing below `Solo` overrides `m`: the call runs `Base.m` only.
@@ -6372,9 +6557,9 @@ fn an_external_union_member_is_a_possible_boundary() {
     assert_eq!(
         hits,
         vec![
-            (11, "ext::ssl.load", union),
-            (12, "ext::ssl.load", union),
-            (13, "ext::ssl.load", None),
+            (11, "ext::ssl.SSLContext.load", union),
+            (12, "ext::ssl.SSLContext.load", union),
+            (13, "ext::ssl.SSLContext.load", None),
         ]
     );
     let internal: Vec<(u32, Option<PossibleReason>)> = out

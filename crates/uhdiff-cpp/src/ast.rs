@@ -466,6 +466,8 @@ pub(crate) struct CppKindIds {
     pub(crate) union_specifier: u16,
     /// Cached `using_declaration` kind ID.
     pub(crate) using_declaration: u16,
+    /// Cached `using_directive` kind ID (`u16::MAX` when merged into `using_declaration`).
+    pub(crate) using_directive: u16,
     /// Cached `variadic_parameter_declaration` kind ID.
     pub(crate) variadic_parameter_declaration: u16,
     /// Cached `variadic_type_parameter_declaration` kind ID.
@@ -580,6 +582,7 @@ impl CppKindIds {
             type_qualifier: id("type_qualifier"),
             union_specifier: id("union_specifier"),
             using_declaration: id("using_declaration"),
+            using_directive: opt_id("using_directive"),
             variadic_parameter_declaration: id("variadic_parameter_declaration"),
             variadic_type_parameter_declaration: id("variadic_type_parameter_declaration"),
             virtual_specifier: id("virtual_specifier"),
@@ -618,6 +621,7 @@ impl CppKindIds {
             || kind_id == self.preproc_def
             || kind_id == self.preproc_function_def
             || kind_id == self.using_declaration
+            || kind_id == self.using_directive
             || kind_id == self.namespace_alias_definition
     }
 }

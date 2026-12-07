@@ -15,10 +15,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
-use crate::cache::{self, CacheStats, ChangeDetection, ParseCacheConfig};
-use uhdiff_hir::edge::ExternalKind;
+use crate::cache::{
+    self, CacheStats, ChangeDetection, FileStat, ParseCacheConfig, SkipReason, StateKeys,
+};
+use alloc::borrow::Cow;
 use uhdiff_hir::fx::FxHashSet;
 use uhdiff_resolve::calls;
 use uhdiff_resolve::incremental::{IncrementalSession, IncrementalStats, IncrementalTiming};
@@ -202,14 +204,14 @@ pub fn build_dag(root: &Path, registry: &Registry, options: &DagOptions) -> io::
         Some(DiffInput::GitRange { base, head }) => {
             let patch = diff::git_patch(root, base, head)?;
             let (files, ws_meta) =
-                diff::extract_from_git_rev(root, head, registry, options.include_tests)?;
+                diff::extract_from_git_rev(root, head, registry, cache::WALK_TEST_FILES)?;
             (files, ws_meta, Some(patch))
         }
         Some(DiffInput::Patch(patch)) => {
             let (files, ws_meta, _stats) = extract_from_disk_with_cache(
                 root,
                 registry,
-                options.include_tests,
+                cache::WALK_TEST_FILES,
                 options.cache.as_ref(),
             )?;
             (files, ws_meta, Some(patch.clone()))
@@ -218,36 +220,77 @@ pub fn build_dag(root: &Path, registry: &Registry, options: &DagOptions) -> io::
             let (files, ws_meta, _stats) = extract_from_disk_with_cache(
                 root,
                 registry,
-                options.include_tests,
+                cache::WALK_TEST_FILES,
                 options.cache.as_ref(),
             )?;
             (files, ws_meta, None)
         }
     };
 
+    let changed_lines = patch_text
+        .as_deref()
+        .map_or_else(BTreeMap::new, diff::parse_unified_patch);
+    // What marking needs to know about the touched files, read before they are handed to the
+    // index: a line between two functions is not a change to an initializer, and a comment
+    // directly above a declaration is a change to it.
+    let initializer_code = patch_text.as_ref().map(|_| {
+        let touched: Vec<&ExtractedFile> = extracted
+            .iter()
+            .filter(|file| changed_lines.contains_key(&file.rel_path))
+            .collect();
+        let mut blobs = None;
+        diff::SourceDetail::from_files(&touched, |rel_path| {
+            touched_source(root, options.diff.as_ref(), &mut blobs, rel_path)
+        })
+    });
+
     let mut report = build_dag_from_extracted(extracted, meta, registry, options);
 
-    if let Some(patch) = patch_text {
-        let changed_lines = diff::parse_unified_patch(&patch);
-        diff::apply_diff_to_dag_with_filter(
+    if patch_text.is_some() {
+        diff::apply_diff_to_dag_with_code(
             &mut report,
             &changed_lines,
             options.bridges,
             Some(registry),
             &options.bridge_filter,
+            initializer_code.as_ref(),
         );
         if let Some(types_dag) = report.companion_types_dag.as_deref_mut() {
-            diff::apply_diff_to_dag_with_filter(
+            diff::apply_diff_to_dag_with_code(
                 types_dag,
                 &changed_lines,
                 options.bridges,
                 Some(registry),
                 &options.bridge_filter,
+                initializer_code.as_ref(),
             );
         }
     }
 
     Ok(report)
+}
+
+/// The text of a file a diff touches, as the graph of that diff saw it: the head revision's
+/// blob for a revision range (through `blobs`, started on first use), the working tree
+/// otherwise. `None` when it cannot be read.
+fn touched_source(
+    root: &Path,
+    diff_input: Option<&DiffInput>,
+    blobs: &mut Option<diff::GitCatFileBatch>,
+    rel_path: &str,
+) -> Option<String> {
+    if let Some(DiffInput::GitRange { head, base: _ }) = diff_input {
+        if blobs.is_none() {
+            *blobs = diff::GitCatFileBatch::spawn(root).ok();
+        }
+        return blobs
+            .as_mut()?
+            .read_rev_path_lossy(head, rel_path, Some(MAX_CODE_FILE_BYTES))
+            .ok()
+            .flatten();
+    }
+    let bytes = fs::read(root.join(rel_path)).ok()?;
+    Some(decode_source(&bytes).into_owned())
 }
 
 /// Builds the condensed DAG for all supported files under `root` and passes a zero-copy
@@ -293,7 +336,7 @@ pub fn build_and_write_binary_dag<W>(
     registry: &Registry,
     options: &DagOptions,
     out: &mut W,
-) -> io::Result<usize>
+) -> io::Result<BinaryDagSummary>
 where
     W: io::Write + ?Sized,
 {
@@ -306,22 +349,25 @@ where
             MAX_CODE_FILE_BYTES,
             is_binary_or_ansi,
             config,
+            cache::current_unix_secs(),
         )?
         && changed.is_empty()
     {
         let repo_dir = cache::repo_cache_dir(&config.dir, root);
-        let manifest_gen = cache::manifest_generation(&manifest);
         if let Some(unresolved) = mmap_cache::try_stream_zero_changed_dag_mmap(
             &repo_dir,
             options.boundaries,
-            manifest_gen,
+            StateKeys::of(&manifest).calls_dag(options.boundaries),
             out,
         )? {
-            return Ok(unresolved);
+            return Ok(BinaryDagSummary {
+                unresolved,
+                skipped_files: manifest.skipped_sources(),
+            });
         }
     }
 
-    let ((write_res, unresolved), _stats) = build_and_visit_borrowed_dag_inner(
+    let ((write_res, summary), _stats) = build_and_visit_borrowed_dag_inner(
         root,
         registry,
         options,
@@ -329,11 +375,26 @@ where
         false,
         |dag, cache_target| {
             let res = mmap_cache::write_and_maybe_cache_binary_dag(dag, cache_target, out);
-            (res, dag.unresolved_internal.len())
+            let summary = BinaryDagSummary {
+                unresolved: dag.unresolved_internal.len(),
+                skipped_files: dag.skipped_files.to_vec(),
+            };
+            (res, summary)
         },
     )?;
     write_res?;
-    Ok(unresolved)
+    Ok(summary)
+}
+
+/// What [`build_and_write_binary_dag`] found that its output does not say: the binary form
+/// carries neither, and the caller reports both (`--strict`, the skipped-file warning).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BinaryDagSummary {
+    /// Number of unresolved internal calls.
+    pub unresolved: usize,
+    /// Source files that are not in the graph, sorted by path.
+    pub skipped_files: Vec<discover::SkippedSource>,
 }
 
 /// Builds the condensed DAG using an optional disk parse cache and passes a zero-copy
@@ -359,8 +420,8 @@ where
 
 /// Internal driver for [`build_and_visit_borrowed_dag_with_cache`] and
 /// [`build_and_write_binary_dag`]. When `save_mmap_in_driver` is `false`, the caller receives
-/// `Some((repo_dir, boundaries, manifest_gen))` so it can encode `.uhdm` once and stream it to
-/// both `out` and `dag_calls_{suffix}.uhdm` in parallel.
+/// `Some((repo_dir, boundaries, seal))` so it can encode `.uhdm` once and stream it to both
+/// `out` and `dag_calls_{suffix}.uhdm` in parallel.
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates 0-changed, incremental body-only, and full-rebuild cached DAG paths"
@@ -374,10 +435,13 @@ fn build_and_visit_borrowed_dag_inner<R, F>(
     visit: F,
 ) -> io::Result<(R, CacheStats)>
 where
-    F: FnOnce(&BorrowedDag<'_>, Option<(&Path, BoundaryMode, u64)>) -> R,
+    F: FnOnce(&BorrowedDag<'_>, Option<mmap_cache::DagCacheSlot<'_>>) -> R,
 {
     let effective_cache = cache.or(options.cache.as_ref());
     if let Some(config) = effective_cache {
+        // The clock is read before this run looks at any file: a file written from now on has
+        // a timestamp the next change detection will not trust (see `cache::FileStat`).
+        let observed_secs = cache::current_unix_secs();
         match cache::detect_changes(
             root,
             registry,
@@ -385,11 +449,15 @@ where
             MAX_CODE_FILE_BYTES,
             is_binary_or_ansi,
             config,
+            observed_secs,
         )? {
             ChangeDetection::SameTopology { manifest, changed } if changed.is_empty() => {
                 let hits = manifest.files.len();
                 let repo_dir = cache::repo_cache_dir(&config.dir, root);
-                let manifest_gen = cache::manifest_generation(&manifest);
+                let keys = StateKeys::of(&manifest);
+                let manifest_gen = keys.calls_dag(options.boundaries);
+                // No cached graph holds the skipped files: the manifest does, for all of them.
+                let skipped = manifest.skipped_sources();
                 let mut visit_opt = Some(visit);
                 if options.layer == DagLayer::Calls
                     && let Ok(Some(out)) = mmap_cache::visit_zero_changed_dag_mmap(
@@ -397,6 +465,7 @@ where
                         options.boundaries,
                         manifest_gen,
                         None,
+                        &skipped,
                         |dag| visit_opt.take().map(|visitor| visitor(dag, None)),
                     )
                 {
@@ -408,8 +477,19 @@ where
                 let need_calls = options.layer != DagLayer::Types;
                 let need_types = options.layer != DagLayer::Calls;
                 if let Some(mut loaded) =
-                    cache::load_zero_changed_cache(config, root, need_calls, need_types)
+                    cache::load_zero_changed_cache(config, root, &keys, need_calls, need_types)
                 {
+                    if let Some(types_dag) = loaded.types_dag.as_mut() {
+                        types_dag.stats.skipped_files = skipped.len();
+                        types_dag.skipped_files.clone_from(&skipped);
+                    }
+                    loaded.minimal_ws.meta.skipped_files = skipped;
+                    loaded.minimal_ws.meta.tests_excluded = !options.include_tests;
+                    // `scc_core` already saves `file.is_test` (including `cfg(test)`-only
+                    // modules); combine with the manifest's path-level flag without clearing it.
+                    for (file, entry) in loaded.minimal_ws.files.iter_mut().zip(&manifest.files) {
+                        file.is_test |= entry.is_test;
+                    }
                     let out = match options.layer {
                         DagLayer::Types => {
                             let types_dag = loaded.types_dag.unwrap_or_default();
@@ -467,92 +547,43 @@ where
                     };
                     return Ok((out, CacheStats::new(hits, 0_usize)));
                 }
-                let discovered = discover::files(root, registry, options.include_tests)?;
-                let (mut extracted, stamps, stats, pending_pack) =
-                    cache::extract_discovered_with_cache_deferred(
-                        root,
-                        &discovered.files,
-                        registry,
-                        &discovered.meta,
-                        MAX_CODE_FILE_BYTES,
-                        is_binary_or_ansi,
-                        config,
-                    );
-                let out = thread::scope(|scope| {
-                    let h_pack = scope.spawn(move || pending_pack.commit());
-                    if !discovered.meta.go_modules.is_empty() {
-                        let mappings = collect_go_module_mappings_for_paths(
-                            root,
-                            extracted
-                                .iter()
-                                .filter(|file| file.language_id == "go")
-                                .map(|file| file.rel_path.as_str()),
-                        );
-                        apply_go_module_resolutions(&mut extracted, &mappings);
-                    }
-                    let mut extracted_paths: FxHashSet<&str> = FxHashSet::default();
-                    for file in &extracted {
-                        let _: bool = extracted_paths.insert(file.rel_path.as_str());
-                    }
-                    let skipped_files: Vec<String> = discovered
-                        .files
-                        .iter()
-                        .filter(|file| !extracted_paths.contains(file.rel_path.as_str()))
-                        .map(|file| file.rel_path.clone())
-                        .collect();
-                    drop(extracted_paths);
-                    let rebuilt_manifest = cache::build_cache_manifest(
-                        root,
-                        &extracted,
-                        Some(&stamps),
-                        skipped_files,
-                        &discovered.meta,
-                        options.include_tests,
-                        MAX_CODE_FILE_BYTES,
-                    );
-                    let res = build_borrowed_dag_from_extracted_and_save_cache(
-                        extracted,
-                        discovered.meta,
-                        registry,
-                        options,
-                        config,
-                        root,
-                        &rebuilt_manifest,
-                        save_mmap_in_driver,
-                        remaining_visit,
-                    );
-                    h_pack
-                        .join()
-                        .unwrap_or_else(|payload| panic::resume_unwind(payload));
-                    res
-                });
-                return Ok((out, stats));
+                // No file changed, but an artefact this run needs was not built from this
+                // state (or is damaged): rebuild from the parse cache.
+                return rebuild_from_parse_cache(
+                    root,
+                    registry,
+                    options,
+                    config,
+                    save_mmap_in_driver,
+                    observed_secs,
+                    remaining_visit,
+                );
             }
             ChangeDetection::SameTopology {
                 mut manifest,
                 changed,
             } if changed.len() <= cache::MAX_INCREMENTAL_FILES => {
+                // The keys of the state on disk, before this run's edits are patched in.
+                let cached_keys = StateKeys::of(&manifest);
                 let mut patches: Vec<(FileId, ExtractedFile)> = Vec::with_capacity(changed.len());
-                let mut new_type_span_hashes: Vec<u64> = Vec::with_capacity(changed.len());
                 let mut dirty_files = FxHashSet::default();
                 let mut all_exports_same = true;
-                let mut all_type_spans_same = true;
                 let mut parse_ok = true;
 
-                let go_mappings = if !manifest.meta.go_modules.is_empty()
-                    && changed.iter().any(|item| {
-                        manifest
-                            .files
-                            .get(item.file_idx)
-                            .is_some_and(|entry| entry.language_id == "go")
-                    }) {
-                    collect_go_module_mappings_for_paths(
+                // The manifests are unchanged (change detection hashed them), so these are the
+                // mappings the cached files were extracted with.
+                let go_mappings = if changed.iter().any(|item| {
+                    manifest
+                        .files
+                        .get(item.file_idx)
+                        .is_some_and(|entry| entry.language_id == "go")
+                }) {
+                    go_module_mappings_on_disk(
                         root,
                         manifest
-                            .files
+                            .manifest_files
                             .iter()
-                            .filter(|entry| entry.language_id == "go")
-                            .map(|entry| entry.rel_path.as_str()),
+                            .map(|(path, _)| path.as_str()),
                     )
                 } else {
                     Vec::new()
@@ -563,10 +594,7 @@ where
                         parse_ok = false;
                         break;
                     };
-                    let Ok(source) = str::from_utf8(&item.bytes) else {
-                        parse_ok = false;
-                        break;
-                    };
+                    let source = decode_source(&item.bytes);
                     let Some(adapter) = registry.by_id(&entry.language_id) else {
                         parse_ok = false;
                         break;
@@ -575,23 +603,17 @@ where
                         adapter,
                         entry.rel_path.clone(),
                         entry.is_test,
-                        source,
+                        &source,
                         &manifest.meta,
                     ) else {
                         parse_ok = false;
                         break;
                     };
                     apply_go_module_resolutions_to_file(&mut extracted, &go_mappings);
-                    let (new_export_hash, new_type_span_hash) =
-                        cache::compute_file_fingerprints(&extracted);
-                    if new_export_hash != entry.export_hash {
+                    if cache::compute_export_hash(&extracted) != entry.export_hash {
                         all_exports_same = false;
                         break;
                     }
-                    if new_type_span_hash != entry.type_span_hash {
-                        all_type_spans_same = false;
-                    }
-                    new_type_span_hashes.push(new_type_span_hash);
                     let fid = FileId(u32::try_from(item.file_idx).unwrap_or(u32::MAX));
                     let _: bool = dirty_files.insert(fid);
                     patches.push((fid, extracted));
@@ -600,45 +622,44 @@ where
                 if parse_ok && all_exports_same {
                     let need_calls = options.layer != DagLayer::Types;
                     let need_types = options.layer != DagLayer::Calls;
-                    let load_cached_types_dag = need_types && all_type_spans_same;
                     if let Some(mut inc) = cache::load_incremental_cache(
                         config,
                         root,
                         registry,
+                        &cached_keys,
                         need_calls,
-                        load_cached_types_dag,
                     ) && inc
                         .workspace
                         .patch_body_only_files(patches, options.include_tests)
                     {
-                        manifest.written_unix_secs = cache::current_unix_secs();
-                        for (item, &new_ts_hash) in changed.iter().zip(&new_type_span_hashes) {
+                        inc.workspace.meta.skipped_files = manifest.skipped_sources();
+                        inc.workspace.meta.tests_excluded = !options.include_tests;
+                        // From here on `manifest` describes the patched state, and everything
+                        // saved below is keyed by it.
+                        for item in &changed {
                             if let Some(entry) = manifest.files.get_mut(item.file_idx) {
-                                entry.size = item.size;
-                                entry.mtime_secs = item.mtime_secs;
-                                entry.mtime_nanos = item.mtime_nanos;
+                                entry.stat = item.stat;
                                 entry.blake3 = item.blake3;
-                                entry.type_span_hash = new_ts_hash;
                             }
                         }
 
+                        // The type graph carries line numbers of every file: a run that needs
+                        // it rebuilds it from the patched workspace, and a run that does not
+                        // leaves the cached one to its seal (which no longer matches).
                         let (types_dag, partial_res) = thread::scope(|scope| {
                             let ws_ref = &inc.workspace;
-                            let h_types = (need_types && !all_type_spans_same)
-                                .then(|| scope.spawn(move || type_dag::build(ws_ref)));
+                            let h_types =
+                                need_types.then(|| scope.spawn(move || type_dag::build(ws_ref)));
                             let res = if need_calls {
                                 calls::resolve_calls_only(ws_ref, registry)
                             } else {
                                 calls::ResolutionOutput::default()
                             };
-                            let td = match h_types {
-                                Some(handle) => Some(
-                                    handle
-                                        .join()
-                                        .unwrap_or_else(|payload| panic::resume_unwind(payload)),
-                                ),
-                                None => inc.types_dag,
-                            };
+                            let td = h_types.map(|handle| {
+                                handle
+                                    .join()
+                                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
+                            });
                             (td, res)
                         });
 
@@ -647,7 +668,32 @@ where
 
                         if !need_calls {
                             let td = types_dag.unwrap_or_default();
-                            cache::save_types_only_incremental(config, root, &manifest, &td);
+                            let file_count = inc.workspace.files.len();
+                            let mut dirty_shards = vec![false; inc.num_shards];
+                            #[expect(
+                                clippy::iter_over_hash_type,
+                                reason = "each file sets its shard's flag: the order is immaterial"
+                            )]
+                            for fid in &dirty_files {
+                                let shard = mmap_cache::shard_for_file(
+                                    usize::try_from(fid.0).unwrap_or(usize::MAX),
+                                    file_count,
+                                    inc.num_shards,
+                                );
+                                if let Some(flag) = dirty_shards.get_mut(shard) {
+                                    *flag = true;
+                                }
+                            }
+                            cache::save_incremental_resolved_cache(
+                                config,
+                                root,
+                                &manifest,
+                                &inc.workspace,
+                                inc.num_shards,
+                                &dirty_shards,
+                                None,
+                                Some(&td),
+                            );
                             let borrowed = BorrowedDag::from_owned(&td);
                             let out = visit(&borrowed, None);
                             drop(borrowed);
@@ -661,17 +707,24 @@ where
                             &dirty_files,
                             partial_res,
                         );
-                        let (fresh_overrides, fresh_generated, overrides_changed) =
+                        let (fresh_overrides, cached_generated, _lines_changed) =
                             inc.res_overrides.as_ref().map_or_else(
                                 || (Vec::new(), Vec::new(), false),
                                 |ovr| {
                                     ovr.decode_and_refresh(Some(&inc.workspace), Some(&dirty_files))
                                 },
                             );
+                        // A registration call in an edited body is evidence for an rpc's
+                        // implementation: the generated-service edges follow the bodies.
+                        let fresh_generated = if inc.workspace.generated_rpcs.is_empty() {
+                            cached_generated
+                        } else {
+                            calls::compute_generated_service_edges(&inc.workspace, registry)
+                        };
 
-                        // Clone only the dirty resolution shards (~few MB) + overrides (if line
-                        // numbers changed) so we can persist the updated cache concurrently with
-                        // SCC condensation + output.
+                        // Clone only the dirty resolution shards (~few MB) + the override
+                        // edges (always rewritten: they are keyed by the whole state) so we can
+                        // persist the updated cache concurrently with SCC condensation + output.
                         let dirty_res_clones: Vec<(usize, cache::ResolutionShard)> = updated_slots
                             .iter()
                             .enumerate()
@@ -685,8 +738,8 @@ where
                                 | mmap_cache::ResShardSlot::Owned(_) => None,
                             })
                             .collect();
-                        let overrides_save_clone = overrides_changed
-                            .then(|| (fresh_overrides.clone(), fresh_generated.clone()));
+                        let overrides_save_clone =
+                            (fresh_overrides.clone(), fresh_generated.clone());
 
                         let full_res = mmap_cache::assemble_resolution_from_slots(
                             updated_slots,
@@ -698,15 +751,11 @@ where
                         let (out, done_res) = thread::scope(|scope| {
                             let ws_ref = &inc.workspace;
                             let manifest_ref = &manifest;
-                            let td_save = (!all_type_spans_same)
-                                .then_some(types_dag.as_ref())
-                                .flatten();
+                            let td_save = types_dag.as_ref();
                             let dirty_res_ref = &dirty_res_clones;
                             let dirty_shards_ref = &dirty_shards;
                             let num_shards = inc.num_shards;
-                            let over_save_ref = overrides_save_clone
-                                .as_ref()
-                                .map(|(ovr, gen_edges)| (ovr.as_slice(), gen_edges.as_slice()));
+                            let over_save_ref = &overrides_save_clone;
                             let h_save = scope.spawn(move || {
                                 cache::save_incremental_resolved_cache(
                                     config,
@@ -714,14 +763,18 @@ where
                                     manifest_ref,
                                     ws_ref,
                                     num_shards,
-                                    dirty_res_ref,
-                                    over_save_ref,
                                     dirty_shards_ref,
+                                    Some((
+                                        dirty_res_ref.as_slice(),
+                                        over_save_ref.0.as_slice(),
+                                        over_save_ref.1.as_slice(),
+                                    )),
                                     td_save,
                                 );
                             });
                             let repo_dir = cache::repo_cache_dir(&config.dir, root);
-                            let manifest_gen = cache::manifest_generation(&manifest);
+                            let manifest_gen =
+                                StateKeys::of(&manifest).calls_dag(options.boundaries);
                             let bounds = options.boundaries;
                             let save_mmap = options.layer == DagLayer::Calls;
                             let scc_out = scc::with_condensed_dag(
@@ -777,69 +830,16 @@ where
             | ChangeDetection::FullRebuildNeeded => {}
         }
 
-        // Full rebuild path (cold populate, signature edit, or topology change): extract via
-        // single-packfile parse cache, overlap packfile write with manifest + Workspace build,
-        // and populate the resolved cache.
-        let discovered = discover::files(root, registry, options.include_tests)?;
-        let (mut extracted, stamps, stats, pending_pack) =
-            cache::extract_discovered_with_cache_deferred(
-                root,
-                &discovered.files,
-                registry,
-                &discovered.meta,
-                MAX_CODE_FILE_BYTES,
-                is_binary_or_ansi,
-                config,
-            );
-        let out = thread::scope(|scope| {
-            let h_pack = scope.spawn(move || pending_pack.commit());
-            if !discovered.meta.go_modules.is_empty() {
-                let mappings = collect_go_module_mappings_for_paths(
-                    root,
-                    extracted
-                        .iter()
-                        .filter(|file| file.language_id == "go")
-                        .map(|file| file.rel_path.as_str()),
-                );
-                apply_go_module_resolutions(&mut extracted, &mappings);
-            }
-            let mut extracted_paths: FxHashSet<&str> = FxHashSet::default();
-            for file in &extracted {
-                let _: bool = extracted_paths.insert(file.rel_path.as_str());
-            }
-            let skipped_files: Vec<String> = discovered
-                .files
-                .iter()
-                .filter(|file| !extracted_paths.contains(file.rel_path.as_str()))
-                .map(|file| file.rel_path.clone())
-                .collect();
-            drop(extracted_paths);
-            let manifest = cache::build_cache_manifest(
-                root,
-                &extracted,
-                Some(&stamps),
-                skipped_files,
-                &discovered.meta,
-                options.include_tests,
-                MAX_CODE_FILE_BYTES,
-            );
-            let res = build_borrowed_dag_from_extracted_and_save_cache(
-                extracted,
-                discovered.meta,
-                registry,
-                options,
-                config,
-                root,
-                &manifest,
-                save_mmap_in_driver,
-                visit,
-            );
-            h_pack
-                .join()
-                .unwrap_or_else(|payload| panic::resume_unwind(payload));
-            res
-        });
-        return Ok((out, stats));
+        // Cold populate, signature edit, or topology change.
+        return rebuild_from_parse_cache(
+            root,
+            registry,
+            options,
+            config,
+            save_mmap_in_driver,
+            observed_secs,
+            visit,
+        );
     }
 
     let (prepared, meta) = extract_from_disk_prepared(root, registry, options.include_tests)?;
@@ -847,6 +847,107 @@ where
     let out =
         build_borrowed_dag_from_prepared(prepared, meta, registry, options, |dag| visit(dag, None));
     Ok((out, CacheStats::new(0_usize, total_files)))
+}
+
+/// The full-rebuild path of a cached run: discovers the tree, extracts every file through the
+/// single-packfile parse cache (overlapping the packfile write with the manifest and
+/// `Workspace` build), builds the graph, and saves every derived artefact keyed by the new
+/// manifest. `observed_secs` is the clock reading from before the run looked at any file.
+fn rebuild_from_parse_cache<R, F>(
+    root: &Path,
+    registry: &Registry,
+    options: &DagOptions,
+    config: &ParseCacheConfig,
+    save_mmap_in_driver: bool,
+    observed_secs: u64,
+    visit: F,
+) -> io::Result<(R, CacheStats)>
+where
+    F: FnOnce(&BorrowedDag<'_>, Option<mmap_cache::DagCacheSlot<'_>>) -> R,
+{
+    let discovered = discover::files(root, registry, cache::WALK_TEST_FILES)?;
+    let (mut extracted, stamps, skipped_files, stats, pending_pack) =
+        cache::extract_discovered_with_cache_deferred(
+            root,
+            &discovered.files,
+            registry,
+            &discovered.meta,
+            MAX_CODE_FILE_BYTES,
+            is_binary_or_ansi,
+            config,
+        );
+    let out = thread::scope(|scope| {
+        let h_pack = scope.spawn(move || pending_pack.commit());
+        apply_go_module_resolutions(
+            &mut extracted,
+            &go_module_mappings_of(&discovered.manifests),
+        );
+        let manifest = cache::build_cache_manifest(
+            root,
+            &extracted,
+            Some(&stamps),
+            skipped_files,
+            &discovered.meta,
+            &discovered.manifests,
+            options.include_tests,
+            MAX_CODE_FILE_BYTES,
+            observed_secs,
+        );
+        let mut meta = discovered.meta;
+        meta.skipped_files = manifest.skipped_sources();
+        let res = build_borrowed_dag_from_extracted_and_save_cache(
+            extracted,
+            meta,
+            registry,
+            options,
+            config,
+            root,
+            &manifest,
+            save_mmap_in_driver,
+            visit,
+        );
+        h_pack
+            .join()
+            .unwrap_or_else(|payload| panic::resume_unwind(payload));
+        res
+    });
+    Ok((out, stats))
+}
+
+/// The Go module mappings declared by the workspace manifests the walk read: every `go.mod`
+/// (its module line and local `replace` directives) and `go.work`, wherever it sits. This is
+/// what the uncached walk collects, from the same bytes the cache records digests of.
+fn go_module_mappings_of(manifests: &[discover::DiscoveredManifest]) -> Vec<GoModuleMapping> {
+    let mut mappings = Vec::new();
+    for found in manifests {
+        if let Some(content) = found
+            .bytes
+            .as_deref()
+            .and_then(|raw| str::from_utf8(raw).ok())
+        {
+            record_go_manifest_mappings(&found.rel_path, content, &mut mappings);
+        }
+    }
+    sort_go_module_mappings(&mut mappings);
+    mappings
+}
+
+/// [`go_module_mappings_of`] for manifests named by path and read from disk now: used by the
+/// body-only incremental path, whose change detection has just confirmed every manifest still
+/// has the content the cached state was built from.
+fn go_module_mappings_on_disk<'path>(
+    root: &Path,
+    manifest_paths: impl Iterator<Item = &'path str>,
+) -> Vec<GoModuleMapping> {
+    let mut mappings = Vec::new();
+    let mut read_buf = Vec::new();
+    for rel_path in manifest_paths {
+        if let Some(content) = read_utf8_into(&root.join(rel_path), u64::MAX, &mut read_buf) {
+            record_go_manifest_mappings(rel_path, content, &mut mappings);
+        }
+    }
+    sort_go_module_mappings(&mut mappings);
+    mappings
 }
 
 /// Builds paired `(base_dag, head_dag)` for diffing, reusing `ExtractedFile` HIRs across
@@ -977,10 +1078,11 @@ pub fn build_base_and_head_dags(
 /// Builds a [`Dag`] from pre-extracted files and workspace metadata according to `options`.
 fn build_dag_from_extracted(
     extracted: Vec<ExtractedFile>,
-    meta: WorkspaceMeta,
+    mut meta: WorkspaceMeta,
     registry: &Registry,
     options: &DagOptions,
 ) -> Dag {
+    meta.tests_excluded = !options.include_tests;
     let mut index = Workspace::build(extracted, meta, options.include_tests);
 
     let report = match options.layer {
@@ -1737,7 +1839,7 @@ where
 /// Builds a [`BorrowedDag`] from pre-prepared Phase-2 batches and passes it to `visit`.
 fn build_borrowed_dag_from_prepared<R, F>(
     prepared: Vec<PrePreparedBatch>,
-    meta: WorkspaceMeta,
+    mut meta: WorkspaceMeta,
     registry: &Registry,
     options: &DagOptions,
     visit: F,
@@ -1745,6 +1847,7 @@ fn build_borrowed_dag_from_prepared<R, F>(
 where
     F: FnOnce(&BorrowedDag<'_>) -> R,
 {
+    meta.tests_excluded = !options.include_tests;
     let index = Workspace::build_from_prepared_batches(prepared, meta);
     build_borrowed_dag_from_workspace(index, registry, options, visit)
 }
@@ -1757,7 +1860,7 @@ where
 )]
 fn build_borrowed_dag_from_extracted_and_save_cache<R, F>(
     extracted: Vec<ExtractedFile>,
-    meta: WorkspaceMeta,
+    mut meta: WorkspaceMeta,
     registry: &Registry,
     options: &DagOptions,
     config: &ParseCacheConfig,
@@ -1767,8 +1870,9 @@ fn build_borrowed_dag_from_extracted_and_save_cache<R, F>(
     visit: F,
 ) -> R
 where
-    F: FnOnce(&BorrowedDag<'_>, Option<(&Path, BoundaryMode, u64)>) -> R,
+    F: FnOnce(&BorrowedDag<'_>, Option<mmap_cache::DagCacheSlot<'_>>) -> R,
 {
+    meta.tests_excluded = !options.include_tests;
     let mut index = Workspace::build(extracted, meta, options.include_tests);
 
     match options.layer {
@@ -1794,7 +1898,7 @@ where
             filter_boundaries(&mut resolution, options.boundaries);
             release_call_sites(&mut index);
             let repo_dir = cache::repo_cache_dir(&config.dir, root);
-            let manifest_gen = cache::manifest_generation(manifest);
+            let manifest_gen = StateKeys::of(manifest).calls_dag(options.boundaries);
             let bounds = options.boundaries;
             let (out, done_resolution) = scc::with_condensed_dag(&index, resolution, None, |dag| {
                 if save_mmap_in_driver {
@@ -1866,14 +1970,13 @@ fn has_manifest_change(request: &DualDagRequest<'_>) -> bool {
         .any(|path| is_manifest_path(path))
 }
 
-/// Returns `true` if `rel_path` is a workspace manifest affecting import resolution.
+/// Returns `true` if `rel_path` is a workspace manifest affecting import resolution: one
+/// [`discover::is_workspace_manifest_name`] names, or a `MODULE.bazel`.
 fn is_manifest_path(rel_path: &str) -> bool {
-    matches!(
-        Path::new(rel_path)
-            .file_name()
-            .and_then(|name| name.to_str()),
-        Some("go.mod" | "go.work" | "Cargo.toml" | "MODULE.bazel" | "package.json")
-    )
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "MODULE.bazel" || discover::is_workspace_manifest_name(name))
 }
 
 /// A Go module root discovered from `go.mod` or a local `replace` directive in `go.mod`/`go.work`,
@@ -2071,50 +2174,6 @@ fn apply_go_module_resolutions_to_file(file: &mut ExtractedFile, mappings: &[GoM
     }
 }
 
-/// Collects Go module mappings from `go.mod` and `go.work` files along the ancestor directories
-/// of `rel_paths` (plus the workspace root) on disk, without performing a full tree walk.
-fn collect_go_module_mappings_for_paths<'path>(
-    root: &Path,
-    rel_paths: impl Iterator<Item = &'path str>,
-) -> Vec<GoModuleMapping> {
-    let mut dirs = BTreeSet::new();
-    let _: bool = dirs.insert(String::new());
-    for rel_path in rel_paths {
-        let mut cur = Path::new(rel_path).parent();
-        while let Some(dir) = cur {
-            let normalized = normalize_rel_path(dir);
-            if !dirs.insert(normalized) {
-                break;
-            }
-            cur = dir.parent();
-        }
-    }
-    let mut mappings = Vec::new();
-    for rel_dir in dirs {
-        let dir_path = if rel_dir.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&rel_dir)
-        };
-        let go_mod = dir_path.join("go.mod");
-        if let Ok(content) = fs::read_to_string(&go_mod) {
-            if let Some(module_path) = parse_go_mod_module(&content) {
-                mappings.push(GoModuleMapping {
-                    module_path,
-                    rel_dir: rel_dir.clone(),
-                });
-            }
-            parse_go_local_replaces(&content, &rel_dir, &mut mappings);
-        }
-        let go_work = dir_path.join("go.work");
-        if let Ok(content) = fs::read_to_string(&go_work) {
-            parse_go_local_replaces(&content, &rel_dir, &mut mappings);
-        }
-    }
-    sort_go_module_mappings(&mut mappings);
-    mappings
-}
-
 /// Clones the subset of `extracted` whose `rel_path` is in `wanted` (or all if `wanted` is empty).
 fn capture_extracted_subset(
     extracted: &[ExtractedFile],
@@ -2219,6 +2278,7 @@ fn git_ls_tree_blobs(root: &Path, rev: &str) -> io::Result<Vec<(String, String)>
     }
 
     let mut entries = Vec::new();
+    let mut links: Vec<(String, String)> = Vec::new();
     for record in list_out.stdout.split(|&byte| byte == 0) {
         if record.is_empty() {
             continue;
@@ -2236,8 +2296,7 @@ fn git_ls_tree_blobs(root: &Path, rev: &str) -> io::Result<Vec<(String, String)>
             continue;
         };
         let mut parts = meta_str.split_ascii_whitespace();
-        let (Some(_mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         if kind != "blob" {
@@ -2247,10 +2306,94 @@ fn git_ls_tree_blobs(root: &Path, rev: &str) -> io::Result<Vec<(String, String)>
         if rel_path.is_empty() || rel_path.starts_with("vendor/") || rel_path.contains("/vendor/") {
             continue;
         }
-        entries.push((rel_path, oid.to_owned()));
+        if mode == GIT_SYMLINK_MODE {
+            links.push((rel_path, oid.to_owned()));
+        } else {
+            entries.push((rel_path, oid.to_owned()));
+        }
     }
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    if !links.is_empty() {
+        resolve_git_symlinks(root, &mut entries, &links)?;
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    }
     Ok(entries)
+}
+
+/// The mode `git ls-tree` prints for a symbolic link (its blob holds the target path).
+const GIT_SYMLINK_MODE: &str = "120000";
+
+/// Longest chain of links to links followed before giving up on one.
+const MAX_GIT_SYMLINK_HOPS: usize = 8;
+
+/// Adds to `entries` (sorted by path) one `(link path, target blob)` entry per symbolic link
+/// of the revision that points, directly or through other links, at a file of the revision.
+///
+/// This is the working-tree rule ([`discover`]) applied to a revision: a link to a file is
+/// that file's content under the link's path. A link to a directory, to a path outside the
+/// repository, or to nothing is not followed, so it yields no entry.
+fn resolve_git_symlinks(
+    root: &Path,
+    entries: &mut Vec<(String, String)>,
+    links: &[(String, String)],
+) -> io::Result<()> {
+    let mut batch = diff::GitCatFileBatch::spawn(root)?;
+    let mut targets: Vec<(&str, Option<String>)> = Vec::with_capacity(links.len());
+    for (link_path, oid) in links {
+        let target = batch
+            .read_blob_lossy(oid, Some(MAX_GIT_SYMLINK_TARGET_BYTES))?
+            .and_then(|text| normalize_link_target(link_path, &text));
+        targets.push((link_path.as_str(), target));
+    }
+    let blob_of = |path: &str, files: &[(String, String)]| {
+        files
+            .binary_search_by(|(candidate, _)| candidate.as_str().cmp(path))
+            .ok()
+            .and_then(|at| files.get(at))
+            .map(|(_, oid)| oid.clone())
+    };
+    let mut resolved: Vec<(String, String)> = Vec::new();
+    for (link_path, first_target) in &targets {
+        let mut current = first_target.clone();
+        for _ in 0..MAX_GIT_SYMLINK_HOPS {
+            let Some(path) = current else {
+                break;
+            };
+            if let Some(oid) = blob_of(&path, entries) {
+                resolved.push(((*link_path).to_owned(), oid));
+                break;
+            }
+            current = targets
+                .iter()
+                .find(|(other, _)| *other == path)
+                .and_then(|(_, next)| next.clone());
+        }
+    }
+    entries.append(&mut resolved);
+    Ok(())
+}
+
+/// Longest symbolic-link target read from a revision (`PATH_MAX` on the common platforms).
+const MAX_GIT_SYMLINK_TARGET_BYTES: u64 = 4096;
+
+/// The repository-relative path the link at `link_path` names with `target`, or `None` when
+/// the target is absolute or leaves the repository.
+fn normalize_link_target(link_path: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = link_path.split('/').collect();
+    let _: Option<&str> = parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _: &str = parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Extracts all supported files and workspace manifests from git revision `rev` in parallel
@@ -2296,22 +2439,36 @@ pub(crate) fn extract_from_git_rev_parallel(
     meta.go_modules.dedup();
     sort_go_module_mappings(&mut go_module_mappings);
 
-    let mut extracted = extract_git_blobs_parallel(root, &source_entries, registry, &meta);
+    let skipped = Mutex::new(Vec::new());
+    let mut extracted =
+        extract_git_blobs_parallel(root, &source_entries, registry, &meta, &skipped);
     apply_go_module_resolutions(&mut extracted, &go_module_mappings);
+    meta.skipped_files = sorted_skipped(skipped);
     Ok((extracted, meta))
 }
 
 /// Extracts a list of `(rel_path, blob_oid, is_test)` entries in parallel using one persistent
-/// `git cat-file --batch` worker per thread.
+/// `git cat-file --batch` worker per thread. A blob that is too large, binary or unparsable
+/// is recorded in `skipped`, by the rule of [`extract_source_bytes`].
 fn extract_git_blobs_parallel(
     root: &Path,
     entries: &[(String, String, bool)],
     registry: &Registry,
     meta: &WorkspaceMeta,
+    skipped: &Mutex<Vec<discover::SkippedSource>>,
 ) -> Vec<ExtractedFile> {
     if entries.is_empty() {
         return Vec::new();
     }
+    let skip = |rel_path: &str, reason: SkipReason| {
+        skipped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(discover::SkippedSource {
+                rel_path: rel_path.to_owned(),
+                reason: reason.as_str(),
+            });
+    };
     let next = AtomicUsize::new(0);
     let workers = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
@@ -2332,17 +2489,25 @@ fn extract_git_blobs_parallel(
                     let Some(adapter) = registry.adapter_for(Path::new(rel_path)) else {
                         continue;
                     };
-                    let Ok(Some(source)) = batch.read_blob_lossy(oid, Some(MAX_CODE_FILE_BYTES))
-                    else {
-                        continue;
+                    let source = match batch.read_blob_lossy(oid, Some(MAX_CODE_FILE_BYTES)) {
+                        Ok(Some(source)) => source,
+                        Ok(None) => {
+                            skip(rel_path, SkipReason::TooLarge);
+                            continue;
+                        }
+                        Err(_) => {
+                            skip(rel_path, SkipReason::Unreadable);
+                            continue;
+                        }
                     };
                     if is_binary_or_ansi(&source) {
+                        skip(rel_path, SkipReason::Binary);
                         continue;
                     }
-                    if let Ok(file) =
-                        ExtractedFile::extract(adapter, rel_path.clone(), *is_test, &source, meta)
+                    match ExtractedFile::extract(adapter, rel_path.clone(), *is_test, &source, meta)
                     {
-                        done.push((at, file));
+                        Ok(file) => done.push((at, file)),
+                        Err(_) => skip(rel_path, SkipReason::ParseFailed),
                     }
                 }
                 done
@@ -2455,28 +2620,9 @@ fn extract_from_source(
     ExtractedFile::extract(adapter, rel_path.to_owned(), is_test, source, meta).ok()
 }
 
-/// Parses a manifest file (`MODULE.bazel`, `go.mod`, or `Cargo.toml`) into `meta`.
+/// Parses a manifest file into `meta` ([`WorkspaceMeta::record_manifest`]).
 fn record_manifest(meta: &mut WorkspaceMeta, rel_path: &str, content: &str) {
-    if rel_path == "MODULE.bazel" {
-        meta.bazel_module_name = parse_bazel_module_name(content);
-        return;
-    }
-    let path_obj = Path::new(rel_path);
-    let file_name = path_obj.file_name().and_then(|name| name.to_str());
-    if file_name == Some("go.mod") {
-        if let Some(module) = parse_go_mod_module(content) {
-            meta.go_modules.push(module);
-        }
-    } else if file_name == Some("Cargo.toml") {
-        let rel_dir = path_obj
-            .parent()
-            .and_then(Path::to_str)
-            .unwrap_or("")
-            .replace('\\', "/");
-        meta.record_cargo_toml(&rel_dir, content);
-    } else {
-        // Other files carry no workspace manifest metadata.
-    }
+    meta.record_manifest(rel_path, content);
 }
 
 /// Frees the call-site and binding tables once every call is resolved and the type layer is
@@ -2513,7 +2659,7 @@ pub fn extract_from_disk_with_cache(
 ) -> io::Result<(Vec<ExtractedFile>, WorkspaceMeta, CacheStats)> {
     if let Some(config) = cache {
         let discovered = discover::files(root, registry, include_tests)?;
-        let (mut extracted, stats) = cache::extract_discovered_with_cache(
+        let (mut extracted, skipped, stats) = cache::extract_discovered_with_cache(
             root,
             &discovered.files,
             registry,
@@ -2522,17 +2668,13 @@ pub fn extract_from_disk_with_cache(
             is_binary_or_ansi,
             config,
         );
-        if !discovered.meta.go_modules.is_empty() {
-            let mappings = collect_go_module_mappings_for_paths(
-                root,
-                extracted
-                    .iter()
-                    .filter(|file| file.language_id == "go")
-                    .map(|file| file.rel_path.as_str()),
-            );
-            apply_go_module_resolutions(&mut extracted, &mappings);
-        }
-        return Ok((extracted, discovered.meta, stats));
+        apply_go_module_resolutions(
+            &mut extracted,
+            &go_module_mappings_of(&discovered.manifests),
+        );
+        let mut meta = discovered.meta;
+        meta.skipped_files = cache::skipped_sources(&skipped);
+        return Ok((extracted, meta, stats));
     }
     let (extracted, meta) = extract_from_disk(root, registry, include_tests)?;
     let misses = extracted.len();
@@ -2542,19 +2684,6 @@ pub fn extract_from_disk_with_cache(
 /// Initial per-worker reusable file read buffer capacity (256 KiB), covering almost all source
 /// files in a single `read(2)` without per-file heap allocation or `fstat(2)` syscalls.
 pub(crate) const READ_BUF_INITIAL_BYTES: usize = 256 * 1024;
-
-/// Directory names always skipped during overlapped working-tree discovery and extraction.
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    ".zig-cache",
-    "node_modules",
-    "target",
-    "vendor",
-    "zig-out",
-    "zig-pkg",
-];
 
 /// Maximum number of discovered files an I/O worker keeps locally from a single directory before
 /// publishing the remainder to the shared queue for other I/O workers to steal.
@@ -2657,18 +2786,40 @@ impl IoChunk {
 
     /// Reads `pending.abs_path` directly into `self.bytes[self.used..]` without `fstat(2)` or
     /// per-file heap allocation, recording its slice in `self.files` on success.
-    fn append_file(&mut self, pending: PendingFile) {
+    ///
+    /// # Errors
+    ///
+    /// The file as the report lists it when it cannot be read or is over the size cap.
+    fn append_file(&mut self, pending: PendingFile) -> Result<(), discover::SkippedSource> {
+        match self.read_into(&pending.abs_path) {
+            Ok((start, end)) => {
+                self.files.push(PackedFile {
+                    rel_path: pending.rel_path,
+                    language_id: pending.language_id,
+                    is_test: pending.is_test,
+                    start,
+                    end,
+                });
+                Ok(())
+            }
+            Err(reason) => Err(discover::SkippedSource {
+                rel_path: pending.rel_path,
+                reason: reason.as_str(),
+            }),
+        }
+    }
+
+    /// Reads all of `path` into `self.bytes[self.used..]`, returning the slice bounds.
+    fn read_into(&mut self, path: &Path) -> Result<(usize, usize), SkipReason> {
         let max_len = usize::try_from(MAX_CODE_FILE_BYTES).unwrap_or(usize::MAX);
-        let Ok(mut file) = fs::File::open(&pending.abs_path) else {
-            return;
-        };
+        let mut file = fs::File::open(path).map_err(|_err| SkipReason::Unreadable)?;
         let start = self.used;
         let mut pos = start;
         loop {
             let read_so_far = pos.saturating_sub(start);
             if pos == self.bytes.len() {
                 if read_so_far > max_len {
-                    return;
+                    return Err(SkipReason::TooLarge);
                 }
                 let max_buf_len = start.saturating_add(max_len).saturating_add(1);
                 let next_len = self
@@ -2678,33 +2829,27 @@ impl IoChunk {
                     .max(start.saturating_add(READ_BUF_INITIAL_BYTES))
                     .min(max_buf_len);
                 if next_len <= self.bytes.len() {
-                    return;
+                    return Err(SkipReason::TooLarge);
                 }
                 self.bytes.resize(next_len, 0_u8);
             }
             let Some(dst) = self.bytes.get_mut(pos..) else {
-                return;
+                return Err(SkipReason::Unreadable);
             };
             match file.read(dst) {
                 Ok(0) => break,
                 Ok(bytes_read) => {
                     pos = pos.saturating_add(bytes_read);
                     if pos.saturating_sub(start) > max_len {
-                        return;
+                        return Err(SkipReason::TooLarge);
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return,
+                Err(_) => return Err(SkipReason::Unreadable),
             }
         }
         self.used = pos;
-        self.files.push(PackedFile {
-            rel_path: pending.rel_path,
-            language_id: pending.language_id,
-            is_test: pending.is_test,
-            start,
-            end: pos,
-        });
+        Ok((start, pos))
     }
 }
 
@@ -2857,8 +3002,89 @@ struct OverlappedContext<'ctx> {
     registry: &'ctx Registry,
     /// Extraction metadata (only `bazel_module_name` from root `MODULE.bazel` affects extraction).
     extract_meta: &'ctx WorkspaceMeta,
-    /// Whether test files should be extracted.
+    /// Whether the declarations of test files are indexed (not `--exclude-tests`).
     include_tests: bool,
+    /// Whether the walk reads test files at all. A graph run always does, and leaves
+    /// `--exclude-tests` to the index (see `cache::WALK_TEST_FILES`).
+    scan_tests: bool,
+    /// Every discovered source file a worker could not turn into an [`ExtractedFile`], with
+    /// the reason. Rarely touched, so one lock for all workers.
+    skipped: &'ctx Mutex<Vec<discover::SkippedSource>>,
+}
+
+impl OverlappedContext<'_> {
+    /// Records a file that is left out of the graph.
+    fn skip(&self, skipped: discover::SkippedSource) {
+        self.skipped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(skipped);
+    }
+
+    /// Extracts one packed file, recording it as skipped when that fails.
+    fn extract_packed(&self, packed: PackedFile, raw: &[u8]) -> Option<ExtractedFile> {
+        match extract_source_bytes(
+            self.registry,
+            self.extract_meta,
+            packed.rel_path,
+            packed.language_id,
+            packed.is_test,
+            raw,
+        ) {
+            Ok(file) => Some(file),
+            Err(skipped) => {
+                self.skip(skipped);
+                None
+            }
+        }
+    }
+}
+
+/// The skipped files `workers` recorded, as [`WorkspaceMeta::skipped_files`] holds them.
+fn sorted_skipped(workers: Mutex<Vec<discover::SkippedSource>>) -> Vec<discover::SkippedSource> {
+    let mut skipped = workers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    skipped.sort();
+    skipped
+}
+
+/// Turns the bytes of one discovered source file into its [`ExtractedFile`].
+///
+/// Every reader (the cache in `cache::process_one_file`, the uncached workers here, the git
+/// blob readers) applies the same rule, so a file is in the graph or skipped for the same
+/// reason whichever way it was read: the bytes are decoded as UTF-8 with invalid sequences
+/// replaced ([`decode_source`]), content that looks binary is skipped, and so is a file its
+/// language's parser rejects outright.
+///
+/// # Errors
+///
+/// The file as the report lists it, with the reason it is skipped.
+fn extract_source_bytes(
+    registry: &Registry,
+    meta: &WorkspaceMeta,
+    rel_path: String,
+    language_id: &str,
+    is_test: bool,
+    raw: &[u8],
+) -> Result<ExtractedFile, discover::SkippedSource> {
+    let source = decode_source(raw);
+    if is_binary_or_ansi(&source) {
+        return Err(discover::SkippedSource {
+            rel_path,
+            reason: SkipReason::Binary.as_str(),
+        });
+    }
+    let Some(adapter) = registry.by_id(language_id) else {
+        return Err(discover::SkippedSource {
+            rel_path,
+            reason: SkipReason::ParseFailed.as_str(),
+        });
+    };
+    ExtractedFile::extract(adapter, rel_path.clone(), is_test, &source, meta).map_err(|_err| {
+        discover::SkippedSource {
+            rel_path,
+            reason: SkipReason::ParseFailed.as_str(),
+        }
+    })
 }
 
 /// Per-worker outputs accumulated without locking, merged deterministically after joining.
@@ -2872,6 +3098,9 @@ struct ExtractBatch {
     go_module_mappings: Vec<GoModuleMapping>,
     /// Discovered `Cargo.toml` `(rel_dir, content)` pairs.
     cargo_tomls: Vec<(String, String)>,
+    /// Discovered TS/JS module-mapping manifests `(rel_path, content)`
+    /// ([`discover::WorkspaceMeta::record_manifest`]).
+    js_manifests: Vec<(String, String)>,
 }
 
 /// Shared work-stealing state for overlapped directory traversal and file extraction.
@@ -2928,11 +3157,14 @@ pub fn extract_from_disk(
         bazel_module_name: bazel_module_name.clone(),
         ..WorkspaceMeta::default()
     };
+    let skipped = Mutex::new(Vec::new());
     let ctx = OverlappedContext {
         root,
         registry,
         extract_meta: &extract_meta,
         include_tests,
+        scan_tests: include_tests,
+        skipped: &skipped,
     };
 
     let cpu_workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -2976,11 +3208,9 @@ pub fn extract_from_disk(
         extract_parallel(ctx, initial_subdirs, root_files, cpu_workers, read_buf)
     };
 
-    Ok(merge_extract_batches(
-        root_batch,
-        batches,
-        bazel_module_name,
-    ))
+    let (extracted, mut meta) = merge_extract_batches(root_batch, batches, bazel_module_name);
+    meta.skipped_files = sorted_skipped(skipped);
+    Ok((extracted, meta))
 }
 
 /// Discovers, extracts, and immediately pre-prepares all supported files from the working tree.
@@ -3018,7 +3248,7 @@ pub fn extract_from_disk_prepared(
         root,
         true,
         registry,
-        include_tests,
+        cache::WALK_TEST_FILES,
         &mut read_buf,
         &mut bazel_module_name,
         &mut root_batch,
@@ -3030,11 +3260,14 @@ pub fn extract_from_disk_prepared(
         bazel_module_name: bazel_module_name.clone(),
         ..WorkspaceMeta::default()
     };
+    let skipped = Mutex::new(Vec::new());
     let ctx = OverlappedContext {
         root,
         registry,
         extract_meta: &extract_meta,
         include_tests,
+        scan_tests: cache::WALK_TEST_FILES,
+        skipped: &skipped,
     };
 
     let cpu_workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -3050,7 +3283,7 @@ pub fn extract_from_disk_prepared(
             &only_dir,
             false,
             registry,
-            include_tests,
+            cache::WALK_TEST_FILES,
             &mut read_buf,
             &mut ignored_bazel,
             &mut root_batch,
@@ -3084,10 +3317,12 @@ pub fn extract_from_disk_prepared(
     let mut all_go_modules = root_batch.go_modules;
     let mut all_go_mappings = root_batch.go_module_mappings;
     let mut all_cargo_tomls = root_batch.cargo_tomls;
+    let mut all_js_manifests = root_batch.js_manifests;
     for mut batch in manifest_batches {
         all_go_modules.append(&mut batch.go_modules);
         all_go_mappings.append(&mut batch.go_module_mappings);
         all_cargo_tomls.append(&mut batch.cargo_tomls);
+        all_js_manifests.append(&mut batch.js_manifests);
     }
 
     all_go_modules.sort();
@@ -3110,6 +3345,10 @@ pub fn extract_from_disk_prepared(
     for (rel_dir, content) in all_cargo_tomls {
         meta.record_cargo_toml(&rel_dir, &content);
     }
+    for (rel_path, content) in all_js_manifests {
+        meta.record_manifest(&rel_path, &content);
+    }
+    meta.skipped_files = sorted_skipped(skipped);
 
     Ok((prepared_batches, meta))
 }
@@ -3234,22 +3473,7 @@ fn run_cpu_worker_prepared(ctx: OverlappedContext<'_>, pipe: &ChunkPipe) -> PreP
             let Some(raw) = chunk.bytes.get(packed.start..packed.end) else {
                 continue;
             };
-            let Ok(source) = str::from_utf8(raw) else {
-                continue;
-            };
-            if is_binary_or_ansi(source) {
-                continue;
-            }
-            let Some(adapter) = ctx.registry.by_id(packed.language_id) else {
-                continue;
-            };
-            if let Ok(file) = ExtractedFile::extract(
-                adapter,
-                packed.rel_path,
-                packed.is_test,
-                source,
-                ctx.extract_meta,
-            ) {
+            if let Some(file) = ctx.extract_packed(packed, raw) {
                 local.push_extracted(file, ctx.include_tests);
             }
         }
@@ -3281,6 +3505,7 @@ fn merge_extract_batches(
     let mut all_go_mappings = Vec::with_capacity(total_go_mappings);
     let mut all_cargo_tomls = Vec::with_capacity(total_cargo_tomls);
 
+    let mut all_js_manifests = mem::take(&mut root_batch.js_manifests);
     extracted.append(&mut root_batch.extracted);
     all_go_modules.append(&mut root_batch.go_modules);
     all_go_mappings.append(&mut root_batch.go_module_mappings);
@@ -3290,6 +3515,7 @@ fn merge_extract_batches(
         all_go_modules.append(&mut batch.go_modules);
         all_go_mappings.append(&mut batch.go_module_mappings);
         all_cargo_tomls.append(&mut batch.cargo_tomls);
+        all_js_manifests.append(&mut batch.js_manifests);
     }
 
     extracted.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
@@ -3306,6 +3532,9 @@ fn merge_extract_batches(
     };
     for (rel_dir, content) in all_cargo_tomls {
         meta.record_cargo_toml(&rel_dir, &content);
+    }
+    for (rel_path, content) in all_js_manifests {
+        meta.record_manifest(&rel_path, &content);
     }
 
     (extracted, meta)
@@ -3334,7 +3563,7 @@ fn extract_serial(
             &dir,
             false,
             ctx.registry,
-            ctx.include_tests,
+            ctx.scan_tests,
             read_buf,
             &mut ignored_bazel,
             out,
@@ -3429,7 +3658,9 @@ fn run_io_worker(
     loop {
         if let Some(pending) = local_files.pop() {
             let active_chunk = chunk.get_or_insert_with(|| pipe.acquire_free());
-            active_chunk.append_file(pending);
+            if let Err(skipped) = active_chunk.append_file(pending) {
+                ctx.skip(skipped);
+            }
             if active_chunk.should_flush()
                 && let Some(full_chunk) = chunk.take()
             {
@@ -3444,7 +3675,7 @@ fn run_io_worker(
                 &dir,
                 false,
                 ctx.registry,
-                ctx.include_tests,
+                ctx.scan_tests,
                 &mut manifest_buf,
                 &mut ignored_bazel,
                 &mut manifests,
@@ -3556,22 +3787,7 @@ fn run_cpu_worker(ctx: OverlappedContext<'_>, pipe: &ChunkPipe) -> ExtractBatch 
             let Some(raw) = chunk.bytes.get(packed.start..packed.end) else {
                 continue;
             };
-            let Ok(source) = str::from_utf8(raw) else {
-                continue;
-            };
-            if is_binary_or_ansi(source) {
-                continue;
-            }
-            let Some(adapter) = ctx.registry.by_id(packed.language_id) else {
-                continue;
-            };
-            if let Ok(file) = ExtractedFile::extract(
-                adapter,
-                packed.rel_path,
-                packed.is_test,
-                source,
-                ctx.extract_meta,
-            ) {
+            if let Some(file) = ctx.extract_packed(packed, raw) {
                 local.extracted.push(file);
             }
         }
@@ -3618,7 +3834,7 @@ fn scan_dir_for_extract(
         } else if file_type.is_dir() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if is_ignored_dir(&name_str, dir, root) {
+            if discover::is_skipped_dir(&path, &name_str) {
                 continue;
             }
             subdirs.push(path);
@@ -3630,11 +3846,12 @@ fn scan_dir_for_extract(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if name_str == "MODULE.bazel" && is_root {
-            if let Some(content) = read_utf8_into(&path, MAX_CODE_FILE_BYTES, read_buf) {
-                *bazel_module_name = parse_bazel_module_name(content);
-            }
-            continue;
+        // Also a Starlark source file (its `use_extension` calls): go on to the adapter match.
+        if name_str == "MODULE.bazel"
+            && is_root
+            && let Some(content) = read_utf8_into(&path, MAX_CODE_FILE_BYTES, read_buf)
+        {
+            *bazel_module_name = parse_bazel_module_name(content);
         }
 
         if name_str == "Cargo.toml" {
@@ -3668,10 +3885,22 @@ fn scan_dir_for_extract(
             continue;
         }
 
-        let Some(adapter) = registry.adapter_for(&path) else {
+        if discover::is_workspace_manifest_name(&name_str) {
+            // A TS/JS module-mapping manifest (`package.json`, `tsconfig.json`, ..).
+            if let Some(content) = read_utf8_into(&path, MAX_CODE_FILE_BYTES, read_buf) {
+                let rel_path = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
+                out.js_manifests.push((rel_path, content.to_owned()));
+            }
+            continue;
+        }
+
+        // Root-relative, as discovery gives it: a directory rule (Go `testdata/`, a `tests/`
+        // directory) must not depend on where the workspace sits.
+        let rel_path_obj = path.strip_prefix(root).unwrap_or(&path);
+        let Some(adapter) = registry.adapter_for(rel_path_obj) else {
             continue;
         };
-        let is_test = adapter.is_test_path(&path);
+        let is_test = adapter.is_test_path(rel_path_obj);
         if is_test && !include_tests {
             continue;
         }
@@ -3686,21 +3915,6 @@ fn scan_dir_for_extract(
     }
 
     Ok(())
-}
-
-/// Returns `true` if a directory name should be skipped during traversal.
-///
-/// A `"target"` directory nested under a `src/` source tree (e.g. Rust `src/target/` for
-/// `mod target;`) is a source module rather than a Cargo/Maven build output directory.
-fn is_ignored_dir(name: &str, parent_dir: &Path, root: &Path) -> bool {
-    if name == "target"
-        && parent_dir
-            .strip_prefix(root)
-            .is_ok_and(|rel| rel.components().any(|comp| comp.as_os_str() == "src"))
-    {
-        return false;
-    }
-    IGNORED_DIRS.contains(&name) || name.starts_with("bazel-")
 }
 
 /// Converts a relative [`Path`] to a slash-normalized [`String`] without extra allocation when
@@ -3755,42 +3969,32 @@ pub(crate) fn read_file_into<'buf>(
     buf.get(..len)
 }
 
-/// Reads `path` into `buf` and captures `(size, mtime_secs, mtime_nanos)` via `fstat(2)` on the
-/// already-open file descriptor so callers avoid a second path-lookup `stat` + file read pass.
+/// Reads `path` into `buf` and captures its stat identity via `fstat(2)` on the already-open
+/// file descriptor, BEFORE reading: a write that races with the read then leaves a timestamp
+/// later than the recorded one, which the next change detection sees.
+///
+/// # Errors
+///
+/// The reason the file cannot be indexed: larger than `max_bytes`, or unreadable.
 pub(crate) fn read_file_with_stamp_into<'buf>(
     path: &Path,
     max_bytes: u64,
     buf: &'buf mut Vec<u8>,
-) -> Option<(&'buf [u8], u64, i64, u32)> {
+) -> Result<(&'buf [u8], FileStat), SkipReason> {
     let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    let mut file = fs::File::open(path).ok()?;
-    let (size, mtime_secs, mtime_nanos) =
-        file.metadata().ok().map_or((0_u64, 0_i64, 0_u32), |meta| {
-            let (secs, nanos) = meta.modified().ok().map_or((0_i64, 0_u32), |modified| {
-                match modified.duration_since(UNIX_EPOCH) {
-                    Ok(dur) => (
-                        i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-                        dur.subsec_nanos(),
-                    ),
-                    Err(err) => {
-                        let dur = err.duration();
-                        (
-                            i64::try_from(dur.as_secs()).map_or(i64::MIN, i64::saturating_neg),
-                            dur.subsec_nanos(),
-                        )
-                    }
-                }
-            });
-            (meta.len(), secs, nanos)
-        });
-    if size > max_bytes {
-        return None;
+    let mut file = fs::File::open(path).map_err(|_err| SkipReason::Unreadable)?;
+    let stat = file
+        .metadata()
+        .map(|meta| FileStat::of(&meta))
+        .map_err(|_err| SkipReason::Unreadable)?;
+    if stat.size > max_bytes {
+        return Err(SkipReason::TooLarge);
     }
     let mut len = 0_usize;
     loop {
         if len == buf.len() {
             if len > max_len {
-                return None;
+                return Err(SkipReason::TooLarge);
             }
             let next_len = buf
                 .len()
@@ -3798,26 +4002,25 @@ pub(crate) fn read_file_with_stamp_into<'buf>(
                 .max(READ_BUF_INITIAL_BYTES)
                 .min(max_len.saturating_add(1));
             if next_len <= buf.len() {
-                return None;
+                return Err(SkipReason::TooLarge);
             }
             buf.resize(next_len, 0_u8);
         }
-        let dst = buf.get_mut(len..)?;
+        let dst = buf.get_mut(len..).ok_or(SkipReason::Unreadable)?;
         match file.read(dst) {
             Ok(0) => break,
             Ok(n) => {
                 len = len.saturating_add(n);
                 if len > max_len {
-                    return None;
+                    return Err(SkipReason::TooLarge);
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return Err(SkipReason::Unreadable),
         }
     }
-    let bytes = buf.get(..len)?;
-    let actual_size = u64::try_from(len).unwrap_or(size);
-    Some((bytes, actual_size, mtime_secs, mtime_nanos))
+    let bytes = buf.get(..len).ok_or(SkipReason::Unreadable)?;
+    Ok((bytes, stat))
 }
 
 /// Reads `path` as UTF-8 into the reusable `buf` without per-file heap allocation.
@@ -3826,7 +4029,20 @@ fn read_utf8_into<'buf>(path: &Path, max_bytes: u64, buf: &'buf mut Vec<u8>) -> 
     str::from_utf8(bytes).ok()
 }
 
-/// Maximum source file size (8 MiB) read for AST extraction.
+/// The text of a source file's `bytes`: UTF-8 as it is, anything else with each invalid
+/// sequence replaced by U+FFFD. Every path that turns file content into source text goes
+/// through this (disk and `git` revisions, cached and not), so the same bytes always parse to
+/// the same thing. Line numbers are those of the file; in a file that is not UTF-8, bytes
+/// outside ASCII (in practice comments and string literals in a legacy encoding) are not
+/// preserved.
+pub(crate) fn decode_source(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
+}
+
+/// Maximum source file size (8 MiB) read for AST extraction. A larger file is listed in the
+/// report's `skipped_files` as "too large" rather than indexed: extraction time is not linear
+/// in file size for every adapter (a generated 26 MB Python file of 560 000 functions did not
+/// finish in three minutes), so the cap stays until that is.
 const MAX_CODE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Leading bytes inspected to reject binary or ANSI-escape-corrupted files before parsing.
@@ -3848,34 +4064,44 @@ fn extract_pending(
     ctx: OverlappedContext<'_>,
     read_buf: &mut Vec<u8>,
 ) -> Option<ExtractedFile> {
-    let source = read_utf8_into(&file.abs_path, MAX_CODE_FILE_BYTES, read_buf)?;
-    if is_binary_or_ansi(source) {
-        return None;
-    }
-    let adapter = ctx.registry.by_id(file.language_id)?;
-    ExtractedFile::extract(
-        adapter,
-        file.rel_path,
-        file.is_test,
-        source,
+    let raw = match read_file_with_stamp_into(&file.abs_path, MAX_CODE_FILE_BYTES, read_buf) {
+        Ok((raw, _stat)) => raw,
+        Err(reason) => {
+            ctx.skip(discover::SkippedSource {
+                rel_path: file.rel_path,
+                reason: reason.as_str(),
+            });
+            return None;
+        }
+    };
+    match extract_source_bytes(
+        ctx.registry,
         ctx.extract_meta,
-    )
-    .ok()
+        file.rel_path,
+        file.language_id,
+        file.is_test,
+        raw,
+    ) {
+        Ok(extracted) => Some(extracted),
+        Err(skipped) => {
+            ctx.skip(skipped);
+            None
+        }
+    }
 }
 
-/// Applies `--boundaries` filtering to external hits before DAG condensation.
+/// Applies `--boundaries` filtering to external hits, and to the opaque chain steps that start
+/// at an external head of the same kind, before DAG condensation.
 fn filter_boundaries(resolution: &mut calls::ResolutionOutput, mode: BoundaryMode) {
-    match mode {
-        BoundaryMode::All => {}
-        BoundaryMode::ThirdParty => {
-            resolution
-                .externals
-                .retain(|hit| hit.kind == ExternalKind::Dependency);
-        }
-        BoundaryMode::None => {
-            resolution.externals.clear();
-        }
+    if mode == BoundaryMode::All {
+        return;
     }
+    resolution
+        .externals
+        .retain(|hit| mmap_cache::keep_ext_kind(hit.kind, mode));
+    resolution
+        .opaque
+        .retain(|chain| mmap_cache::keep_ext_kind(chain.kind, mode));
 }
 
 #[cfg(test)]
@@ -3990,6 +4216,10 @@ mod tests {
         }
         fs::write(base.join("beta/c_test.stub"), "fn t() {}")?;
         fs::write(base.join("beta/binary.stub"), b"abc\0def")?;
+        fs::write(
+            base.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )?;
         fs::write(base.join("target/debug/ignored.stub"), "ignored")?;
         fs::write(base.join("bazel-out/bin/ignored.stub"), "ignored")?;
 

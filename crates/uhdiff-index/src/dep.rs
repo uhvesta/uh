@@ -2238,6 +2238,9 @@ pub fn diff_workspace_dep_keys(
             || old_c.is_property != new_c.is_property
             || old_c.is_static != new_c.is_static
             || old_c.consumes_self != new_c.consumes_self
+            || old_c.owner_is_ref != new_c.owner_is_ref
+            || old_c.is_c_exported != new_c.is_c_exported
+            || old_c.c_abi_export != new_c.c_abi_export
             || old_c.visibility != new_c.visibility
             || old_c.is_variadic != new_c.is_variadic
             || old_c.optional_params != new_c.optional_params

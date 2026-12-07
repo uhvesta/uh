@@ -67,6 +67,18 @@ const KNOWN_ARCH: &[&str] = &[
     "wasm",
 ];
 
+/// The build tag that, by convention, no build sets: `//go:build ignore` keeps a file (a
+/// `go generate` helper, a scratch program run alone with `go run`) out of its package.
+const IGNORE_TAG: &str = "ignore";
+
+/// Whether the file's build constraint fails on every operating system whatever the other
+/// tags are (`//go:build ignore`, `// +build ignore`): the go tool never builds it into its
+/// package.
+pub(crate) fn never_builds(source: &str) -> bool {
+    constraint_expr(source)
+        .is_some_and(|expr| KNOWN_OS.iter().all(|os| expr.eval(os) == Some(false)))
+}
+
 /// Returns the operating systems `rel_path` builds for, or an empty list when it builds for
 /// every one (or its constraints cannot be satisfied at all).
 pub(crate) fn os_tags(rel_path: &str, source: &str) -> Vec<String> {
@@ -137,7 +149,9 @@ impl Expr {
     fn eval(&self, os: &str) -> Option<bool> {
         match self {
             Self::Tag(tag) => {
-                if tag == "unix" {
+                if tag == IGNORE_TAG {
+                    Some(false)
+                } else if tag == "unix" {
                     Some(UNIX_OS.contains(&os))
                 } else if KNOWN_OS.contains(&tag.as_str()) {
                     Some(tag_holds(tag, os))

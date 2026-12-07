@@ -4,6 +4,9 @@
 extern crate alloc;
 
 pub mod cli;
+pub(crate) mod compare;
+#[cfg(test)]
+mod compare_tests;
 pub mod config;
 pub(crate) mod fn_refs;
 pub(crate) mod forge;

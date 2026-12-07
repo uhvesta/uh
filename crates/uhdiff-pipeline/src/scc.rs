@@ -5,13 +5,15 @@ use core::num::NonZeroUsize;
 use std::panic;
 use std::thread;
 
-use uhdiff_hir::edge::{DispatchKind, PossibleReason, UnresolvedCall};
+use uhdiff_hir::edge::{DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall};
 use uhdiff_hir::fx::{FxBuildHasher, FxHashMap as HashMap};
 use uhdiff_hir::ids::FileId;
+use uhdiff_hir::parse::discover::SkippedSource;
 use uhdiff_index::{IndexedCallable, Workspace};
 use uhdiff_report::{
-    BorrowedDag, BorrowedDagEdge, BorrowedDagNode, BorrowedExternalBoundary, BorrowedLines,
-    BorrowedMembers, Dag, DagEdge, DagNode, DagNodeKind, DagStats, ExternalBoundary,
+    BorrowedDag, BorrowedDagEdge, BorrowedDagMember, BorrowedDagNode, BorrowedExternalBoundary,
+    BorrowedLines, BorrowedMembers, Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats,
+    ExternalBoundary,
 };
 use uhdiff_resolve::calls::{ExternalHit, ResolutionOutput, ResolvedEdge};
 use uhdiff_resolve::csr::{CsrBuilder, CsrGraph, compute_topo_layers};
@@ -21,7 +23,9 @@ const PARALLEL_SCC_THRESHOLD: usize = 4096;
 
 /// Condenses `resolution` over `index` into an acyclic, topologically layered [`Dag`].
 #[must_use]
-pub fn condense_to_dag(index: &Workspace, resolution: ResolutionOutput) -> Dag {
+pub fn condense_to_dag(index: &Workspace, mut resolution: ResolutionOutput) -> Dag {
+    canonicalize_boundary_metadata(&mut resolution.externals);
+    relabel_calls_into_skipped_files(index, &mut resolution);
     let (components, callable_to_scc) = recursion_components(index, &resolution.edges);
     let num_sccs = components.num_sccs();
 
@@ -49,8 +53,11 @@ pub fn condense_to_dag(index: &Workspace, resolution: ResolutionOutput) -> Dag {
 
     let mut unresolved_internal = resolution.unresolved;
     sort_unresolved(&mut unresolved_internal);
+    let mut opaque_external_chains = resolution.opaque;
+    condense_opaque_chains(&mut opaque_external_chains);
 
-    let stats = build_dag_stats(index, edges.len(), unresolved_internal.len());
+    let stats = build_dag_stats(index, edges.len(), unresolved_internal.len())
+        .with_opaque_chains(&opaque_external_chains);
 
     Dag {
         nodes,
@@ -58,9 +65,83 @@ pub fn condense_to_dag(index: &Workspace, resolution: ResolutionOutput) -> Dag {
         external_boundaries,
         intra_scc_edges,
         unresolved_internal,
+        opaque_external_chains,
+        skipped_files: index.meta.skipped_files.clone(),
         stats,
         companion_types_dag: None,
     }
+}
+
+/// Merges the per-call-site entries of [`ResolutionOutput::opaque`] into one entry per chain,
+/// sorted by `(file, line, expression, head)`.
+///
+/// The steps of one chain are written on one line, start at one head, and each is written as a
+/// prefix of the next (`a.b().c()` then `a.b().c().d()`; the call a step makes drops its
+/// arguments, so `x.On("f").Return()` is a step of `x.On("f").Return(p).Once()`). A chain
+/// keeps its longest expression and the number of its steps. Entries that are chains already
+/// merge the same way, so the function is idempotent.
+pub(crate) fn condense_opaque_chains(entries: &mut Vec<OpaqueChain>) {
+    if entries.len() <= 1 {
+        return;
+    }
+    // Shortest expression first within one `(file, line, head)` run: a chain's root precedes
+    // its steps.
+    entries.sort_unstable_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.head.cmp(&right.head))
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.expression.len().cmp(&right.expression.len()))
+            .then_with(|| left.expression.cmp(&right.expression))
+    });
+    let mut chains: Vec<(String, OpaqueChain)> = Vec::with_capacity(entries.len());
+    let mut run_start = 0_usize;
+    for entry in entries.drain(..) {
+        let same_run = chains.get(run_start).is_some_and(|(_, first)| {
+            first.file == entry.file
+                && first.line == entry.line
+                && first.head == entry.head
+                && first.kind == entry.kind
+        });
+        if !same_run {
+            run_start = chains.len();
+        }
+        let joined = chains
+            .get_mut(run_start..)
+            .into_iter()
+            .flatten()
+            .find(|(stem, _)| continues_chain(stem, &entry.expression));
+        if let Some((_, chain)) = joined {
+            chain.calls = chain.calls.saturating_add(entry.calls);
+            if entry.expression.len() >= chain.expression.len() {
+                chain.expression = entry.expression;
+            }
+        } else {
+            let stem = entry
+                .expression
+                .strip_suffix("()")
+                .unwrap_or(&entry.expression)
+                .to_owned();
+            chains.push((stem, entry));
+        }
+    }
+    entries.extend(chains.into_iter().map(|(_, chain)| chain));
+    entries.sort_unstable_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.expression.cmp(&right.expression))
+            .then_with(|| left.head.cmp(&right.head))
+    });
+}
+
+/// Whether `expression` is the chain root written `stem()` itself or a later step of it
+/// (`stem(..).next()`).
+fn continues_chain(stem: &str, expression: &str) -> bool {
+    expression
+        .strip_prefix(stem)
+        .is_some_and(|rest| rest.starts_with('('))
 }
 
 /// Condenses `resolution` over `index` into a zero-copy [`BorrowedDag`] and passes it to `visit`,
@@ -79,6 +160,8 @@ pub fn with_condensed_dag<R, F>(
 where
     F: FnOnce(&BorrowedDag<'_>) -> R,
 {
+    canonicalize_boundary_metadata(&mut resolution.externals);
+    relabel_calls_into_skipped_files(index, &mut resolution);
     let parallel = index.callables.len() >= PARALLEL_SCC_THRESHOLD
         && thread::available_parallelism().map_or(1, NonZeroUsize::get) > 1;
 
@@ -88,9 +171,11 @@ where
         let edges_slice = resolution.edges.as_slice();
         let externals_slice = resolution.externals.as_slice();
         let unresolved_slice = resolution.unresolved.as_mut_slice();
+        let opaque = &mut resolution.opaque;
         thread::scope(|scope| {
             let side_handle = scope.spawn(move || {
                 sort_unresolved(unresolved_slice);
+                condense_opaque_chains(opaque);
                 dedup_externals(externals_slice)
             });
             let rec = recursion_components(index, edges_slice);
@@ -101,6 +186,7 @@ where
         })
     } else {
         sort_unresolved(&mut resolution.unresolved);
+        condense_opaque_chains(&mut resolution.opaque);
         let rec = recursion_components(index, &resolution.edges);
         let ext = dedup_externals(&resolution.externals);
         (rec, ext)
@@ -199,11 +285,15 @@ where
         };
 
         let stats = DagStats {
-            files_indexed: index.files.len(),
+            files_indexed: count_indexed_files(index),
             callables: callable_count,
             edges: edges.len(),
             unresolved: resolution.unresolved.len(),
-        };
+            opaque_external: 0,
+            untyped_stdlib: 0,
+            skipped_files: index.meta.skipped_files.len(),
+        }
+        .with_opaque_chains(&resolution.opaque);
 
         let dag = BorrowedDag {
             nodes,
@@ -211,6 +301,8 @@ where
             external_boundaries,
             intra_scc_edges,
             unresolved_internal: resolution.unresolved.as_slice(),
+            opaque_external_chains: resolution.opaque.as_slice(),
+            skipped_files: index.meta.skipped_files.as_slice(),
             stats,
             companion_types_dag,
         };
@@ -218,6 +310,147 @@ where
     };
 
     (result, resolution)
+}
+
+/// Gives every call into one external boundary the same `origin` and `kind`, so the boundary
+/// the report lists does not depend on which call the resolver happened to visit first (which
+/// follows file names).
+///
+/// The resolver names a boundary's origin from what is written at the call site: the package
+/// for `time.Now()`, the package and type for a method reached through a typed value
+/// (`t.UTC()` on a `time.Time`). An `origin` is "the package or library", so of the origins
+/// the calls into one boundary report, the shortest is the boundary's (ties: the smallest
+/// string); `kind` follows the same call.
+fn canonicalize_boundary_metadata(externals: &mut [ExternalHit]) {
+    /// Order of preference among the calls into one boundary.
+    const fn rank(hit: &ExternalHit) -> (usize, &str, u8) {
+        let kind = match hit.kind {
+            ExternalKind::Stdlib => 0_u8,
+            ExternalKind::Dependency => 1_u8,
+            ExternalKind::Interface => 2_u8,
+            ExternalKind::Generated => 3_u8,
+        };
+        (hit.origin.len(), hit.origin.as_str(), kind)
+    }
+
+    if externals.len() < 2 {
+        return;
+    }
+    let mut best: HashMap<&str, usize> =
+        HashMap::with_capacity_and_hasher(externals.len() >> 2_u32, FxBuildHasher::default());
+    let mut mixed = false;
+    for (idx, hit) in externals.iter().enumerate() {
+        let slot = best.entry(hit.id.as_str()).or_insert(idx);
+        if let Some(current) = externals.get(*slot)
+            && (current.origin != hit.origin || current.kind != hit.kind)
+        {
+            mixed = true;
+            if rank(hit) < rank(current) {
+                *slot = idx;
+            }
+        }
+    }
+    if !mixed {
+        return;
+    }
+    let fixes: Vec<(usize, String, ExternalKind)> = externals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, hit)| {
+            let chosen = externals.get(*best.get(hit.id.as_str())?)?;
+            (chosen.origin != hit.origin || chosen.kind != hit.kind)
+                .then(|| (idx, chosen.origin.clone(), chosen.kind))
+        })
+        .collect();
+    drop(best);
+    for (idx, origin, kind) in fixes {
+        if let Some(hit) = externals.get_mut(idx) {
+            hit.origin = origin;
+            hit.kind = kind;
+        }
+    }
+}
+
+/// Moves every third-party boundary call whose target names a skipped workspace file from
+/// `resolution.externals` to `resolution.unresolved`.
+///
+/// A file the graph skips ([`WorkspaceMeta::skipped_files`]) is not in the index, so the
+/// resolver finds the modules it defines nowhere in the workspace and takes calls into them
+/// for calls into a dependency. They are not: the callee is workspace code the graph cannot
+/// see. The call is reported as unresolved, with a reason naming the file, and never as an
+/// `ext::` boundary.
+///
+/// The target names a skipped file when it begins with the tail of the file's path, without
+/// its extension, or of its directory (`gen.big.g0` and `gen/big.py`; `p.L.f` and
+/// `src/main/java/p/L.java`; Go's `big.G0` and `g/big/big.go`): the way an import path names a
+/// module or package file under some source root. With no skipped file this does nothing.
+///
+/// [`WorkspaceMeta::skipped_files`]: uhdiff_hir::parse::discover::WorkspaceMeta::skipped_files
+fn relabel_calls_into_skipped_files(index: &Workspace, resolution: &mut ResolutionOutput) {
+    let skipped_files = &index.meta.skipped_files;
+    if skipped_files.is_empty() || resolution.externals.is_empty() {
+        return;
+    }
+    let stems: Vec<(Vec<&str>, &SkippedSource)> = skipped_files
+        .iter()
+        .map(|skipped| {
+            let without_ext = skipped
+                .rel_path
+                .rsplit_once('.')
+                .filter(|(_, ext)| !ext.contains('/'))
+                .map_or(skipped.rel_path.as_str(), |(stem, _)| stem);
+            (without_ext.split('/').collect(), skipped)
+        })
+        .collect();
+    let mut moved = Vec::new();
+    resolution.externals.retain(|hit| {
+        if hit.kind != ExternalKind::Dependency {
+            return true;
+        }
+        let tokens: Vec<&str> = hit
+            .target
+            .split(['.', '/', ':'])
+            .filter(|token| !token.is_empty())
+            .collect();
+        let Some(skipped) = stems
+            .iter()
+            .find(|(stem, _)| target_begins_with_path_tail(&tokens, stem))
+            .map(|(_, skipped)| *skipped)
+        else {
+            return true;
+        };
+        let file = usize::try_from(hit.from.0)
+            .ok()
+            .and_then(|at| index.callables.get(at))
+            .and_then(|callable| index.files.get(usize::try_from(callable.file_id.0).ok()?))
+            .map_or_else(String::new, |file| file.rel_path.clone());
+        moved.push(UnresolvedCall {
+            file,
+            line: hit.line,
+            expression: format!("{}()", hit.target),
+            reason: format!(
+                "target file skipped ({}): {}",
+                skipped.reason, skipped.rel_path
+            ),
+        });
+        false
+    });
+    resolution.unresolved.append(&mut moved);
+}
+
+/// Whether `tokens` (a call target split at its separators) begins with a tail of `stem` (a
+/// file path without extension, split at `/`) or of the stem's directory, leaving at least the
+/// called name itself.
+fn target_begins_with_path_tail(tokens: &[&str], stem: &[&str]) -> bool {
+    let begins_with_tail_of = |path: &[&str]| {
+        (0..path.len()).any(|skip| {
+            path.get(skip..).is_some_and(|tail| {
+                tail.len() < tokens.len() && tokens.get(..tail.len()) == Some(tail)
+            })
+        })
+    };
+    let dir = stem.get(..stem.len().saturating_sub(1)).unwrap_or(&[]);
+    begins_with_tail_of(stem) || begins_with_tail_of(dir)
 }
 
 /// Sorts unresolved call sites deterministically by `(file, line, expression)`.
@@ -303,13 +536,26 @@ fn count_dag_callables(index: &Workspace) -> usize {
         .count()
 }
 
+/// Counts the files whose declarations are in the graph: all of them, or all but the test
+/// files under `--exclude-tests` (which the index knows but leaves out).
+fn count_indexed_files(index: &Workspace) -> usize {
+    if index.meta.tests_excluded {
+        index.files.iter().filter(|file| !file.is_test).count()
+    } else {
+        index.files.len()
+    }
+}
+
 /// Computes [`DagStats`] for a condensed call DAG.
 fn build_dag_stats(index: &Workspace, edges: usize, unresolved: usize) -> DagStats {
     DagStats {
-        files_indexed: index.files.len(),
+        files_indexed: count_indexed_files(index),
         callables: count_dag_callables(index),
         edges,
         unresolved,
+        opaque_external: 0,
+        untyped_stdlib: 0,
+        skipped_files: index.meta.skipped_files.len(),
     }
 }
 
@@ -689,6 +935,40 @@ impl<'idx> TypeDisplayTable<'idx> {
     }
 }
 
+/// The member a multi-member recursive group is named and located by: its declaration member
+/// with the smallest qualified name when it has one (a group holding an interface or abstract
+/// method is entered through that declaration, so callers of the declaration read as calls to
+/// it), otherwise its member with the smallest qualified name. Depends only on the members'
+/// names and kinds, never on file order.
+fn group_representative<'idx>(
+    index: &'idx Workspace,
+    members: &[u32],
+) -> Option<&'idx IndexedCallable> {
+    members
+        .iter()
+        .filter_map(|&cid| index.callables.get(u32_to_usize(cid)))
+        .min_by(|left, right| {
+            right
+                .is_declaration
+                .cmp(&left.is_declaration)
+                .then_with(|| left.qualified_name.cmp(&right.qualified_name))
+        })
+}
+
+/// Whether `callable` is a synthetic initializer (module, package or class initialization code).
+const fn is_initializer_callable(callable: &IndexedCallable) -> bool {
+    callable.is_initializer
+}
+
+/// A group member's node kind: [`DagNodeKind::Declaration`] for a bodyless declaration.
+const fn member_kind(callable: &IndexedCallable) -> DagNodeKind {
+    if callable.is_declaration {
+        DagNodeKind::Declaration
+    } else {
+        DagNodeKind::Callable
+    }
+}
+
 /// Computes each SCC's stable string ID without allocating `DagNode`s, borrowing directly from
 /// `index` for single-member SCCs.
 fn build_scc_ids<'idx>(index: &'idx Workspace, components: &SccComponents) -> Vec<Cow<'idx, str>> {
@@ -705,16 +985,8 @@ fn build_scc_ids<'idx>(index: &'idx Workspace, components: &SccComponents) -> Ve
             scc_ids.push(Cow::Borrowed(qname_str));
             continue;
         }
-        let lead = members
-            .iter()
-            .filter_map(|&cid| {
-                index
-                    .callables
-                    .get(u32_to_usize(cid))
-                    .map(|callable| callable.qualified_name.as_str())
-            })
-            .min()
-            .unwrap_or("");
+        let lead = group_representative(index, members)
+            .map_or("", |callable| callable.qualified_name.as_str());
         let mut scc_id = String::with_capacity(5_usize.saturating_add(lead.len()));
         scc_id.push_str("scc::");
         scc_id.push_str(lead);
@@ -826,46 +1098,76 @@ fn build_dag_nodes(
                 is_test,
                 changed: false,
                 members: member_names,
+                is_initializer: first_callable.is_some_and(is_initializer_callable),
+                member_spans: Vec::new(),
             });
             continue;
         }
 
-        let mut member_names: Vec<String> = Vec::with_capacity(members.len());
-        let mut is_test = false;
-        for &cid in members {
-            if let Some(callable) = index.callables.get(u32_to_usize(cid)) {
-                member_names.push(callable.qualified_name.clone());
-                is_test |= callable.is_test;
-            }
-        }
-        member_names.sort();
-
-        let file = first_callable
-            .and_then(|callable| index.files.get(callable.file_id.idx()))
-            .map_or_else(String::new, |indexed| indexed.rel_path.clone());
-        let start_line = first_callable.map_or(0, |callable| callable.span.start_line);
-        let end_line = first_callable.map_or(0, |callable| callable.span.end_line);
         let topo_layer = layers.get(comp_idx).copied().unwrap_or(0);
         let scc_id = scc_ids
             .get(comp_idx)
             .map_or_else(String::new, |id| id.as_ref().to_owned());
-
-        nodes.push(DagNode {
-            id: scc_id.clone(),
-            kind: DagNodeKind::RecursiveGroup,
-            name: format!("recursive({})", members.len()),
-            qualified_name: scc_id,
-            file,
-            start_line,
-            end_line,
-            topo_layer,
-            is_test,
-            changed: false,
-            members: member_names,
-        });
+        nodes.push(recursive_group_node(index, members, scc_id, topo_layer));
     }
 
     nodes
+}
+
+/// The [`DagNode`] of a recursive group of several callables (`members`, callable indices):
+/// each member with its own file and lines in `member_spans` (sorted by id), the group located
+/// at its representative (see [`group_representative`]) and test code only when every member
+/// is: a cycle that a test fake joins (an rpc, its production handlers and a fake handler)
+/// still holds production code.
+fn recursive_group_node(
+    index: &Workspace,
+    members: &[u32],
+    scc_id: String,
+    topo_layer: u32,
+) -> DagNode {
+    let mut member_spans: Vec<DagMember> = Vec::with_capacity(members.len());
+    let mut all_members_test = !members.is_empty();
+    for &cid in members {
+        if let Some(callable) = index.callables.get(u32_to_usize(cid)) {
+            member_spans.push(DagMember {
+                id: callable.qualified_name.clone(),
+                kind: member_kind(callable),
+                file: index
+                    .files
+                    .get(callable.file_id.idx())
+                    .map_or_else(String::new, |indexed| indexed.rel_path.clone()),
+                start_line: callable.span.start_line,
+                end_line: callable.span.end_line,
+                is_initializer: is_initializer_callable(callable),
+            });
+            all_members_test &= callable.is_test;
+        }
+    }
+    member_spans.sort_by(|left, right| left.id.cmp(&right.id));
+    let member_names: Vec<String> = member_spans
+        .iter()
+        .map(|member| member.id.clone())
+        .collect();
+
+    let representative = group_representative(index, members);
+    let file = representative
+        .and_then(|callable| index.files.get(callable.file_id.idx()))
+        .map_or_else(String::new, |indexed| indexed.rel_path.clone());
+    DagNode {
+        id: scc_id.clone(),
+        kind: DagNodeKind::RecursiveGroup,
+        name: format!("recursive({})", members.len()),
+        qualified_name: scc_id,
+        file,
+        start_line: representative.map_or(0, |callable| callable.span.start_line),
+        end_line: representative.map_or(0, |callable| callable.span.end_line),
+        topo_layer,
+        is_test: all_members_test,
+        changed: false,
+        members: member_names,
+        is_initializer: false,
+        member_spans,
+    }
 }
 
 /// Builds zero-copy [`BorrowedDagNode`] entries for a contiguous slice of `scc_order`,
@@ -942,44 +1244,69 @@ fn build_borrowed_dag_nodes_chunk<'names>(
                 is_test,
                 changed: false,
                 members: member_names,
+                is_initializer: first_callable.is_some_and(is_initializer_callable),
+                member_spans: Vec::new(),
             });
             continue;
         }
 
-        let mut member_names: Vec<&'names str> = Vec::with_capacity(members.len());
-        let mut is_test = false;
-        for &cid in members {
-            if let Some(callable) = index.callables.get(u32_to_usize(cid)) {
-                member_names.push(callable.qualified_name.as_str());
-                is_test |= callable.is_test;
-            }
-        }
-        member_names.sort_unstable();
-
-        let file = first_callable
-            .and_then(|callable| index.files.get(callable.file_id.idx()))
-            .map_or("", |indexed| indexed.rel_path.as_str());
-        let start_line = first_callable.map_or(0, |callable| callable.span.start_line);
-        let end_line = first_callable.map_or(0, |callable| callable.span.end_line);
         let topo_layer = layers.get(comp_idx).copied().unwrap_or(0);
         let scc_id = scc_ids.get(comp_idx).map_or("", Cow::as_ref);
-
-        nodes.push(BorrowedDagNode {
-            id: scc_id,
-            kind: DagNodeKind::RecursiveGroup,
-            name: Cow::Owned(format!("recursive({})", members.len())),
-            qualified_name: Cow::Borrowed(scc_id),
-            file,
-            start_line,
-            end_line,
-            topo_layer,
-            is_test,
-            changed: false,
-            members: BorrowedMembers::Many(member_names),
-        });
+        nodes.push(borrowed_recursive_group_node(
+            index, members, scc_id, topo_layer,
+        ));
     }
 
     nodes
+}
+
+/// [`recursive_group_node`] as a zero-copy [`BorrowedDagNode`] borrowing from `index`.
+fn borrowed_recursive_group_node<'names>(
+    index: &'names Workspace,
+    members: &[u32],
+    scc_id: &'names str,
+    topo_layer: u32,
+) -> BorrowedDagNode<'names> {
+    let mut member_spans: Vec<BorrowedDagMember<'names>> = Vec::with_capacity(members.len());
+    let mut all_members_test = !members.is_empty();
+    for &cid in members {
+        if let Some(callable) = index.callables.get(u32_to_usize(cid)) {
+            member_spans.push(BorrowedDagMember {
+                id: callable.qualified_name.as_str(),
+                kind: member_kind(callable),
+                file: index
+                    .files
+                    .get(callable.file_id.idx())
+                    .map_or("", |indexed| indexed.rel_path.as_str()),
+                start_line: callable.span.start_line,
+                end_line: callable.span.end_line,
+                is_initializer: is_initializer_callable(callable),
+            });
+            all_members_test &= callable.is_test;
+        }
+    }
+    member_spans.sort_unstable_by(|left, right| left.id.cmp(right.id));
+    let member_names: Vec<&'names str> = member_spans.iter().map(|member| member.id).collect();
+
+    let representative = group_representative(index, members);
+    let file = representative
+        .and_then(|callable| index.files.get(callable.file_id.idx()))
+        .map_or("", |indexed| indexed.rel_path.as_str());
+    BorrowedDagNode {
+        id: scc_id,
+        kind: DagNodeKind::RecursiveGroup,
+        name: Cow::Owned(format!("recursive({})", members.len())),
+        qualified_name: Cow::Borrowed(scc_id),
+        file,
+        start_line: representative.map_or(0, |callable| callable.span.start_line),
+        end_line: representative.map_or(0, |callable| callable.span.end_line),
+        topo_layer,
+        is_test: all_members_test,
+        changed: false,
+        members: BorrowedMembers::Many(member_names),
+        is_initializer: false,
+        member_spans,
+    }
 }
 
 /// Builds zero-copy [`BorrowedDagNode`] entries directly in sorted `DagNode::id` order.
@@ -1939,7 +2266,7 @@ fn scatter_dag_edges(
                     line: hit.line,
                     from_member: member_of(from_scc, hit.from.idx()),
                     to_member: 0,
-                    dispatch: DispatchKind::Direct,
+                    dispatch: hit.dispatch,
                     possible: hit.possible,
                 };
             }
@@ -2653,6 +2980,78 @@ fn topo_order_filtered(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uhdiff_hir::edge::ExternalKind;
+    use uhdiff_hir::ids::CallableId;
+
+    /// One opaque call site, as the resolver records it.
+    fn opaque_step(file: &str, line: u32, expression: &str, head: &str) -> OpaqueChain {
+        OpaqueChain {
+            file: file.to_owned(),
+            line,
+            expression: expression.to_owned(),
+            head: head.to_owned(),
+            kind: ExternalKind::Dependency,
+            calls: 1,
+        }
+    }
+
+    #[test]
+    fn opaque_call_sites_condense_into_one_entry_per_chain() {
+        let mut steps = vec![
+            // Java-style links (arguments dropped), given out of order.
+            opaque_step(
+                "T.java",
+                9,
+                "mvc.perform().andExpect().andExpect()",
+                "ext::m.perform",
+            ),
+            opaque_step("T.java", 9, "mvc.perform().andExpect()", "ext::m.perform"),
+            // Go-style links: an earlier link is written with its arguments in a later one.
+            opaque_step("a.go", 4, "r.On(\"Find\", p).Return(p).Once()", "ext::t.On"),
+            opaque_step("a.go", 4, "r.On(\"Find\", p).Return()", "ext::t.On"),
+            // A second chain on the same line, and the same expression on another line.
+            opaque_step("a.go", 4, "s.Get().Do()", "ext::t.Get"),
+            opaque_step("a.go", 7, "r.On(\"Find\", p).Return()", "ext::t.On"),
+            // A sibling call on the same root is no step of the other.
+            opaque_step("b.py", 2, "made.go()", "ext::t.make"),
+            opaque_step("b.py", 2, "made.gone()", "ext::t.make"),
+        ];
+        let mut expected = [
+            ("T.java", 9, "mvc.perform().andExpect().andExpect()", 2_u32),
+            ("a.go", 4, "r.On(\"Find\", p).Return(p).Once()", 2),
+            ("a.go", 4, "s.Get().Do()", 1),
+            ("a.go", 7, "r.On(\"Find\", p).Return()", 1),
+            ("b.py", 2, "made.go()", 1),
+            ("b.py", 2, "made.gone()", 1),
+        ];
+        expected.sort_unstable();
+        condense_opaque_chains(&mut steps);
+        let shape = |chains: &[OpaqueChain]| -> Vec<(String, u32, String, u32)> {
+            chains
+                .iter()
+                .map(|chain| {
+                    (
+                        chain.file.clone(),
+                        chain.line,
+                        chain.expression.clone(),
+                        chain.calls,
+                    )
+                })
+                .collect()
+        };
+        let want: Vec<(String, u32, String, u32)> = expected
+            .iter()
+            .map(|&(file, line, expression, calls)| {
+                (file.to_owned(), line, expression.to_owned(), calls)
+            })
+            .collect();
+        assert_eq!(shape(&steps), want);
+        // Condensing chains again changes nothing, and input order does not matter.
+        let mut again = steps.clone();
+        again.reverse();
+        condense_opaque_chains(&mut again);
+        assert_eq!(again, steps);
+    }
 
     #[test]
     fn bucket_emit_dag_edges_sorts_merges_and_preserves_first_reason() {
@@ -2742,5 +3141,103 @@ mod tests {
             borrowed_emitted,
             BorrowedDag::from_owned(&expected_from_owned).edges
         );
+    }
+
+    /// One call into an external boundary, as the resolver records it.
+    fn hit(from: u32, target: &str, origin: &str, kind: ExternalKind) -> ExternalHit {
+        ExternalHit {
+            from: CallableId(from),
+            id: format!("ext::{target}"),
+            kind,
+            origin: origin.to_owned(),
+            target: target.to_owned(),
+            line: 1,
+            dispatch: DispatchKind::Direct,
+            possible: None,
+        }
+    }
+
+    /// PIPE3-R1: the origin and kind of a boundary do not depend on the order of the calls
+    /// into it: the shortest origin any of them reports is the boundary's.
+    #[test]
+    fn a_boundary_has_one_origin_whatever_the_order_of_the_calls_into_it() {
+        let calls = [
+            hit(0, "time.Time.UTC", "time.Time", ExternalKind::Stdlib),
+            hit(1, "time.Time.UTC", "time", ExternalKind::Stdlib),
+            hit(2, "time.Unix", "time", ExternalKind::Stdlib),
+            hit(
+                3,
+                "bytes.Buffer.String",
+                "bytes.Buffer",
+                ExternalKind::Stdlib,
+            ),
+            hit(4, "lib.run", "lib", ExternalKind::Dependency),
+            hit(5, "lib.run", "lib", ExternalKind::Stdlib),
+        ];
+        let origins = |order: &[usize]| {
+            let mut hits: Vec<ExternalHit> = order.iter().map(|&at| calls[at].clone()).collect();
+            canonicalize_boundary_metadata(&mut hits);
+            let mut seen: Vec<(String, String, ExternalKind)> = hits
+                .into_iter()
+                .map(|found| (found.id, found.origin, found.kind))
+                .collect();
+            seen.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+            seen.dedup();
+            seen
+        };
+        let forward = origins(&[0, 1, 2, 3, 4, 5]);
+        assert_eq!(forward, origins(&[5, 4, 3, 2, 1, 0]));
+        assert_eq!(forward, origins(&[1, 0, 5, 2, 4, 3]));
+        assert_eq!(
+            forward,
+            vec![
+                // Reported one way only: kept as reported.
+                (
+                    "ext::bytes.Buffer.String".to_owned(),
+                    "bytes.Buffer".to_owned(),
+                    ExternalKind::Stdlib
+                ),
+                (
+                    "ext::lib.run".to_owned(),
+                    "lib".to_owned(),
+                    ExternalKind::Stdlib
+                ),
+                (
+                    "ext::time.Time.UTC".to_owned(),
+                    "time".to_owned(),
+                    ExternalKind::Stdlib
+                ),
+                (
+                    "ext::time.Unix".to_owned(),
+                    "time".to_owned(),
+                    ExternalKind::Stdlib
+                ),
+            ]
+        );
+    }
+
+    /// PIPE3-3: a call target names a skipped file when it begins with the tail of the file's
+    /// path or of its directory, and names more than that tail.
+    #[test]
+    fn a_target_names_a_skipped_file_by_the_tail_of_its_path() {
+        let names = |target: &str, path: &str| {
+            let tokens: Vec<&str> = target
+                .split(['.', '/', ':'])
+                .filter(|token| !token.is_empty())
+                .collect();
+            let stem: Vec<&str> = path.split('/').collect();
+            target_begins_with_path_tail(&tokens, &stem)
+        };
+        assert!(names("gen.big.g0", "gen/big"));
+        assert!(names("p.L.f", "src/main/java/p/L"));
+        assert!(names("big.G0", "g/big/big"));
+        assert!(names("crate::gen::big::g0", "src/crate/gen/big"));
+        // Another module, another package, or the path itself with nothing called in it.
+        assert!(!names("requests.get", "gen/big"));
+        assert!(!names("gen.small.g0", "other/big"));
+        assert!(!names("big", "gen/big"));
+        assert!(!names("g0", "gen/big"));
+        // `big` called in the package directory `gen`, one of whose files is skipped.
+        assert!(names("gen.big", "gen/big"));
     }
 }

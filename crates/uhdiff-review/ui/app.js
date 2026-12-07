@@ -699,27 +699,33 @@
       const qs = new URLSearchParams(window.location.search || "");
       const reqView = (qs.get("view") || qs.get("mode") || "").toLowerCase();
       if (reqView === "classic" && DATA.mode !== "explore") return "classic";
+      if (reqView === "simple" && DATA.mode === "diff") return "simple";
+      if (reqView === "overview" && DATA.mode === "diff") return "overview";
       if (reqView === "reader") return "reader";
       if (reqView === "graph") return "graph";
     } catch (_) {
       // ignore invalid URLSearchParams
     }
-    if (
-      DATA.mode !== "explore" &&
-      DATA.ui_prefs &&
-      DATA.ui_prefs.classic === true
-    ) {
+    return defaultDisplayModeFor(DATA);
+  })();
+
+  // The screen a payload opens on: the simple review screen for a diff, unless the saved
+  // "default_view" setting (or a command-line flag) asks for "advanced" or "classic".
+  function defaultDisplayModeFor(payload) {
+    if (!payload || payload.mode === "home") return "home";
+    if (payload.mode !== "diff") return "reader";
+    const prefs = payload.ui_settings || {};
+    if (prefs.default_view === "classic" || prefs.classic === true) {
       return "classic";
     }
-    if (
-      DATA.mode === "diff" &&
-      DATA.source &&
-      (DATA.source.kind === "github_pr" || DATA.source.kind === "github_commit")
-    ) {
-      return "overview";
+    if (prefs.default_view === "advanced") {
+      const kind = payload.source && payload.source.kind;
+      return kind === "github_pr" || kind === "github_commit"
+        ? "overview"
+        : "reader";
     }
-    return "reader";
-  })();
+    return "simple";
+  }
 
   const state = {
     lens: hasFlowNodes ? "flow" : "files", // "flow" | "structure" | "files"
@@ -4830,6 +4836,10 @@
     if (modeClassicBtn) {
       modeClassicBtn.classList.toggle("is-hidden", explore || isHome);
     }
+    const modeSimpleBtn = document.getElementById("mode-simple");
+    if (modeSimpleBtn) {
+      modeSimpleBtn.classList.toggle("is-hidden", DATA.mode !== "diff");
+    }
     const lensSwitchEl = document.getElementById("lens-switch");
     if (lensSwitchEl && state.displayMode === "classic") {
       lensSwitchEl.classList.add("is-hidden");
@@ -5323,6 +5333,10 @@
   }
 
   function renderReaderOnly(preserveScroll = false, anchorOpts = null) {
+    if (state.displayMode === "simple") {
+      simpleRefreshMain();
+      return;
+    }
     const activeModel = buildLensModel(
       state.lens === "structure" ? "structure" : "flow",
     );
@@ -8651,12 +8665,7 @@
     const flowHasChanged =
       DATA.mode === "explore" ? nodes.length > 0 : nodes.some((n) => n.changed);
     state.lens = flowHasChanged ? "flow" : "files";
-    state.displayMode =
-      targetDisplayMode ||
-      (DATA.source &&
-      (DATA.source.kind === "github_pr" || DATA.source.kind === "github_commit")
-        ? "overview"
-        : "reader");
+    state.displayMode = targetDisplayMode || defaultDisplayModeFor(DATA);
     state.selectedFile = null;
     state.selectedFileSymbolId = null;
     state.selectedNodeId = { flow: null, structure: null };
@@ -9564,13 +9573,28 @@
     const homeStage = document.getElementById("home-stage");
     const overviewStage = document.getElementById("overview-stage");
     const workspaceEl = document.getElementById("workspace");
+    const simpleStage = document.getElementById("simple-stage");
     const isHome = state.displayMode === "home";
     const isOverview = state.displayMode === "overview";
+    const isSimple = state.displayMode === "simple";
 
     if (homeStage) homeStage.classList.toggle("is-hidden", !isHome);
     if (overviewStage) overviewStage.classList.toggle("is-hidden", !isOverview);
     if (workspaceEl)
-      workspaceEl.classList.toggle("is-hidden", isHome || isOverview);
+      workspaceEl.classList.toggle(
+        "is-hidden",
+        isHome || isOverview || isSimple,
+      );
+    if (simpleStage) simpleStage.classList.toggle("is-hidden", !isSimple);
+    document.body.classList.toggle("is-simple", isSimple);
+
+    if (isSimple) {
+      renderSimpleStage();
+      renderCmdkModal();
+      renderCommentsModal();
+      renderSettingsModal();
+      return;
+    }
 
     if (isHome) {
       setTopBarCollapsed(false);
@@ -11070,6 +11094,14 @@
     )
       return;
 
+    if (state.displayMode === "simple") {
+      if (simpleHandleKey(ev)) {
+        ev.preventDefault();
+        return;
+      }
+      if (ev.key !== "Escape") return;
+    }
+
     if (ev.key === "Escape") {
       closeLinkPopover();
       if (state.cmdkOpen) {
@@ -11624,8 +11656,1622 @@
     }
   });
 
+  // ===== Simple review screen (the default) =====
+  // A Files / Symbols picker on the left, the stacked diff on the right, and a per-file
+  // graph on demand. Everything else stays behind "Advanced".
+  const SIMPLE_LARGE_FILE_LINES = 4000;
+  const SIMPLE_SMALL_GRAPH = 28;
+  const SIMPLE_NO_LINKS = { byLine: new Map(), byOldLine: new Map() };
+  const simple = {
+    tab: "files", // "files" | "symbols"
+    filter: "",
+    current: null, // path of the file at the top of the diff pane
+    symbol: null, // id of the selected symbol
+    graphs: new Set(), // paths whose file graph is open
+    graphAll: new Set(), // paths whose graph shows every symbol
+    stubs: new Map(), // path -> { id, dir } of the expanded outside list
+    collapsed: new Set(),
+    loadedLarge: new Set(),
+    observer: null,
+    built: null, // payload the per-review state above belongs to
+    symbols: null,
+    graphCache: new Map(),
+    graphExpanded: new Map(), // path -> keys of the sibling groups shown unfolded
+    rangeCache: new Map(),
+    jumpedAt: 0,
+    scrollRaf: 0,
+    open: null, // Open dialog state, when the dialog is showing
+  };
+  try {
+    if (window.localStorage.getItem("uhdiff.simple.tab") === "symbols") {
+      simple.tab = "symbols";
+    }
+  } catch (_) {}
+
+  function simpleIsChanged(node) {
+    return Boolean(
+      node && (node.changed || (node.status && node.status !== "unchanged")),
+    );
+  }
+
+  function simpleStatusLetter(change) {
+    if (change === "added") return "A";
+    if (change === "removed") return "D";
+    if (change === "renamed") return "R";
+    return "M";
+  }
+
+  function simpleSymbolLabel(node) {
+    if (node.name === "module-init") return "top-level code";
+    const qn = String(node.qualified_name || node.name || "");
+    const tail = qn.includes("::") ? qn.slice(qn.lastIndexOf("::") + 2) : qn;
+    return tail || String(node.name || "");
+  }
+
+  function simpleFileLineCount(file) {
+    let count = 0;
+    for (const h of file.hunks || []) count += (h.lines || []).length;
+    return count;
+  }
+
+  function simpleResetForPayload() {
+    if (simple.built === DATA) return;
+    simple.built = DATA;
+    simple.filter = "";
+    simple.symbol = null;
+    simple.graphs.clear();
+    simple.graphAll.clear();
+    simple.stubs.clear();
+    simple.collapsed.clear();
+    simple.loadedLarge.clear();
+    simple.graphCache.clear();
+    simple.graphExpanded.clear();
+    simple.rangeCache.clear();
+    simple.symbols = null;
+    const files = DATA.files || [];
+    simple.current = files.length > 0 ? files[0].path : null;
+    for (const f of files) {
+      if (isFileLooked(f.path)) simple.collapsed.add(f.path);
+    }
+  }
+
+  // Changed functions, methods and types, in file order then line order.
+  function simpleSymbols() {
+    if (simple.symbols) return simple.symbols;
+    const order = new Map();
+    (DATA.files || []).forEach((f, i) => {
+      order.set(f.path, i);
+    });
+    const out = [];
+    const push = (node, kind, status) => {
+      if (!node.file || !order.has(node.file)) return;
+      out.push({
+        id: node.id,
+        label: simpleSymbolLabel(node),
+        kind,
+        file: node.file,
+        status: status || node.status || "modified",
+        line: node.start_line || 0,
+        end: node.end_line || node.start_line || 0,
+        oldLine: node.old_start_line || 0,
+        oldEnd: node.old_end_line || node.old_start_line || 0,
+      });
+    };
+    for (const n of (DATA.functions_dag && DATA.functions_dag.nodes) || []) {
+      if (n.kind === "recursive_group") {
+        if (!simpleIsChanged(n)) continue;
+        const status = n.status === "added" ? "added" : "modified";
+        // Each member of a recursive group is listed on its own when its own lines
+        // changed. Without per-member line ranges the group is listed once.
+        const own = (n.members || []).filter((m) => {
+          const hit = simpleSymbolTarget(simpleNodeAsSymbol(m));
+          return hit !== null && hit.changed;
+        });
+        const sameRange = (n.members || []).every(
+          (m) => m.start_line === n.start_line && m.end_line === n.end_line,
+        );
+        if (own.length > 0 && !sameRange) {
+          for (const m of own) push(m, "fn", status);
+        } else {
+          push({ ...n, qualified_name: simpleGraphNodeLabel(n) }, "fn", status);
+        }
+      } else if (simpleIsTopLevel(n)) {
+        // Top-level statements count only when one of them changed.
+        const hit = simpleTopLevelTarget(n.file);
+        if (hit && order.has(n.file)) {
+          out.push({
+            id: n.id,
+            label: simpleSymbolLabel(n),
+            kind: "",
+            file: n.file,
+            status: "modified",
+            line: hit.attr === "data-new-line" ? hit.line : 0,
+            end: 0,
+            oldLine: hit.attr === "data-old-line" ? hit.line : 0,
+            oldEnd: 0,
+            topLevel: true,
+          });
+        }
+      } else if (simpleIsChanged(n)) {
+        push(n, "fn");
+      }
+    }
+    for (const n of (DATA.types_dag && DATA.types_dag.nodes) || []) {
+      if (simpleIsChanged(n)) push(n, "type");
+    }
+    out.sort(
+      (a, b) =>
+        order.get(a.file) - order.get(b.file) ||
+        (a.line || a.oldLine) - (b.line || b.oldLine),
+    );
+    simple.symbols = out;
+    return out;
+  }
+
+  // The synthetic callable that stands for a file's top-level statements.
+  function simpleIsTopLevel(node) {
+    return Boolean(
+      node &&
+        node.kind === "callable" &&
+        (node.is_initializer || node.name === "module-init"),
+    );
+  }
+
+  // A node counts as changed when its own lines did: top-level code spans the whole
+  // file, so it is checked against the lines outside every named symbol.
+  function simpleNodeChanged(node) {
+    if (simpleIsTopLevel(node)) return simpleTopLevelTarget(node.file) !== null;
+    return simpleIsChanged(node);
+  }
+
+  // Line ranges of every named symbol in a file: [start, end, oldStart, oldEnd].
+  function simpleSymbolRanges(path) {
+    if (simple.rangeCache.has(path)) return simple.rangeCache.get(path);
+    const ranges = [];
+    ranges.oldUnknown = false;
+    const add = (n) => {
+      if (n.file !== path || simpleIsTopLevel(n)) return;
+      ranges.push([
+        n.start_line || 0,
+        n.end_line || n.start_line || 0,
+        n.old_start_line || 0,
+        n.old_end_line || n.old_start_line || 0,
+      ]);
+    };
+    for (const n of (DATA.functions_dag && DATA.functions_dag.nodes) || []) {
+      if (n.kind === "recursive_group") {
+        for (const m of n.members || []) {
+          add(m);
+          if (m.file === path) ranges.oldUnknown = true;
+        }
+      } else {
+        add(n);
+      }
+    }
+    for (const n of (DATA.types_dag && DATA.types_dag.nodes) || []) add(n);
+    simple.rangeCache.set(path, ranges);
+    return ranges;
+  }
+
+  // The first changed line of a file that lies outside every named symbol.
+  function simpleTopLevelTarget(path) {
+    const file = _fileMap.get(path);
+    if (!file) return null;
+    const ranges = simpleSymbolRanges(path);
+    for (const h of file.hunks || []) {
+      for (const l of h.lines || []) {
+        if (l.kind === "add" && l.new_line) {
+          const line = l.new_line;
+          if (!ranges.some((r) => line >= r[0] && line <= r[1])) {
+            return { attr: "data-new-line", line, changed: true };
+          }
+        } else if (l.kind === "del" && l.old_line && !ranges.oldUnknown) {
+          const line = l.old_line;
+          if (!ranges.some((r) => r[2] && line >= r[2] && line <= r[3])) {
+            return { attr: "data-old-line", line, changed: true };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  // Where in the diff a symbol's change starts: its first changed line, else its first
+  // line that the diff shows at all. Null when the diff does not touch it.
+  function simpleSymbolTarget(sym) {
+    if (sym.topLevel) return simpleTopLevelTarget(sym.file);
+    const file = _fileMap.get(sym.file);
+    if (!file) return null;
+    let first = null;
+    for (const h of file.hunks || []) {
+      for (const l of h.lines || []) {
+        const inNew =
+          l.new_line && l.new_line >= sym.line && l.new_line <= sym.end;
+        const inOld =
+          !l.new_line &&
+          l.old_line &&
+          sym.oldLine &&
+          l.old_line >= sym.oldLine &&
+          l.old_line <= sym.oldEnd;
+        if (!inNew && !inOld) continue;
+        const hit = inNew
+          ? { attr: "data-new-line", line: l.new_line, changed: false }
+          : { attr: "data-old-line", line: l.old_line, changed: false };
+        if (l.kind !== "context") {
+          hit.changed = true;
+          return hit;
+        }
+        if (!first) first = hit;
+      }
+    }
+    return first;
+  }
+
+  function simpleCard(path) {
+    const main = document.getElementById("sr-main");
+    if (!main) return null;
+    for (const card of main.querySelectorAll(".sr-file")) {
+      if (card.dataset.srFile === path) return card;
+    }
+    return null;
+  }
+
+  // ----- file graph -----
+
+  // The symbols of one file and the edges among them; callers and callees outside the
+  // file are only counted. Falls back to type references for files without callables.
+  function simpleFileGraph(path) {
+    if (simple.graphCache.has(path)) return simple.graphCache.get(path);
+    let dag = DATA.functions_dag || {};
+    let relation = "calls";
+    let nodes = (dag.nodes || []).filter((n) => n.file === path);
+    if (nodes.length === 0) {
+      dag = DATA.types_dag || {};
+      relation = "uses";
+      nodes = (dag.nodes || []).filter((n) => n.file === path);
+    }
+    let graph = null;
+    if (nodes.length > 0) {
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const everyId = new Map((dag.nodes || []).map((n) => [n.id, n]));
+      const edges = [];
+      const extIn = new Map();
+      const extOut = new Map();
+      const add = (map, key, id) => {
+        if (!everyId.has(id)) return;
+        if (!map.has(key)) map.set(key, new Set());
+        map.get(key).add(id);
+      };
+      for (const e of dag.edges || []) {
+        const fromIn = byId.has(e.from);
+        const toIn = byId.has(e.to);
+        if (fromIn && toIn) {
+          if (e.from !== e.to) edges.push(e);
+        } else if (toIn) {
+          add(extIn, e.to, e.from);
+        } else if (fromIn) {
+          add(extOut, e.from, e.to);
+        }
+      }
+      graph = { relation, nodes, byId, everyId, edges, extIn, extOut };
+    }
+    simple.graphCache.set(path, graph);
+    return graph;
+  }
+
+  function simpleGraphNodeLabel(node, cap = 34) {
+    let label = simpleSymbolLabel(node);
+    if (node.kind === "recursive_group") {
+      const members = node.members || [];
+      const first = members.length > 0 ? members[0].name : node.name;
+      label =
+        members.length > 1
+          ? `${first} +${members.length - 1} recursive`
+          : first;
+    }
+    if (node.group) {
+      const rest = ` +${node.members.length - 1}`;
+      const first = simpleGraphNodeLabel(
+        node.members[0],
+        Math.max(6, cap - rest.length),
+      );
+      return `${first}${rest}`;
+    }
+    return label.length > cap ? `${label.slice(0, cap - 1)}…` : label;
+  }
+
+  // Folds a run of unchanged siblings (four or more nodes with the same callers, or
+  // roots with the same callees) into one node that expands on click.
+  function simpleGraphCollapse(shown, edges, changedIds, expanded) {
+    const predsOf = new Map();
+    const succsOf = new Map();
+    const link = (map, key, id) => {
+      if (!map.has(key)) map.set(key, new Set());
+      map.get(key).add(id);
+    };
+    for (const e of edges) {
+      link(predsOf, e.to, e.from);
+      link(succsOf, e.from, e.to);
+    }
+    const keyOf = (n) => {
+      const ps = Array.from(predsOf.get(n.id) || []).sort();
+      if (ps.length > 0) return `p:${ps.join("|")}`;
+      const ss = Array.from(succsOf.get(n.id) || []).sort();
+      return ss.length > 0 ? `s:${ss.join("|")}` : "";
+    };
+    const buckets = new Map();
+    for (const n of shown) {
+      if (changedIds.has(n.id)) continue;
+      const key = keyOf(n);
+      if (!key) continue;
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(n);
+    }
+    const alias = new Map();
+    const groups = [];
+    for (const [key, members] of buckets) {
+      if (members.length < 4 || expanded.has(key)) continue;
+      members.sort((a, b) => (a.start_line || 0) - (b.start_line || 0));
+      const id = `group:${key}`;
+      groups.push({
+        id,
+        key,
+        group: true,
+        members,
+        start_line: members[0].start_line || 0,
+      });
+      for (const m of members) alias.set(m.id, id);
+    }
+    const merged = new Map();
+    for (const e of edges) {
+      const from = alias.get(e.from) || e.from;
+      const to = alias.get(e.to) || e.to;
+      if (from === to) continue;
+      const key = `${from}>${to}`;
+      const status = edgeStatus(e);
+      const prev = merged.get(key);
+      if (!prev) merged.set(key, { from, to, status });
+      else if (status !== "preserved") prev.status = status;
+    }
+    return {
+      nodes: shown.filter((n) => !alias.has(n.id)).concat(groups),
+      edges: Array.from(merged.values()),
+    };
+  }
+
+  // Left-to-right layers: callers left of callees, each column ordered to sit near what
+  // calls it.
+  function simpleGraphLayout(graph, path, cfg) {
+    const showAll = simple.graphAll.has(path);
+    const changedIds = new Set(
+      graph.nodes.filter(simpleNodeChanged).map((n) => n.id),
+    );
+    const linked = new Set();
+    const near = new Set(changedIds);
+    for (const e of graph.edges) {
+      linked.add(e.from);
+      linked.add(e.to);
+      if (changedIds.has(e.from)) near.add(e.to);
+      if (changedIds.has(e.to)) near.add(e.from);
+    }
+    const focusable =
+      graph.nodes.length > SIMPLE_SMALL_GRAPH && changedIds.size > 0;
+    const focused = focusable && !showAll;
+    const visible = graph.nodes.filter((n) =>
+      focused ? near.has(n.id) : linked.has(n.id) || changedIds.has(n.id),
+    );
+    const visibleIds = new Set(visible.map((n) => n.id));
+    const folded = simpleGraphCollapse(
+      visible,
+      graph.edges.filter((e) => visibleIds.has(e.from) && visibleIds.has(e.to)),
+      changedIds,
+      simple.graphExpanded.get(path) || new Set(),
+    );
+    const shown = folded.nodes;
+    const edges = folded.edges;
+
+    const preds = new Map();
+    for (const e of edges) {
+      if (!preds.has(e.to)) preds.set(e.to, []);
+      preds.get(e.to).push(e.from);
+    }
+    const layer = new Map();
+    const visiting = new Set();
+    const depthOf = (id) => {
+      if (layer.has(id)) return layer.get(id);
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      let depth = 0;
+      for (const p of preds.get(id) || []) {
+        depth = Math.max(depth, depthOf(p) + 1);
+      }
+      visiting.delete(id);
+      layer.set(id, depth);
+      return depth;
+    };
+    const columns = [];
+    for (const n of shown) {
+      const d = depthOf(n.id);
+      if (!columns[d]) columns[d] = [];
+      columns[d].push(n);
+    }
+
+    const NODE_H = 26;
+    const ROW_GAP = 8;
+    const COL_GAP = cfg.gap;
+    const row = new Map();
+    const placed = new Map();
+    let x = 0;
+    let height = 0;
+    const cols = columns.filter(Boolean);
+    for (const col of cols) {
+      const bary = (n) => {
+        const ps = (preds.get(n.id) || []).filter((p) => row.has(p));
+        if (ps.length === 0) return Number.POSITIVE_INFINITY;
+        return ps.reduce((sum, p) => sum + row.get(p), 0) / ps.length;
+      };
+      col.sort(
+        (a, b) =>
+          bary(a) - bary(b) || (a.start_line || 0) - (b.start_line || 0),
+      );
+      let width = 0;
+      const items = col.map((n, i) => {
+        row.set(n.id, i);
+        const label = simpleGraphNodeLabel(n, cfg.cap);
+        const ins = (graph.extIn.get(n.id) || new Set()).size;
+        const outs = (graph.extOut.get(n.id) || new Set()).size;
+        const w =
+          Math.ceil(label.length * 6.7) + 22 + (ins ? 30 : 0) + (outs ? 30 : 0);
+        width = Math.max(width, w);
+        return { node: n, label, ins, outs, w };
+      });
+      items.forEach((item, i) => {
+        item.x = x;
+        item.y = i * (NODE_H + ROW_GAP);
+        item.h = NODE_H;
+        placed.set(item.node.id, item);
+      });
+      height = Math.max(height, col.length * (NODE_H + ROW_GAP) - ROW_GAP);
+      x += width + COL_GAP;
+    }
+    for (const col of cols) {
+      const colH = col.length * (NODE_H + ROW_GAP) - ROW_GAP;
+      const shift = Math.round((height - colH) / 2);
+      for (const n of col) placed.get(n.id).y += shift;
+    }
+    return {
+      items: Array.from(placed.values()),
+      placed,
+      edges,
+      width: Math.max(0, x - COL_GAP),
+      height,
+      focusable,
+      focused,
+      changedIds,
+      count: visible.length,
+      total: graph.nodes.length,
+    };
+  }
+
+  function simpleGraphHtml(path) {
+    const graph = simpleFileGraph(path);
+    if (!graph) return "";
+    const escPath = escapeHtml(path);
+    // Fit the pane: try roomier settings first, then shorter labels and tighter columns.
+    const mainEl = document.getElementById("sr-main");
+    const room = (mainEl ? mainEl.clientWidth : 1000) - 30;
+    let lay = null;
+    for (const cfg of [
+      { cap: 34, gap: 44 },
+      { cap: 24, gap: 32 },
+      { cap: 16, gap: 24 },
+    ]) {
+      lay = simpleGraphLayout(graph, path, cfg);
+      if ((lay.width + 8) * 0.8 <= room) break;
+    }
+    const noun = graph.relation === "calls" ? "functions" : "types";
+    const title =
+      graph.relation === "calls" ? "Calls inside" : "Type references inside";
+    const expanded = simple.graphExpanded.get(path);
+    const toggle =
+      (lay.focusable
+        ? `<button type="button" class="sr-link-btn" data-sr-graph-all="${escPath}">${lay.focused ? `Show all ${lay.total}` : "Only changed and their neighbours"}</button>`
+        : "") +
+      (expanded && expanded.size > 0
+        ? `<button type="button" class="sr-link-btn" data-sr-graph-regroup="${escPath}">Fold groups</button>`
+        : "");
+    let html = `<div class="sr-graph" data-sr-graph-of="${escPath}">
+      <div class="sr-graph-head">
+        <span>${title} <strong>${escapeHtml(splitPath(path).name)}</strong></span>
+        <span class="sr-graph-meta">${lay.count} of ${lay.total} ${noun}</span>
+        ${toggle}
+        <span class="sr-graph-legend"><i class="sr-g-added"></i>added <i class="sr-g-modified"></i>changed <i class="sr-g-removed"></i>removed <i class="sr-g-unchanged"></i>unchanged</span>
+      </div>`;
+    if (lay.items.length === 0) {
+      html += `<div class="sr-note">Nothing in this file calls anything else in it.</div></div>`;
+      return html;
+    }
+    const paths = lay.edges
+      .map((e) => {
+        const a = lay.placed.get(e.from);
+        const b = lay.placed.get(e.to);
+        const x1 = a.x + a.w;
+        const y1 = a.y + a.h / 2;
+        const x2 = b.x - 5;
+        const y2 = b.y + b.h / 2;
+        const bend = Math.max(24, Math.abs(x2 - x1) / 2);
+        const st = edgeStatus(e);
+        return `<path class="sr-gedge sr-ge-${st}" d="M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}" marker-end="url(#sr-arrow-${st})"/>`;
+      })
+      .join("");
+    const markers = ["preserved", "added", "removed"]
+      .map(
+        (st) =>
+          `<marker id="sr-arrow-${st}" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="sr-garrow sr-ga-${st}" d="M0,0.5 L7,4 L0,7.5 z"/></marker>`,
+      )
+      .join("");
+    const buttons = lay.items
+      .map((item) => {
+        const n = item.node;
+        if (n.group) {
+          const names = n.members.map((m) => simpleSymbolLabel(m)).join(", ");
+          return `<button type="button" class="sr-gnode sr-g-group" style="left:${item.x}px;top:${item.y}px;width:${item.w}px" data-sr-ggroup="${escapeHtml(n.key)}" aria-expanded="false" title="${escapeHtml(`${n.members.length} unchanged functions with the same callers. Click to show them: ${names}`)}"><span class="sr-gname">${escapeHtml(item.label)}</span></button>`;
+        }
+        const status = lay.changedIds.has(n.id)
+          ? n.status || "modified"
+          : "unchanged";
+        const inDiff = simpleSymbolTarget(simpleNodeAsSymbol(n)) !== null;
+        const tip = `${simpleSymbolLabel(n)} · ${status}${inDiff ? "" : " · not part of this diff"}`;
+        const stubIn = item.ins
+          ? `<span class="sr-gstub" data-sr-stub="in" title="${item.ins} outside this file ${graph.relation === "calls" ? "call" : "use"} it">${item.ins}›</span>`
+          : "";
+        const stubOut = item.outs
+          ? `<span class="sr-gstub" data-sr-stub="out" title="It ${graph.relation === "calls" ? "calls" : "uses"} ${item.outs} outside this file">›${item.outs}</span>`
+          : "";
+        return `<button type="button" class="sr-gnode sr-g-${escapeHtml(status)}${inDiff ? "" : " is-off"}" style="left:${item.x}px;top:${item.y}px;width:${item.w}px" data-sr-gnode="${escapeHtml(n.id)}" title="${escapeHtml(tip)}">${stubIn}<span class="sr-gname">${escapeHtml(item.label)}</span>${stubOut}</button>`;
+      })
+      .join("");
+    // Shrink what is still too wide; only past that does the graph scroll sideways.
+    const fullW = lay.width + 8;
+    const fullH = lay.height + 8;
+    const scale = Math.min(1, Math.max(0.62, room / fullW));
+    html += `<div class="sr-graph-scroll"><div class="sr-graph-fit" style="width:${Math.ceil(fullW * scale)}px;height:${Math.ceil(fullH * scale)}px"><div class="sr-graph-canvas" style="width:${fullW}px;height:${fullH}px;transform:scale(${scale.toFixed(3)})">
+        <svg width="${fullW}" height="${fullH}" aria-hidden="true"><defs>${markers}</defs>${paths}</svg>${buttons}
+      </div></div></div>`;
+
+    const stub = simple.stubs.get(path);
+    const stubNode = stub ? graph.byId.get(stub.id) : null;
+    if (stubNode) {
+      const ids = Array.from(
+        (stub.dir === "in" ? graph.extIn : graph.extOut).get(stub.id) || [],
+      );
+      const verb =
+        stub.dir === "in"
+          ? graph.relation === "calls"
+            ? "Called from outside this file by"
+            : "Used outside this file by"
+          : graph.relation === "calls"
+            ? "Calls outside this file"
+            : "Uses outside this file";
+      const names = ids
+        .map((id) => {
+          const other = graph.everyId.get(id);
+          const label = escapeHtml(simpleSymbolLabel(other));
+          const where = escapeHtml(splitPath(other.file || "").name);
+          const reachable =
+            other.file &&
+            simpleSymbolTarget(simpleNodeAsSymbol(other)) !== null;
+          return reachable
+            ? `<button type="button" class="sr-link-btn" data-sr-goto="${escapeHtml(id)}" title="Jump to its diff">${label}</button> <span class="sr-dim">${where}</span>`
+            : `<span>${label}</span> <span class="sr-dim">${where}</span>`;
+        })
+        .join(", ");
+      html += `<div class="sr-stub-list"><strong>${escapeHtml(simpleSymbolLabel(stubNode))}</strong> · ${verb}: ${names}</div>`;
+    }
+    html += `</div>`;
+    return html;
+  }
+
+  function simpleNodeAsSymbol(node) {
+    return {
+      id: node.id,
+      topLevel: simpleIsTopLevel(node),
+      file: node.file,
+      line: node.start_line || 0,
+      end: node.end_line || node.start_line || 0,
+      oldLine: node.old_start_line || 0,
+      oldEnd: node.old_end_line || node.old_start_line || 0,
+    };
+  }
+
+  function simpleFindNode(id) {
+    for (const dag of [DATA.functions_dag, DATA.types_dag]) {
+      for (const n of (dag && dag.nodes) || []) {
+        if (n.id === id) return n;
+      }
+    }
+    return null;
+  }
+
+  // ----- markup -----
+
+  function simpleBarHtml() {
+    const src = DATA.source || {};
+    const files = DATA.files || [];
+    let added = 0;
+    let removed = 0;
+    for (const f of files) {
+      added += f.added || 0;
+      removed += f.removed || 0;
+    }
+    const base = src.base_ref || "base";
+    const head = src.head_ref || "head";
+    const title = String(src.title || "");
+    const summary =
+      src.compare && src.compare.summary ? src.compare.summary : "";
+    let what;
+    if (src.pr_number) {
+      const stateChip = src.pr_state
+        ? `<span class="sr-chip sr-pr-${escapeHtml(String(src.pr_state).toLowerCase())}">${escapeHtml(String(src.pr_state).toLowerCase())}</span>`
+        : "";
+      const num = src.pr_url
+        ? `<a class="sr-pr-num" href="${escapeHtml(src.pr_url)}" target="_blank" rel="noopener noreferrer" title="Open the pull request">#${src.pr_number}</a>`
+        : `<span class="sr-pr-num">#${src.pr_number}</span>`;
+      what = `${num}<span class="sr-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>${stateChip}
+        <span class="sr-refs" title="${escapeHtml(summary)}"><code>${escapeHtml(head)}</code> into <code>${escapeHtml(base)}</code></span>`;
+    } else {
+      const plainRange =
+        title === `${base}..${head}` ||
+        title === `${base}...${head}` ||
+        title === `${head} compared with ${base}`;
+      const shaOf = (sha) => (sha ? String(sha).slice(0, 7) : "");
+      const baseSha = shaOf(src.merge_base_sha || src.base_sha);
+      const headSha = shaOf(src.head_sha);
+      const shas =
+        baseSha && headSha && baseSha !== base && headSha !== head
+          ? `<span class="sr-shas">${baseSha} → ${headSha}</span>`
+          : "";
+      what = `<span class="sr-repo">${escapeHtml(src.repo || "")}</span>
+        <span class="sr-refs" title="${escapeHtml(summary)}"><code>${escapeHtml(base)}</code> → <code>${escapeHtml(head)}</code></span>${shas}
+        ${title && !plainRange ? `<span class="sr-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>` : ""}`;
+    }
+    const canOpen = canFetchRemoteApi();
+    const home =
+      state.queueEnabled || src.queue_id
+        ? `<button type="button" class="sr-btn" id="home-btn-simple" data-sr-home="1" title="Back to the review queue">← Queue</button>`
+        : "";
+    const untracked = (src.compare && src.compare.untracked) || 0;
+    const untrackedNote = untracked
+      ? `<span class="sr-dim" title="New files that git does not track yet are not part of this diff. Run git add on them to include them.">${untracked} untracked not shown</span>`
+      : "";
+    return `
+      <div class="sr-what">${home}${what}</div>
+      <div class="sr-stats">${untrackedNote}<span>${files.length} ${files.length === 1 ? "file" : "files"}</span><span class="sr-add">+${added}</span><span class="sr-del">−${removed}</span></div>
+      <div class="sr-actions">
+        ${canOpen ? `<button type="button" class="sr-btn sr-btn-primary" data-sr-open="1" title="Review something else (o)">Open…</button>` : ""}
+        <div class="segmented-control" role="group" aria-label="Diff layout">
+          <button type="button" class="seg-btn ${state.diffMode === "unified" ? "is-active" : ""}" data-diff-mode="unified" aria-pressed="${state.diffMode === "unified"}">Unified</button>
+          <button type="button" class="seg-btn ${state.diffMode === "split" ? "is-active" : ""}" data-diff-mode="split" aria-pressed="${state.diffMode === "split"}">Split</button>
+        </div>
+        <button type="button" class="sr-btn" data-sr-theme="1" title="Switch between light and dark" aria-label="Switch between light and dark">${state.theme === "dark" ? "Light" : "Dark"}</button>
+        <button type="button" class="sr-btn" data-sr-advanced="1" title="Flow reader, graph canvas, lenses and the rest">Advanced</button>
+      </div>`;
+  }
+
+  function simpleListHtml() {
+    const q = simple.filter.trim().toLowerCase();
+    if (simple.tab === "symbols") {
+      const syms = simpleSymbols().filter(
+        (s) =>
+          !q ||
+          s.label.toLowerCase().includes(q) ||
+          s.file.toLowerCase().includes(q),
+      );
+      if (syms.length === 0) {
+        return `<div class="sr-empty">${q ? "No changed symbol matches." : "No changed functions or types were found. The Files tab has every change."}</div>`;
+      }
+      let html = "";
+      let lastFile = null;
+      for (const s of syms) {
+        if (s.file !== lastFile) {
+          lastFile = s.file;
+          const { dir, name } = splitPath(s.file);
+          html += `<button type="button" class="sr-group${s.file === simple.current ? " is-current" : ""}" data-sr-pick-file="${escapeHtml(s.file)}" title="${escapeHtml(s.file)}"><strong>${escapeHtml(name)}</strong><span class="sr-dim">${escapeHtml(dir)}</span></button>`;
+        }
+        html += `<button type="button" class="sr-row${s.id === simple.symbol ? " is-current" : ""}" data-sr-symbol="${escapeHtml(s.id)}" title="${escapeHtml(`${s.label} · ${s.status} · ${s.file}:${s.line || s.oldLine}`)}">
+          <span class="sr-status sr-st-${escapeHtml(s.status)}">${simpleStatusLetter(s.status)}</span>
+          <span class="sr-kind">${s.kind}</span>
+          <span class="sr-name">${escapeHtml(s.label)}</span>
+          <span class="sr-line">${s.line || s.oldLine}</span>
+        </button>`;
+      }
+      return html;
+    }
+    const files = (DATA.files || []).filter(
+      (f) => !q || f.path.toLowerCase().includes(q),
+    );
+    if (files.length === 0) {
+      return `<div class="sr-empty">${q ? "No changed file matches." : "No files changed."}</div>`;
+    }
+    let html = "";
+    let lastDir = null;
+    for (const f of files) {
+      const { dir, name } = splitPath(f.path);
+      if (dir !== lastDir) {
+        lastDir = dir;
+        html += `<div class="sr-group" title="${escapeHtml(dir)}"><span class="sr-dim">${escapeHtml(dir || "./")}</span></div>`;
+      }
+      const change = f.change || "modified";
+      const looked = isFileLooked(f.path);
+      html += `<button type="button" class="sr-row${f.path === simple.current ? " is-current" : ""}${looked ? " is-viewed" : ""}" data-sr-pick-file="${escapeHtml(f.path)}" title="${escapeHtml(`${f.path} · ${change}`)}">
+        <span class="sr-status sr-st-${escapeHtml(change)}">${simpleStatusLetter(change)}</span>
+        <span class="sr-name">${escapeHtml(name)}</span>
+        <span class="sr-counts"><span class="sr-add">+${f.added || 0}</span><span class="sr-del">−${f.removed || 0}</span></span>
+        <span class="sr-check" aria-label="${looked ? "Viewed" : "Not viewed"}">${looked ? "✓" : ""}</span>
+      </button>`;
+    }
+    return html;
+  }
+
+  function simpleSideHtml() {
+    const files = DATA.files || [];
+    const viewed = files.filter((f) => isFileLooked(f.path)).length;
+    const tab = (id, label, count, key) =>
+      `<button type="button" role="tab" class="sr-tab${simple.tab === id ? " is-active" : ""}" data-sr-tab="${id}" aria-selected="${simple.tab === id}" title="${label} (${key})">${label}<span class="sr-count">${count}</span></button>`;
+    return `<aside class="sr-side" aria-label="Changed files and symbols">
+      <div class="sr-tabs" role="tablist">${tab("files", "Files", files.length, "f")}${tab("symbols", "Symbols", simpleSymbols().length, "s")}</div>
+      <input type="search" class="sr-filter" id="sr-filter" placeholder="${simple.tab === "symbols" ? "Filter symbols" : "Filter files"}  ( / )" value="${escapeHtml(simple.filter)}" aria-label="${simple.tab === "symbols" ? "Filter changed symbols" : "Filter changed files"}" autocomplete="off" spellcheck="false" />
+      <div class="sr-list" id="sr-list" role="tabpanel">${simpleListHtml()}</div>
+      <div class="sr-side-foot" id="sr-side-foot">${viewed} of ${files.length} viewed</div>
+    </aside>`;
+  }
+
+  function simpleBodyHtml(file) {
+    const change = file.change || "modified";
+    let html = "";
+    if (file.old_mode && file.new_mode && file.old_mode !== file.new_mode) {
+      html += `<div class="sr-note">File mode changed from ${escapeHtml(file.old_mode)} to ${escapeHtml(file.new_mode)}.</div>`;
+    }
+    const hasHunks = file.hunks && file.hunks.length > 0;
+    if (file.binary) {
+      html += `<div class="sr-note">Binary file ${escapeHtml(change)}. There is no text diff to show.</div>`;
+    } else if (!hasHunks) {
+      if (change === "renamed" && file.old_path) {
+        html += `<div class="sr-note">Renamed from ${escapeHtml(file.old_path)}. The contents are the same.</div>`;
+      } else if (!html) {
+        html += `<div class="sr-note">No text changes (${escapeHtml(change)}).</div>`;
+      }
+    } else if (
+      simpleFileLineCount(file) > SIMPLE_LARGE_FILE_LINES &&
+      !simple.loadedLarge.has(file.path)
+    ) {
+      html += `<div class="sr-note">Large diff: ${simpleFileLineCount(file).toLocaleString()} lines. <button type="button" class="sr-btn" data-sr-load="${escapeHtml(file.path)}">Show it</button></div>`;
+    } else {
+      const segs = file.hunks.map((h, idx) => ({
+        hunkKey: `simple:${file.path}#hunk-${idx}`,
+        header: h.header,
+        lines: h.lines || [],
+      }));
+      html += renderDiffSegments(file.path, segs, SIMPLE_NO_LINKS, false);
+    }
+    return html;
+  }
+
+  function simpleCardHtml(file) {
+    const escPath = escapeHtml(file.path);
+    const change = file.change || "modified";
+    const collapsed = simple.collapsed.has(file.path);
+    const looked = isFileLooked(file.path);
+    const { dir, name } = splitPath(file.path);
+    const graphOpen = simple.graphs.has(file.path);
+    const hasGraph = simpleFileGraph(file.path) !== null;
+    const estimate = Math.min(
+      simpleFileLineCount(file) * 18 + (file.hunks || []).length * 27,
+      SIMPLE_LARGE_FILE_LINES * 18,
+    );
+    const renamed =
+      file.old_path && file.old_path !== file.path
+        ? `<span class="sr-dim" title="Renamed from ${escapeHtml(file.old_path)}">${escapeHtml(file.old_path)} → </span>`
+        : "";
+    return `<section class="sr-file${collapsed ? " is-collapsed" : ""}${looked ? " is-viewed" : ""}" data-sr-file="${escPath}">
+      <header class="sr-file-head">
+        <button type="button" class="sr-chev" data-sr-collapse="${escPath}" aria-expanded="${!collapsed}" title="${collapsed ? "Expand this file" : "Collapse this file"}">${collapsed ? "▸" : "▾"}</button>
+        <span class="sr-status sr-st-${escapeHtml(change)}" title="${escapeHtml(change)}">${simpleStatusLetter(change)}</span>
+        <span class="sr-path" title="${escPath}">${renamed}<span class="sr-dim">${escapeHtml(dir)}</span><strong>${escapeHtml(name)}</strong></span>
+        <span class="sr-counts"><span class="sr-add">+${file.added || 0}</span><span class="sr-del">−${file.removed || 0}</span></span>
+        <span class="sr-spacer"></span>
+        ${hasGraph ? `<button type="button" class="sr-btn sr-graph-btn${graphOpen ? " is-on" : ""}" data-sr-graph="${escPath}" aria-expanded="${graphOpen}" title="Show how the functions in this file call each other (g)">${graphOpen ? "Hide graph" : "Graph"}</button>` : ""}
+        <label class="sr-viewed" title="Mark this file as viewed (v)"><input type="checkbox" data-sr-viewed="${escPath}" ${looked ? "checked" : ""} />Viewed</label>
+      </header>
+      <div class="sr-graph-slot">${graphOpen ? simpleGraphHtml(file.path) : ""}</div>
+      ${collapsed ? "" : `<div class="sr-file-body diff-viewport${state.wrapLines ? " is-wrap" : ""}" data-sr-body="1" style="min-height:${estimate}px"></div>`}
+    </section>`;
+  }
+
+  // ----- rendering -----
+
+  function simpleFillBody(card) {
+    const body = card ? card.querySelector("[data-sr-body]") : null;
+    if (!body || body.dataset.srFilled) return;
+    const file = _fileMap.get(card.dataset.srFile);
+    if (!file) return;
+    body.innerHTML = simpleBodyHtml(file);
+    body.dataset.srFilled = "1";
+    body.style.minHeight = "";
+    if (simple.observer) simple.observer.unobserve(body);
+  }
+
+  function simpleObserveBodies() {
+    const main = document.getElementById("sr-main");
+    if (!main) return;
+    if (simple.observer) simple.observer.disconnect();
+    simple.observer = null;
+    const bodies = main.querySelectorAll("[data-sr-body]");
+    if (typeof IntersectionObserver !== "function") {
+      for (const body of bodies) simpleFillBody(body.closest(".sr-file"));
+      return;
+    }
+    simple.observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            simpleFillBody(entry.target.closest(".sr-file"));
+          }
+        }
+      },
+      { root: main, rootMargin: "1200px 0px" },
+    );
+    for (const body of bodies) simple.observer.observe(body);
+  }
+
+  function renderSimpleMain() {
+    const main = document.getElementById("sr-main");
+    if (!main) return;
+    const files = DATA.files || [];
+    if (files.length === 0) {
+      const src = DATA.source || {};
+      const summary =
+        src.compare && src.compare.summary ? `${src.compare.summary}: ` : "";
+      main.innerHTML = `<div class="sr-blank"><h2>Nothing changed</h2><p>${escapeHtml(summary)}the two sides are identical.</p>${canFetchRemoteApi() ? `<button type="button" class="sr-btn sr-btn-primary" data-sr-open="1">Open something else</button>` : ""}</div>`;
+      return;
+    }
+    main.innerHTML = `${files.map(simpleCardHtml).join("")}<div class="sr-end">End of changes</div>`;
+    simpleObserveBodies();
+  }
+
+  // Re-renders one file card in place (collapse, viewed, graph).
+  function simpleRefreshCard(path) {
+    const card = simpleCard(path);
+    const file = _fileMap.get(path);
+    if (!card || !file) return;
+    const holder = document.createElement("div");
+    holder.innerHTML = simpleCardHtml(file);
+    const fresh = holder.firstElementChild;
+    card.replaceWith(fresh);
+    const body = fresh.querySelector("[data-sr-body]");
+    if (body) simpleFillBody(fresh);
+  }
+
+  // Re-renders every card (layout or wrap changed) and returns to the same file.
+  function simpleRefreshMain() {
+    const main = document.getElementById("sr-main");
+    if (!main) return;
+    const card = simple.current ? simpleCard(simple.current) : null;
+    const offset = card ? main.scrollTop - card.offsetTop : 0;
+    renderSimpleMain();
+    const again = simple.current ? simpleCard(simple.current) : null;
+    if (again) {
+      simpleFillBody(again);
+      main.scrollTop = again.offsetTop + Math.max(0, offset);
+    }
+    const bar = document.getElementById("sr-bar");
+    if (bar) bar.innerHTML = simpleBarHtml();
+  }
+
+  function simpleRenderList() {
+    const list = document.getElementById("sr-list");
+    if (list) list.innerHTML = simpleListHtml();
+    const foot = document.getElementById("sr-side-foot");
+    if (foot) {
+      const files = DATA.files || [];
+      const viewed = files.filter((f) => isFileLooked(f.path)).length;
+      foot.textContent = `${viewed} of ${files.length} viewed`;
+    }
+  }
+
+  function simpleMarkCurrent() {
+    const list = document.getElementById("sr-list");
+    if (!list) return;
+    let active = null;
+    for (const el of list.querySelectorAll("[data-sr-pick-file]")) {
+      const on = el.dataset.srPickFile === simple.current;
+      el.classList.toggle("is-current", on);
+      if (on) active = el;
+    }
+    for (const el of list.querySelectorAll("[data-sr-symbol]")) {
+      const on = el.dataset.srSymbol === simple.symbol;
+      el.classList.toggle("is-current", on);
+      if (on) active = el;
+    }
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function simpleSyncFromScroll() {
+    const main = document.getElementById("sr-main");
+    if (!main) return;
+    const top = main.scrollTop + 40;
+    let current = null;
+    for (const card of main.querySelectorAll(".sr-file")) {
+      if (card.offsetTop > top) break;
+      current = card.dataset.srFile;
+    }
+    let changed = false;
+    if (current && current !== simple.current) {
+      simple.current = current;
+      changed = true;
+    }
+    if (simple.jumpedAt && performance.now() - simple.jumpedAt < 250) {
+      // An explicit jump chose the symbol; do not let the scroll it caused overrule it.
+      if (changed) simpleMarkCurrent();
+      return;
+    }
+    if (simple.tab === "symbols" && current) {
+      const rect = main.getBoundingClientRect();
+      const probe = document.elementFromPoint(rect.left + 90, rect.top + 70);
+      const lineEl =
+        probe && typeof probe.closest === "function"
+          ? probe.closest("[data-new-line]")
+          : null;
+      const line = lineEl ? Number(lineEl.dataset.newLine) : 0;
+      if (line) {
+        let found = null;
+        for (const s of simpleSymbols()) {
+          if (s.file === current && s.line <= line && line <= s.end) found = s;
+        }
+        if (found && found.id !== simple.symbol) {
+          simple.symbol = found.id;
+          changed = true;
+        }
+      }
+    }
+    if (changed) simpleMarkCurrent();
+  }
+
+  function simpleJump(path, target) {
+    const main = document.getElementById("sr-main");
+    if (!main || !_fileMap.has(path)) return;
+    if (simple.collapsed.has(path)) {
+      simple.collapsed.delete(path);
+      simpleRefreshCard(path);
+    }
+    const card = simpleCard(path);
+    if (!card) return;
+    simpleFillBody(card);
+    simple.current = path;
+    simple.jumpedAt = performance.now();
+    const lineEl = target
+      ? card.querySelector(`[${target.attr}="${target.line}"]`)
+      : null;
+    if (lineEl) {
+      const head = card.querySelector(".sr-file-head");
+      const headH = head ? head.offsetHeight : 0;
+      const lineTop =
+        lineEl.getBoundingClientRect().top -
+        main.getBoundingClientRect().top +
+        main.scrollTop;
+      main.scrollTop = Math.max(0, lineTop - headH - main.clientHeight / 4);
+      lineEl.classList.add("is-jump-flash");
+      setTimeout(() => lineEl.classList.remove("is-jump-flash"), 1600);
+    } else {
+      main.scrollTop = card.offsetTop;
+    }
+    simpleMarkCurrent();
+  }
+
+  function simpleJumpToSymbol(sym) {
+    if (!sym) return;
+    simple.symbol = sym.id;
+    simpleJump(sym.file, simpleSymbolTarget(sym));
+  }
+
+  function simpleToggleGraph(path) {
+    if (!path || simpleFileGraph(path) === null) return;
+    if (simple.graphs.has(path)) simple.graphs.delete(path);
+    else simple.graphs.add(path);
+    simpleRefreshCard(path);
+  }
+
+  function simpleSetViewed(path, viewed) {
+    if (!path) return;
+    if (isFileLooked(path) !== viewed) toggleFileLooked(path);
+    if (viewed) simple.collapsed.add(path);
+    else simple.collapsed.delete(path);
+    simpleRefreshCard(path);
+    simpleRenderList();
+  }
+
+  function simpleStep(delta) {
+    const q = simple.filter.trim().toLowerCase();
+    if (simple.tab === "symbols") {
+      const syms = simpleSymbols().filter(
+        (s) =>
+          !q ||
+          s.label.toLowerCase().includes(q) ||
+          s.file.toLowerCase().includes(q),
+      );
+      if (syms.length === 0) return;
+      let idx = syms.findIndex((s) => s.id === simple.symbol);
+      if (idx === -1) {
+        idx = syms.findIndex((s) => s.file === simple.current);
+        if (idx !== -1 && delta > 0) idx -= 1;
+      }
+      const next = Math.min(syms.length - 1, Math.max(0, idx + delta));
+      simpleJumpToSymbol(syms[next]);
+      return;
+    }
+    const files = (DATA.files || []).filter(
+      (f) => !q || f.path.toLowerCase().includes(q),
+    );
+    if (files.length === 0) return;
+    const idx = files.findIndex((f) => f.path === simple.current);
+    const next = Math.min(files.length - 1, Math.max(0, idx + delta));
+    simpleJump(files[next].path, null);
+  }
+
+  function simpleSetTab(tab) {
+    if (simple.tab === tab) return;
+    simple.tab = tab;
+    simple.filter = "";
+    try {
+      window.localStorage.setItem("uhdiff.simple.tab", tab);
+    } catch (_) {}
+    const side = document.querySelector("#simple-stage .sr-side");
+    if (side) side.outerHTML = simpleSideHtml();
+    simpleMarkCurrent();
+  }
+
+  function simpleAdvancedMode() {
+    const kind = DATA.source && DATA.source.kind;
+    return kind === "github_pr" || kind === "github_commit"
+      ? "overview"
+      : "reader";
+  }
+
+  function renderSimpleStage() {
+    const stage = document.getElementById("simple-stage");
+    if (!stage) return;
+    simpleResetForPayload();
+    const before = document.getElementById("sr-main");
+    const card = before && simple.current ? simpleCard(simple.current) : null;
+    const offset = card ? before.scrollTop - card.offsetTop : 0;
+    stage.innerHTML = `<header class="sr-bar" id="sr-bar">${simpleBarHtml()}</header>
+      <div class="sr-body">${simpleSideHtml()}<main class="sr-main" id="sr-main" tabindex="-1" aria-label="Diff"></main></div>
+      <div class="sr-dialog-slot" id="sr-dialog-slot"></div>`;
+    renderSimpleMain();
+    const main = document.getElementById("sr-main");
+    main.addEventListener(
+      "scroll",
+      () => {
+        if (simple.scrollRaf) return;
+        simple.scrollRaf = requestAnimationFrame(() => {
+          simple.scrollRaf = 0;
+          simpleSyncFromScroll();
+        });
+      },
+      { passive: true },
+    );
+    const again = card && simple.current ? simpleCard(simple.current) : null;
+    if (again) {
+      simpleFillBody(again);
+      main.scrollTop = again.offsetTop + Math.max(0, offset);
+    }
+    renderSimpleOpenDialog();
+  }
+
+  // ----- events -----
+
+  function simpleHandleKey(ev) {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return false;
+    if (simple.open) {
+      if (ev.key === "Escape") {
+        simpleCloseOpenDialog();
+        return true;
+      }
+      return false;
+    }
+    if (state.settingsOpen || state.cmdkOpen) return false;
+    switch (ev.key) {
+      case "f":
+        simpleSetTab("files");
+        return true;
+      case "s":
+        simpleSetTab("symbols");
+        return true;
+      case "j":
+      case "ArrowDown":
+        if (ev.key === "ArrowDown" && !ev.shiftKey) return false;
+        simpleStep(1);
+        return true;
+      case "k":
+      case "ArrowUp":
+        if (ev.key === "ArrowUp" && !ev.shiftKey) return false;
+        simpleStep(-1);
+        return true;
+      case "g":
+        simpleToggleGraph(simple.current);
+        return true;
+      case "v":
+        simpleSetViewed(simple.current, !isFileLooked(simple.current));
+        return true;
+      case "u":
+        state.diffMode = state.diffMode === "split" ? "unified" : "split";
+        simpleRefreshMain();
+        return true;
+      case "o":
+        if (canFetchRemoteApi()) simpleShowOpenDialog();
+        return true;
+      case "/": {
+        const input = document.getElementById("sr-filter");
+        if (input) {
+          input.focus();
+          input.select();
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  document.addEventListener("click", (ev) => {
+    if (state.displayMode !== "simple") return;
+    const target = ev.target;
+    if (!target || typeof target.closest !== "function") return;
+    if (!target.closest("#simple-stage")) return;
+
+    if (simpleHandleOpenDialogClick(target)) return;
+
+    const tabBtn = target.closest("[data-sr-tab]");
+    if (tabBtn) {
+      simpleSetTab(tabBtn.dataset.srTab);
+      return;
+    }
+    const symBtn = target.closest("[data-sr-symbol]");
+    if (symBtn) {
+      const sym = simpleSymbols().find((s) => s.id === symBtn.dataset.srSymbol);
+      simpleJumpToSymbol(sym);
+      return;
+    }
+    const pickBtn = target.closest("[data-sr-pick-file]");
+    if (pickBtn) {
+      simple.symbol = null;
+      simpleJump(pickBtn.dataset.srPickFile, null);
+      return;
+    }
+    const stubEl = target.closest("[data-sr-stub]");
+    const nodeBtn = target.closest("[data-sr-gnode]");
+    const graphEl = target.closest("[data-sr-graph-of]");
+    if (stubEl && nodeBtn && graphEl) {
+      const path = graphEl.dataset.srGraphOf;
+      const cur = simple.stubs.get(path);
+      const same =
+        cur &&
+        cur.id === nodeBtn.dataset.srGnode &&
+        cur.dir === stubEl.dataset.srStub;
+      if (same) simple.stubs.delete(path);
+      else {
+        simple.stubs.set(path, {
+          id: nodeBtn.dataset.srGnode,
+          dir: stubEl.dataset.srStub,
+        });
+      }
+      simpleRefreshCard(path);
+      return;
+    }
+    const groupBtn = target.closest("[data-sr-ggroup]");
+    if (groupBtn && graphEl) {
+      const path = graphEl.dataset.srGraphOf;
+      if (!simple.graphExpanded.has(path)) {
+        simple.graphExpanded.set(path, new Set());
+      }
+      simple.graphExpanded.get(path).add(groupBtn.dataset.srGgroup);
+      simpleRefreshCard(path);
+      return;
+    }
+    const regroupBtn = target.closest("[data-sr-graph-regroup]");
+    if (regroupBtn) {
+      simple.graphExpanded.delete(regroupBtn.dataset.srGraphRegroup);
+      simpleRefreshCard(regroupBtn.dataset.srGraphRegroup);
+      return;
+    }
+    const gotoBtn = target.closest("[data-sr-goto]");
+    const jumpId = gotoBtn
+      ? gotoBtn.dataset.srGoto
+      : nodeBtn
+        ? nodeBtn.dataset.srGnode
+        : null;
+    if (jumpId) {
+      const node = simpleFindNode(jumpId);
+      if (node) {
+        const sym = simpleNodeAsSymbol(node);
+        if (simpleSymbolTarget(sym) !== null) simpleJumpToSymbol(sym);
+      }
+      return;
+    }
+    const allBtn = target.closest("[data-sr-graph-all]");
+    if (allBtn) {
+      const path = allBtn.dataset.srGraphAll;
+      if (simple.graphAll.has(path)) simple.graphAll.delete(path);
+      else simple.graphAll.add(path);
+      simpleRefreshCard(path);
+      return;
+    }
+    const graphBtn = target.closest("[data-sr-graph]");
+    if (graphBtn) {
+      simpleToggleGraph(graphBtn.dataset.srGraph);
+      return;
+    }
+    const collapseBtn = target.closest("[data-sr-collapse]");
+    if (collapseBtn) {
+      const path = collapseBtn.dataset.srCollapse;
+      if (simple.collapsed.has(path)) simple.collapsed.delete(path);
+      else simple.collapsed.add(path);
+      simpleRefreshCard(path);
+      return;
+    }
+    const loadBtn = target.closest("[data-sr-load]");
+    if (loadBtn) {
+      simple.loadedLarge.add(loadBtn.dataset.srLoad);
+      simpleRefreshCard(loadBtn.dataset.srLoad);
+      return;
+    }
+    if (target.closest("[data-sr-theme]")) {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", state.theme);
+      saveThemePreference(state.theme);
+      const bar = document.getElementById("sr-bar");
+      if (bar) bar.innerHTML = simpleBarHtml();
+      return;
+    }
+    if (target.closest("[data-sr-advanced]")) {
+      state.displayMode = simpleAdvancedMode();
+      renderAll();
+      return;
+    }
+    if (target.closest("[data-sr-home]")) {
+      state.displayMode = "home";
+      renderAll();
+      refreshQueueFromServer();
+      return;
+    }
+    if (target.closest("[data-sr-open]")) {
+      simpleShowOpenDialog();
+    }
+  });
+
+  document.addEventListener("change", (ev) => {
+    const target = ev.target;
+    if (!target || !target.dataset || !target.dataset.srViewed) return;
+    simpleSetViewed(target.dataset.srViewed, Boolean(target.checked));
+  });
+
+  document.addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!target || target.id !== "sr-filter") return;
+    simple.filter = target.value || "";
+    simpleRenderList();
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    const target = ev.target;
+    if (!target || target.id !== "sr-filter") return;
+    if (ev.key === "Escape") {
+      target.value = "";
+      simple.filter = "";
+      simpleRenderList();
+      target.blur();
+    } else if (ev.key === "Enter") {
+      const first = document.querySelector(
+        "#sr-list [data-sr-symbol], #sr-list button[data-sr-pick-file]",
+      );
+      if (first) first.click();
+      target.blur();
+    }
+  });
+
+  // ----- Open dialog: review something else without restarting -----
+
+  function simpleShowOpenDialog() {
+    if (!canFetchRemoteApi()) return;
+    const src = DATA.source || {};
+    simple.open = {
+      refs: null,
+      refsError: "",
+      busy: false,
+      status: "",
+      error: "",
+      text: "",
+      base: "",
+      head: "",
+      direct: false,
+      uncommitted: false,
+      repo: src.repo_path || "",
+    };
+    renderSimpleOpenDialog();
+    const input = document.getElementById("sr-open-text");
+    if (input) input.focus();
+    simpleLoadRefs();
+  }
+
+  function simpleCloseOpenDialog() {
+    if (simple.open && simple.open.busy) return;
+    simple.open = null;
+    renderSimpleOpenDialog();
+  }
+
+  async function simpleLoadRefs() {
+    const dlg = simple.open;
+    if (!dlg) return;
+    try {
+      const query = dlg.repo ? `?repo=${encodeURIComponent(dlg.repo)}` : "";
+      const res = await fetch(`/api/git/refs${query}`);
+      const data = await res.json();
+      if (simple.open !== dlg) return;
+      if (!res.ok) {
+        dlg.refsError = (data && data.error) || "Could not list branches.";
+      } else {
+        dlg.refs = data;
+        dlg.repo = data.repo_path || dlg.repo;
+        dlg.base = data.default_branch || "";
+        dlg.head = data.current_branch || "HEAD";
+      }
+    } catch (err) {
+      if (simple.open !== dlg) return;
+      dlg.refsError = `Could not list branches: ${err && err.message ? err.message : err}`;
+    }
+    simpleSyncOpenFields();
+    renderSimpleOpenDialog();
+  }
+
+  // Copies what is typed in the dialog into its state, so a re-render keeps it.
+  function simpleSyncOpenFields() {
+    const dlg = simple.open;
+    if (!dlg) return;
+    const read = (id, key) => {
+      const el = document.getElementById(id);
+      if (el && document.activeElement === el) dlg[key] = el.value;
+      else if (el && el.value && !dlg[key]) dlg[key] = el.value;
+    };
+    read("sr-open-text", "text");
+    read("sr-open-base", "base");
+    read("sr-open-head", "head");
+  }
+
+  function renderSimpleOpenDialog() {
+    const slot = document.getElementById("sr-dialog-slot");
+    if (!slot) return;
+    const dlg = simple.open;
+    if (!dlg) {
+      slot.innerHTML = "";
+      return;
+    }
+    const focusedId = document.activeElement ? document.activeElement.id : "";
+    const refs = dlg.refs;
+    const disabled = dlg.busy ? "disabled" : "";
+    let local;
+    if (refs) {
+      const options = []
+        .concat(
+          (refs.branches || []).map(
+            (b) =>
+              `<option value="${escapeHtml(b.name)}" label="${escapeHtml(`${b.kind === "remote" ? "remote" : "branch"} · ${b.relative}`)}"></option>`,
+          ),
+          (refs.tags || []).map(
+            (t) =>
+              `<option value="${escapeHtml(t.name)}" label="tag · ${escapeHtml(t.relative)}"></option>`,
+          ),
+          (refs.commits || []).map(
+            (c) =>
+              `<option value="${escapeHtml(c.short_sha)}" label="${escapeHtml(c.subject)}"></option>`,
+          ),
+        )
+        .join("");
+      const here = refs.current_branch || "this commit";
+      const quick = [
+        refs.dirty
+          ? `<button type="button" class="sr-btn" data-sr-open-spec="--uncommitted" ${disabled}>Uncommitted changes</button>`
+          : "",
+        refs.default_branch && refs.default_branch !== refs.current_branch
+          ? `<button type="button" class="sr-btn" data-sr-open-spec="${escapeHtml(`${refs.default_branch}...HEAD`)}" ${disabled}>${escapeHtml(here)} vs ${escapeHtml(refs.default_branch)}</button>`
+          : "",
+        `<button type="button" class="sr-btn" data-sr-open-spec="--commit" ${disabled}>Last commit</button>`,
+      ].join("");
+      local = `
+        <div class="sr-dialog-section">Local changes in <strong>${escapeHtml(refs.repo_name || "")}</strong></div>
+        <div class="sr-quick">${quick}</div>
+        <div class="sr-compare-row">
+          <label class="sr-field"><span>Base</span><input type="text" id="sr-open-base" list="sr-open-refs" value="${escapeHtml(dlg.base)}" placeholder="branch, tag or commit" autocomplete="off" spellcheck="false" ${disabled} /></label>
+          <button type="button" class="sr-btn sr-swap" data-sr-open-swap="1" title="Swap base and head" aria-label="Swap base and head" ${disabled}>⇄</button>
+          <label class="sr-field"><span>Head</span><input type="text" id="sr-open-head" list="sr-open-refs" value="${escapeHtml(dlg.head)}" placeholder="branch, tag or commit" autocomplete="off" spellcheck="false" ${disabled} /></label>
+          <button type="button" class="sr-btn sr-btn-primary" data-sr-open-compare="1" ${disabled}>Compare</button>
+        </div>
+        <datalist id="sr-open-refs">${options}</datalist>
+        <label class="sr-check-row"><input type="radio" name="sr-open-kind" data-sr-open-kind="merge" ${dlg.direct ? "" : "checked"} ${disabled} />Only what head added since it branched off base <span class="sr-dim">(like a pull request)</span></label>
+        <label class="sr-check-row"><input type="radio" name="sr-open-kind" data-sr-open-kind="direct" ${dlg.direct ? "checked" : ""} ${disabled} />Everything that differs between the two</label>
+        <label class="sr-check-row"><input type="checkbox" data-sr-open-uncommitted="1" ${dlg.uncommitted ? "checked" : ""} ${disabled} />Include uncommitted changes <span class="sr-dim">(head must be what is checked out)</span></label>`;
+    } else if (dlg.refsError) {
+      local = `<div class="sr-dialog-section">Local changes</div><div class="sr-dialog-note">${escapeHtml(dlg.refsError)}</div>`;
+    } else {
+      local = `<div class="sr-dialog-section">Local changes</div><div class="sr-dialog-note">Listing branches…</div>`;
+    }
+    const feedback = dlg.error
+      ? `<div class="sr-dialog-error" role="alert">${escapeHtml(dlg.error)}</div>`
+      : dlg.busy
+        ? `<div class="sr-dialog-status" role="status"><span class="sr-spinner" aria-hidden="true"></span>${escapeHtml(dlg.status || "Working")}…</div>`
+        : "";
+    slot.innerHTML = `<div class="sr-dialog-backdrop" data-sr-open-close="1">
+      <div class="sr-dialog" role="dialog" aria-modal="true" aria-label="Review something else">
+        <div class="sr-dialog-head"><strong>Review something else</strong><button type="button" class="sr-chev" data-sr-open-close="1" aria-label="Close" title="Close (Esc)" ${disabled}>×</button></div>
+        <div class="sr-dialog-section">Pull request</div>
+        <div class="sr-compare-row">
+          <label class="sr-field sr-field-wide"><span class="sr-visually-hidden">Pull request</span><input type="text" id="sr-open-text" value="${escapeHtml(dlg.text)}" placeholder="Paste a pull request URL, or type #123 or owner/repo#123" autocomplete="off" spellcheck="false" ${disabled} /></label>
+          <button type="button" class="sr-btn sr-btn-primary" data-sr-open-pr="1" ${disabled}>Open</button>
+        </div>
+        ${local}
+        ${feedback}
+      </div>
+    </div>`;
+    const again = focusedId ? document.getElementById(focusedId) : null;
+    if (again && typeof again.focus === "function") again.focus();
+  }
+
+  async function simpleOpenSpec(spec) {
+    const dlg = simple.open;
+    if (!dlg || dlg.busy) return;
+    simpleSyncOpenFields();
+    const trimmed = String(spec || "").trim();
+    if (!trimmed) {
+      dlg.error = "Say what to review first.";
+      renderSimpleOpenDialog();
+      return;
+    }
+    const repo = dlg.repo || "";
+    dlg.busy = true;
+    dlg.error = "";
+    dlg.status = "Starting";
+    renderSimpleOpenDialog();
+    const poll = setInterval(async () => {
+      try {
+        const res = await fetch("/api/compare/status");
+        const data = await res.json();
+        if (simple.open === dlg && dlg.busy && data && data.status) {
+          dlg.status = data.status;
+          renderSimpleOpenDialog();
+        }
+      } catch (_) {}
+    }, 400);
+    try {
+      const res = await fetch("/api/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ spec: trimmed, repo }),
+      });
+      const data = await res.json();
+      clearInterval(poll);
+      dlg.busy = false;
+      if (!res.ok) {
+        dlg.error =
+          (data && data.error) || `Could not open it (${res.status}).`;
+        renderSimpleOpenDialog();
+        return;
+      }
+      simple.open = null;
+      resetPayloadCachesAndState(data, "simple");
+      renderAll();
+    } catch (err) {
+      clearInterval(poll);
+      dlg.busy = false;
+      dlg.error = `Could not reach the server: ${err && err.message ? err.message : err}`;
+      renderSimpleOpenDialog();
+    }
+  }
+
+  function simpleHandleOpenDialogClick(target) {
+    const dlg = simple.open;
+    if (!dlg) return false;
+    if (!target.closest("#sr-dialog-slot")) return false;
+    const closeEl = target.closest("[data-sr-open-close]");
+    if (closeEl && (closeEl === target || closeEl.tagName === "BUTTON")) {
+      simpleCloseOpenDialog();
+      return true;
+    }
+    if (dlg.busy) return true;
+    const specBtn = target.closest("[data-sr-open-spec]");
+    if (specBtn) {
+      simpleOpenSpec(specBtn.dataset.srOpenSpec);
+      return true;
+    }
+    if (target.closest("[data-sr-open-pr]")) {
+      simpleSyncOpenFields();
+      const input = document.getElementById("sr-open-text");
+      simpleOpenSpec(input ? input.value : dlg.text);
+      return true;
+    }
+    if (target.closest("[data-sr-open-compare]")) {
+      simpleSubmitCompare();
+      return true;
+    }
+    if (target.closest("[data-sr-open-swap]")) {
+      const base = document.getElementById("sr-open-base");
+      const head = document.getElementById("sr-open-head");
+      if (base && head) {
+        dlg.base = head.value;
+        dlg.head = base.value;
+        renderSimpleOpenDialog();
+      }
+      return true;
+    }
+    const kind = target.closest("[data-sr-open-kind]");
+    if (kind) {
+      dlg.direct = kind.dataset.srOpenKind === "direct";
+      return true;
+    }
+    const unc = target.closest("[data-sr-open-uncommitted]");
+    if (unc) {
+      dlg.uncommitted = Boolean(unc.checked);
+      return true;
+    }
+    return true;
+  }
+
+  function simpleSubmitCompare() {
+    const dlg = simple.open;
+    if (!dlg) return;
+    const base = document.getElementById("sr-open-base");
+    const head = document.getElementById("sr-open-head");
+    dlg.base = base ? base.value.trim() : dlg.base;
+    dlg.head = head ? head.value.trim() : dlg.head;
+    if (!dlg.base || !dlg.head) {
+      dlg.error = "Choose both a base and a head.";
+      renderSimpleOpenDialog();
+      return;
+    }
+    if (/\s/.test(dlg.base) || /\s/.test(dlg.head)) {
+      dlg.error = "A branch, tag or commit cannot contain spaces.";
+      renderSimpleOpenDialog();
+      return;
+    }
+    const spec = `${dlg.base}${dlg.direct ? ".." : "..."}${dlg.head}${dlg.uncommitted ? " --include-uncommitted" : ""}`;
+    simpleOpenSpec(spec);
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (!simple.open || ev.key !== "Enter") return;
+    const target = ev.target;
+    if (!target || !target.id) return;
+    if (target.id === "sr-open-text") {
+      ev.preventDefault();
+      simpleOpenSpec(target.value);
+    } else if (target.id === "sr-open-base" || target.id === "sr-open-head") {
+      ev.preventDefault();
+      simpleSubmitCompare();
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (!simple.open || ev.key !== "Escape") return;
+    const target = ev.target;
+    if (target && target.closest && target.closest("#sr-dialog-slot")) {
+      ev.preventDefault();
+      simpleCloseOpenDialog();
+    }
+  });
+
   window.__UHDIFF_APP = {
     state,
+    simple,
     STORAGE_KEY,
     renderAll,
     buildLensModel,

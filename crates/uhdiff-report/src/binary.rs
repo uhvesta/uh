@@ -10,10 +10,12 @@ use std::path::Path;
 use std::thread;
 
 use crate::{
-    BorrowedDag, BorrowedDagEdge, BorrowedLines, BorrowedMembers, Dag, DagEdge, DagNode,
+    BorrowedDag, BorrowedDagEdge, BorrowedLines, BorrowedMembers, Dag, DagEdge, DagMember, DagNode,
     DagNodeKind, DagStats, ExternalBoundary,
 };
-use uhdiff_hir::edge::{Confidence, DispatchKind, ExternalKind, PossibleReason, UnresolvedCall};
+use uhdiff_hir::edge::{
+    Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
+};
 use uhdiff_mmap::rows::{DagEdgeRow, DagExtRow, DagNodeRow, DagStatsRow, DagUnresolvedRow, NO_STR};
 use uhdiff_mmap::{FlatArchive, FlatArchiveWriter, MappedFile, StringPoolBuilder, StringPoolView};
 
@@ -39,6 +41,21 @@ const TAG_STR_OFFSETS: u32 = 9;
 const TAG_STR_BYTES: u32 = 10;
 /// Section tag: optional nested `.uhdm` archive for `companion_types_dag`.
 const TAG_COMPANION_DAG: u32 = 12;
+/// Section tag: recursive-group member spans (`&[u32]`): for each node that has any, the node
+/// index, the span count, then per span `id_str, file_str, start_line, end_line, flags`
+/// (`flags` = node kind bits `| is_initializer << 2`). Absent in archives without groups.
+const TAG_DAG_MEMBER_SPANS: u32 = 13;
+
+/// Section tag: opaque external chains (`&[u32]`), [`OPAQUE_ROW_WORDS`] words per
+/// [`OpaqueChain`]: `file_str, line, expression_str, head_str, kind, calls`. Absent in archives
+/// without any.
+const TAG_DAG_OPAQUE: u32 = 14;
+
+/// Words per [`OpaqueChain`] in a `TAG_DAG_OPAQUE` section.
+const OPAQUE_ROW_WORDS: usize = 6;
+
+/// `kind_flags` bit for [`crate::DagNode::is_initializer`].
+const NODE_INITIALIZER_BIT: u32 = 1_u32 << 4_u32;
 
 /// Minimum edge count before spawning worker threads for parallel edge row encoding.
 const PARALLEL_EDGE_THRESHOLD: usize = 4096;
@@ -124,6 +141,7 @@ const fn encode_reason(reason: Option<PossibleReason>) -> u8 {
         Some(PossibleReason::DecoratorWrapped) => 7,
         Some(PossibleReason::ExternalShadowing) => 8,
         Some(PossibleReason::UnionMember) => 9,
+        Some(PossibleReason::ExternalPassthrough) => 10,
     }
 }
 
@@ -139,6 +157,7 @@ const fn decode_reason(val: u8) -> Option<PossibleReason> {
         7 => Some(PossibleReason::DecoratorWrapped),
         8 => Some(PossibleReason::ExternalShadowing),
         9 => Some(PossibleReason::UnionMember),
+        10 => Some(PossibleReason::ExternalPassthrough),
         _ => None,
     }
 }
@@ -363,7 +382,8 @@ fn build_borrowed_dag_archive(dag: &BorrowedDag<'_>) -> FlatArchiveWriter {
     );
     let mut node_rows = Vec::with_capacity(dag.nodes.len());
     let mut member_ids = Vec::with_capacity(dag.nodes.len());
-    for node in &dag.nodes {
+    let mut member_spans: Vec<u32> = Vec::new();
+    for (node_idx, node) in dag.nodes.iter().enumerate() {
         let id_str = pool.intern(node.id);
         let name_str = if node.name.as_ref() == node.id {
             id_str
@@ -406,6 +426,22 @@ fn build_borrowed_dag_archive(dag: &BorrowedDag<'_>) -> FlatArchiveWriter {
         if node.changed {
             kind_flags |= 1_u32 << 3_u32;
         }
+        if node.is_initializer {
+            kind_flags |= NODE_INITIALIZER_BIT;
+        }
+        if !node.member_spans.is_empty() {
+            member_spans.push(u32::try_from(node_idx).unwrap_or(u32::MAX));
+            member_spans.push(u32::try_from(node.member_spans.len()).unwrap_or(u32::MAX));
+            for member in &node.member_spans {
+                member_spans.push(pool.intern(member.id));
+                member_spans.push(pool.intern(member.file));
+                member_spans.push(member.start_line);
+                member_spans.push(member.end_line);
+                member_spans.push(
+                    encode_node_kind(member.kind) | (u32::from(member.is_initializer) << 2_u32),
+                );
+            }
+        }
         node_rows.push(DagNodeRow {
             id_str,
             name_str,
@@ -445,6 +481,20 @@ fn build_borrowed_dag_archive(dag: &BorrowedDag<'_>) -> FlatArchiveWriter {
         });
     }
 
+    let mut opaque_words: Vec<u32> = Vec::with_capacity(
+        dag.opaque_external_chains
+            .len()
+            .saturating_mul(OPAQUE_ROW_WORDS),
+    );
+    for chain in dag.opaque_external_chains {
+        opaque_words.push(pool.intern(&chain.file));
+        opaque_words.push(chain.line);
+        opaque_words.push(pool.intern(&chain.expression));
+        opaque_words.push(pool.intern(&chain.head));
+        opaque_words.push(encode_ext_kind(chain.kind));
+        opaque_words.push(chain.calls);
+    }
+
     let stats_row = [DagStatsRow {
         files_indexed: u64::try_from(dag.stats.files_indexed).unwrap_or(u64::MAX),
         callables: u64::try_from(dag.stats.callables).unwrap_or(u64::MAX),
@@ -461,6 +511,12 @@ fn build_borrowed_dag_archive(dag: &BorrowedDag<'_>) -> FlatArchiveWriter {
     writer.push_slice(TAG_DAG_INTRA, &intra_rows);
     writer.push_slice(TAG_DAG_UNRES, &unres_rows);
     writer.push_slice(TAG_DAG_STATS, &stats_row);
+    if !member_spans.is_empty() {
+        writer.push_slice(TAG_DAG_MEMBER_SPANS, &member_spans);
+    }
+    if !opaque_words.is_empty() {
+        writer.push_slice(TAG_DAG_OPAQUE, &opaque_words);
+    }
     writer.push_string_pool(TAG_STR_OFFSETS, TAG_STR_BYTES, &pool);
     if let Some(companion) = dag.companion_types_dag {
         let companion_borrowed = BorrowedDag::from_owned(companion);
@@ -501,6 +557,72 @@ fn decode_owned_edges(
         });
     }
     out
+}
+
+/// Fills [`DagNode::member_spans`] from a `TAG_DAG_MEMBER_SPANS` section.
+fn decode_member_spans(
+    spans: &[u32],
+    pool: StringPoolView<'_>,
+    nodes: &mut [DagNode],
+) -> Option<()> {
+    let mut iter = spans.iter().copied();
+    while let Some(node_idx) = iter.next() {
+        let count = u32_to_usize(iter.next()?);
+        let node = nodes.get_mut(u32_to_usize(node_idx))?;
+        node.member_spans.reserve(count.min(1024));
+        for _ in 0..count {
+            let id = pool.get(iter.next()?).to_owned();
+            let file = pool.get(iter.next()?).to_owned();
+            let start_line = iter.next()?;
+            let end_line = iter.next()?;
+            let flags = iter.next()?;
+            node.member_spans.push(DagMember {
+                id,
+                kind: decode_node_kind(flags),
+                file,
+                start_line,
+                end_line,
+                is_initializer: (flags & (1_u32 << 2_u32)) != 0,
+            });
+        }
+    }
+    Some(())
+}
+
+/// Decodes the [`OpaqueChain`]s of a `TAG_DAG_OPAQUE` section (`words`), whose strings are in
+/// `pool`. A trailing partial row is ignored.
+fn decode_opaque_chains(words: &[u32], pool: StringPoolView<'_>) -> Vec<OpaqueChain> {
+    words
+        .as_chunks::<OPAQUE_ROW_WORDS>()
+        .0
+        .iter()
+        .map(
+            |&[file_str, line, expression_str, head_str, kind, calls]| OpaqueChain {
+                file: pool.get(file_str).to_owned(),
+                line,
+                expression: pool.get(expression_str).to_owned(),
+                head: pool.get(head_str).to_owned(),
+                kind: decode_ext_kind(kind & 0xf_u32),
+                calls,
+            },
+        )
+        .collect()
+}
+
+/// The [`DagStats`] of a decoded archive: the counts its stats row stores, and the opaque
+/// call counts of `chains` (not stored: derived from the chains, as when the DAG is built).
+fn decode_stats(row: &DagStatsRow, chains: &[OpaqueChain]) -> DagStats {
+    DagStats {
+        files_indexed: usize::try_from(row.files_indexed).unwrap_or(usize::MAX),
+        callables: usize::try_from(row.callables).unwrap_or(usize::MAX),
+        edges: usize::try_from(row.edges).unwrap_or(usize::MAX),
+        unresolved: usize::try_from(row.unresolved).unwrap_or(usize::MAX),
+        opaque_external: 0,
+        untyped_stdlib: 0,
+        // The binary form does not carry the skipped-file list.
+        skipped_files: 0,
+    }
+    .with_opaque_chains(chains)
 }
 
 /// Decodes a validated [`FlatArchive`] into an owned [`Dag`] with 100% lossless round-trip parity.
@@ -557,7 +679,13 @@ fn decode_dag_archive(archive: &FlatArchive) -> io::Result<Dag> {
             is_test: (row.kind_flags & (1_u32 << 2_u32)) != 0,
             changed: (row.kind_flags & (1_u32 << 3_u32)) != 0,
             members,
+            is_initializer: (row.kind_flags & NODE_INITIALIZER_BIT) != 0,
+            member_spans: Vec::new(),
         });
+    }
+    if let Some(spans) = archive.section_slice::<u32>(TAG_DAG_MEMBER_SPANS) {
+        decode_member_spans(spans, pool, &mut nodes)
+            .ok_or_else(|| invalid("malformed DAG member spans section"))?;
     }
 
     let edges = decode_owned_edges(edge_rows, call_lines, pool);
@@ -584,23 +712,25 @@ fn decode_dag_archive(archive: &FlatArchive) -> io::Result<Dag> {
         });
     }
 
+    let opaque_external_chains = archive
+        .section_slice::<u32>(TAG_DAG_OPAQUE)
+        .map_or_else(Vec::new, |words| decode_opaque_chains(words, pool));
+
     let companion_types_dag = match archive.section_bytes(TAG_COMPANION_DAG) {
         Some(bytes) => Some(Box::new(Dag::read_binary(bytes)?)),
         None => None,
     };
 
+    let stats = decode_stats(&stats_row, &opaque_external_chains);
     Ok(Dag {
         nodes,
         edges,
         external_boundaries,
         intra_scc_edges,
         unresolved_internal,
-        stats: DagStats {
-            files_indexed: usize::try_from(stats_row.files_indexed).unwrap_or(usize::MAX),
-            callables: usize::try_from(stats_row.callables).unwrap_or(usize::MAX),
-            edges: usize::try_from(stats_row.edges).unwrap_or(usize::MAX),
-            unresolved: usize::try_from(stats_row.unresolved).unwrap_or(usize::MAX),
-        },
+        opaque_external_chains,
+        skipped_files: Vec::new(),
+        stats,
         companion_types_dag,
     })
 }
@@ -689,6 +819,8 @@ mod tests {
                 is_test: false,
                 changed: true,
                 members: vec!["pkg/a.java::pkg.A.run".to_owned()],
+                is_initializer: false,
+                member_spans: Vec::new(),
             },
             DagNode {
                 id: "scc::pkg/b.java::pkg.B.ping".to_owned(),
@@ -705,6 +837,25 @@ mod tests {
                     "pkg/b.java::pkg.B.ping".to_owned(),
                     "pkg/b.java::pkg.B.pong".to_owned(),
                 ],
+                is_initializer: false,
+                member_spans: vec![
+                    DagMember {
+                        id: "pkg/b.java::pkg.B.ping".to_owned(),
+                        kind: DagNodeKind::Callable,
+                        file: "pkg/b.java".to_owned(),
+                        start_line: 5,
+                        end_line: 9,
+                        is_initializer: false,
+                    },
+                    DagMember {
+                        id: "pkg/b.java::pkg.B.pong".to_owned(),
+                        kind: DagNodeKind::Declaration,
+                        file: "pkg/c.java".to_owned(),
+                        start_line: 30,
+                        end_line: 40,
+                        is_initializer: true,
+                    },
+                ],
             },
             DagNode {
                 id: "pkg/i.java::pkg.I.exec".to_owned(),
@@ -718,6 +869,8 @@ mod tests {
                 is_test: false,
                 changed: false,
                 members: vec!["pkg/i.java::pkg.I.exec".to_owned()],
+                is_initializer: true,
+                member_spans: Vec::new(),
             },
         ];
         let mut edges = Vec::with_capacity(edge_count);
@@ -776,25 +929,53 @@ mod tests {
             external_boundaries: Vec::new(),
             intra_scc_edges: Vec::new(),
             unresolved_internal: Vec::new(),
+            opaque_external_chains: Vec::new(),
+            skipped_files: Vec::new(),
             stats: DagStats {
                 files_indexed: 1,
                 callables: 1,
                 edges: 0,
                 unresolved: 0,
+                opaque_external: 0,
+                untyped_stdlib: 0,
+                skipped_files: 0,
             },
             companion_types_dag: None,
         };
+        let opaque_external_chains = vec![
+            OpaqueChain {
+                file: "pkg/a.java".to_owned(),
+                line: 21,
+                expression: "com/lib/Check.that().isEqualTo().isNotNull()".to_owned(),
+                head: "ext::com.lib.Check.that".to_owned(),
+                kind: ExternalKind::Dependency,
+                calls: 2,
+            },
+            OpaqueChain {
+                file: "pkg/a.java".to_owned(),
+                line: 22,
+                expression: "java/time/LocalDate.now().plusDays()".to_owned(),
+                head: "ext::java.time.LocalDate.now".to_owned(),
+                kind: ExternalKind::Stdlib,
+                calls: 1,
+            },
+        ];
         Dag {
             nodes,
             edges,
             external_boundaries,
             intra_scc_edges,
             unresolved_internal,
+            opaque_external_chains,
+            skipped_files: Vec::new(),
             stats: DagStats {
                 files_indexed: 3,
                 callables: 4,
                 edges: edge_count,
                 unresolved: 1,
+                opaque_external: 2,
+                untyped_stdlib: 1,
+                skipped_files: 0,
             },
             companion_types_dag: Some(Box::new(companion)),
         }

@@ -10,8 +10,10 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-index:uhdiff_index",
         "//crates/uhdiff-pipeline:uhdiff_pipeline",
         "//crates/uhdiff-report:uhdiff_report",
+        "//crates/uhdiff-resolve:uhdiff_resolve",
     ],
 )
 

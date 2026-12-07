@@ -10,7 +10,10 @@ use alloc::borrow::Cow;
 
 use serde::Serialize;
 
-use uhdiff_hir::edge::{Confidence, DispatchKind, ExternalKind, PossibleReason, UnresolvedCall};
+use uhdiff_hir::edge::{
+    Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
+};
+use uhdiff_hir::parse::discover::SkippedSource;
 
 /// Kind of node in the condensed DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -25,10 +28,37 @@ pub enum DagNodeKind {
     Declaration,
 }
 
+/// Serde helper: skips a `false` flag.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes the field by reference"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// One member of a recursive group, located on its own (see [`DagNode::member_spans`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DagMember {
+    /// The member's qualified name (as listed in [`DagNode::members`]).
+    pub id: String,
+    /// [`DagNodeKind::Callable`] or [`DagNodeKind::Declaration`].
+    pub kind: DagNodeKind,
+    /// The member's file relative path.
+    pub file: String,
+    /// The member's 1-based start line.
+    pub start_line: u32,
+    /// The member's 1-based end line.
+    pub end_line: u32,
+    /// Whether the member is a synthetic initializer (omitted if `false`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_initializer: bool,
+}
+
 /// A single node in [`DagReport::nodes`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DagNode {
-    /// Stable unique node identifier (qualified name or `"scc::<first_member>"`).
+    /// Stable unique node identifier (qualified name, or `"scc::<representative member>"`).
     pub id: String,
     /// Single callable or recursive SCC group.
     pub kind: DagNodeKind,
@@ -36,11 +66,11 @@ pub struct DagNode {
     pub name: String,
     /// Qualified display name.
     pub qualified_name: String,
-    /// Declaring file relative path.
+    /// Declaring file relative path (a group's representative member's file).
     pub file: String,
-    /// 1-based start line.
+    /// 1-based start line (a group's representative member's).
     pub start_line: u32,
-    /// 1-based end line.
+    /// 1-based end line (a group's representative member's).
     pub end_line: u32,
     /// Bottom-up topological layer (`0` for leaves, `1 + max(callee.topo_layer)` for callers).
     pub topo_layer: u32,
@@ -50,6 +80,14 @@ pub struct DagNode {
     pub changed: bool,
     /// Member qualified names (1 element for `Callable`, >= 2 for `RecursiveGroup`).
     pub members: Vec<String>,
+    /// Whether this node is a synthetic initializer: module, package or class initialization
+    /// code whose span runs from its first to its last statement (omitted if `false`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_initializer: bool,
+    /// Every member of a `RecursiveGroup` with its own file, lines and kind, in [`Self::members`]
+    /// order (omitted, and empty, for single-callable nodes).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub member_spans: Vec<DagMember>,
 }
 
 /// A directed edge in [`DagReport::edges`].
@@ -143,6 +181,45 @@ pub struct DagStats {
     pub edges: usize,
     /// Number of unresolved internal calls.
     pub unresolved: usize,
+    /// Number of call sites on values third-party code produced, whose type is unknown
+    /// ([`Dag::opaque_external_chains`] entries of kind `dependency`, each counted with its
+    /// `calls`). Not part of [`Self::unresolved`].
+    pub opaque_external: usize,
+    /// Number of call sites on values standard-library code produced, whose type the language
+    /// adapter's return-type table does not supply ([`Dag::opaque_external_chains`] entries
+    /// of kind `stdlib`): a gap in that table. Not part of [`Self::unresolved`].
+    pub untyped_stdlib: usize,
+    /// Number of source files that matched a language and are not in the graph
+    /// ([`Dag::skipped_files`]). Written only when it is not zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped_files: usize,
+}
+
+/// Whether `count` is zero (a counter the JSON form leaves out then).
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde's `skip_serializing_if` calls"
+)]
+const fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl DagStats {
+    /// Sets [`Self::opaque_external`] and [`Self::untyped_stdlib`] from `chains`.
+    #[must_use]
+    pub fn with_opaque_chains(mut self, chains: &[OpaqueChain]) -> Self {
+        self.opaque_external = 0;
+        self.untyped_stdlib = 0;
+        for chain in chains {
+            let calls = usize::try_from(chain.calls).unwrap_or(usize::MAX);
+            if chain.kind == ExternalKind::Stdlib {
+                self.untyped_stdlib = self.untyped_stdlib.saturating_add(calls);
+            } else {
+                self.opaque_external = self.opaque_external.saturating_add(calls);
+            }
+        }
+        self
+    }
 }
 
 /// Final condensed, topologically layered DAG report.
@@ -162,6 +239,16 @@ pub struct Dag {
     pub intra_scc_edges: Vec<DagEdge>,
     /// Unresolved internal call sites.
     pub unresolved_internal: Vec<UnresolvedCall>,
+    /// Chains of calls on values external code produced, whose type is unknown: library calls
+    /// on library objects, kept apart from [`Self::unresolved_internal`]. Sorted by
+    /// `(file, line, expression)`.
+    pub opaque_external_chains: Vec<OpaqueChain>,
+    /// Source files that matched a language and are not in the graph, with the reason
+    /// (unreadable, too large, binary content, parse failed), sorted by path. The graph is
+    /// incomplete by exactly these files. Left out of the JSON form when empty; the binary
+    /// form does not carry it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<SkippedSource>,
     /// Summary statistics.
     pub stats: DagStats,
     /// Companion type/schema DAG populated when `--layer both` is requested.
@@ -191,13 +278,31 @@ pub enum BorrowedMembers<'dag> {
     Many(Vec<&'dag str>),
 }
 
+/// Zero-copy borrowed serialization view of [`DagMember`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BorrowedDagMember<'dag> {
+    /// The member's qualified name.
+    pub id: &'dag str,
+    /// [`DagNodeKind::Callable`] or [`DagNodeKind::Declaration`].
+    pub kind: DagNodeKind,
+    /// The member's file relative path.
+    pub file: &'dag str,
+    /// The member's 1-based start line.
+    pub start_line: u32,
+    /// The member's 1-based end line.
+    pub end_line: u32,
+    /// Whether the member is a synthetic initializer (omitted if `false`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_initializer: bool,
+}
+
 /// Zero-copy borrowed serialization view of [`DagNode`].
 ///
 /// Field names, order, and serialization attributes match [`DagNode`] identically so
 /// `serde_json` produces byte-for-byte identical output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BorrowedDagNode<'dag> {
-    /// Stable unique node identifier (qualified name or `"scc::<first_member>"`).
+    /// Stable unique node identifier (qualified name, or `"scc::<representative member>"`).
     pub id: &'dag str,
     /// Single callable or recursive SCC group.
     pub kind: DagNodeKind,
@@ -219,6 +324,12 @@ pub struct BorrowedDagNode<'dag> {
     pub changed: bool,
     /// Member qualified names (1 element for `Callable`, >= 2 for `RecursiveGroup`).
     pub members: BorrowedMembers<'dag>,
+    /// Whether this node is a synthetic initializer (omitted if `false`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_initializer: bool,
+    /// Every member of a `RecursiveGroup`, located on its own (omitted when empty).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub member_spans: Vec<BorrowedDagMember<'dag>>,
 }
 
 /// Zero-copy borrowed serialization view of [`DagEdge`].
@@ -326,6 +437,11 @@ pub struct BorrowedDag<'dag> {
     pub intra_scc_edges: Vec<BorrowedDagEdge<'dag>>,
     /// Unresolved internal call sites.
     pub unresolved_internal: &'dag [UnresolvedCall],
+    /// Chains of calls on values external code produced, whose type is unknown.
+    pub opaque_external_chains: &'dag [OpaqueChain],
+    /// Source files that are not in the graph ([`Dag::skipped_files`]).
+    #[serde(skip_serializing_if = "<[SkippedSource]>::is_empty")]
+    pub skipped_files: &'dag [SkippedSource],
     /// Summary statistics.
     pub stats: DagStats,
     /// Companion type/schema DAG populated when `--layer both` is requested.
@@ -369,6 +485,19 @@ impl<'dag> BorrowedDag<'dag> {
                     [single] => BorrowedMembers::Single([single.as_str()]),
                     many => BorrowedMembers::Many(many.iter().map(String::as_str).collect()),
                 },
+                is_initializer: node.is_initializer,
+                member_spans: node
+                    .member_spans
+                    .iter()
+                    .map(|member| BorrowedDagMember {
+                        id: member.id.as_str(),
+                        kind: member.kind,
+                        file: member.file.as_str(),
+                        start_line: member.start_line,
+                        end_line: member.end_line,
+                        is_initializer: member.is_initializer,
+                    })
+                    .collect(),
             })
             .collect();
 
@@ -392,6 +521,8 @@ impl<'dag> BorrowedDag<'dag> {
             external_boundaries,
             intra_scc_edges,
             unresolved_internal: dag.unresolved_internal.as_slice(),
+            opaque_external_chains: dag.opaque_external_chains.as_slice(),
+            skipped_files: dag.skipped_files.as_slice(),
             stats: dag.stats.clone(),
             companion_types_dag: dag.companion_types_dag.as_deref(),
         }

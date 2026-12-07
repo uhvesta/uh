@@ -1161,7 +1161,7 @@ fn prescan_namespaces_cursor(
         let kind = child.kind_id();
         if kind == ks.preproc_include {
             *has_include = true;
-        } else if kind == ks.using_declaration && depth == 0 {
+        } else if (kind == ks.using_declaration || kind == ks.using_directive) && depth == 0 {
             let text = child.text(src);
             if let Some(rest) = text.trim_start().strip_prefix("using") {
                 let target_spec = rest
@@ -1171,7 +1171,11 @@ fn prescan_namespaces_cursor(
                     .trim();
                 let (scope, base) = split_scope(target_spec.trim_end_matches(';'));
                 let first = scope.first().map_or(base.as_str(), String::as_str).trim();
-                if !first.is_empty() && first != "std" && !scope.is_empty() {
+                if !first.is_empty()
+                    && first != "std"
+                    && !scope.is_empty()
+                    && macros::is_all_caps_macro(first)
+                {
                     if !namespaces.contains(first) {
                         let _: bool = namespaces.insert(first.to_owned());
                     }
@@ -1514,8 +1518,8 @@ impl Lowerer<'_> {
             self.enumeration(child);
         } else if kind == ks.alias_declaration {
             self.alias(child, tparams);
-        } else if kind == ks.using_declaration {
-            self.using_declaration(child);
+        } else if kind == ks.using_declaration || kind == ks.using_directive {
+            self.using_declaration(child, true);
         } else if kind == ks.type_definition {
             self.typedef(child, tparams);
         } else if kind == ks.function_definition {
@@ -1620,10 +1624,60 @@ impl Lowerer<'_> {
         self.using_decls = outer_usings;
     }
 
-    /// Records a `using ns::detail::sym;` declaration so bare calls to `sym` resolve through
-    /// its isolated namespace or scope qualifier.
-    fn using_declaration(&mut self, node: AstNode<'_>) {
-        let qual_kind = kinds().qualified_identifier;
+    /// Records a `using namespace ns;` directive or `using ns::sym;` declaration as an
+    /// [`Import`], while preserving isolated-namespace qualification for `using ns::detail::sym;`.
+    fn using_declaration(&mut self, node: AstNode<'_>, record_isolated: bool) {
+        let ks = kinds();
+        let qual_kind = ks.qualified_identifier;
+        let ident_kind = ks.identifier;
+        let is_directive = node.kind_id() == ks.using_directive
+            || node.named_child(0).is_some_and(|child| {
+                let prefix = self
+                    .src
+                    .get(node.start_byte()..child.start_byte())
+                    .unwrap_or("");
+                prefix
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|tok| tok == "namespace")
+            });
+        if is_directive {
+            let target_text = node
+                .named_child(0)
+                .filter(|child| {
+                    let ck = child.kind_id();
+                    ck == qual_kind || ck == ident_kind
+                })
+                .map(|child| self.text(child))
+                .or_else(|| {
+                    self.text(node)
+                        .trim_start()
+                        .strip_prefix("using")
+                        .and_then(|rest| rest.trim_start().strip_prefix("namespace"))
+                        .map(|rest| rest.trim().trim_end_matches(';'))
+                });
+            if let Some(raw) = target_text {
+                let (scope, base) = split_scope(raw);
+                let mut parts: Vec<String> = scope
+                    .iter()
+                    .map(|seg| strip_template_args(seg))
+                    .filter(|seg| !seg.is_empty())
+                    .collect();
+                let tail = strip_template_args(&base);
+                if !tail.is_empty() {
+                    parts.push(tail);
+                }
+                if !parts.is_empty() {
+                    self.hir.imports.push(Import::new(
+                        parts.join("::"),
+                        None,
+                        None,
+                        true,
+                        node.span(),
+                    ));
+                }
+            }
+            return;
+        }
         for_each_named_child(node, |child| {
             if child.kind_id() != qual_kind {
                 return;
@@ -1633,12 +1687,28 @@ impl Lowerer<'_> {
             if name.is_empty() || scope.is_empty() {
                 return;
             }
-            let qualifier = scope
+            let scope_segments: Vec<String> = scope
                 .iter()
-                .rev()
                 .map(|seg| strip_template_args(seg))
-                .find(|seg| self.isolated_ns_types.contains(seg.as_str()));
-            if let Some(qual) = qualifier {
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            if scope_segments.is_empty() {
+                return;
+            }
+            self.hir.imports.push(Import::new(
+                scope_segments.join("::"),
+                Some(name.clone()),
+                None,
+                false,
+                node.span(),
+            ));
+            if record_isolated
+                && let Some(qual) = scope_segments
+                    .iter()
+                    .rev()
+                    .find(|seg| self.isolated_ns_types.contains(seg.as_str()))
+                    .cloned()
+            {
                 drop(self.using_decls.insert(name, qual));
             }
         });
@@ -2999,6 +3069,10 @@ impl Lowerer<'_> {
         let node = AstNode::new(cursor.node());
         let ks = kinds();
         let kind = node.kind_id();
+        if kind == ks.using_declaration || kind == ks.using_directive {
+            self.using_declaration(node, false);
+            return;
+        }
         if ks.is_walk_leaf(kind) {
             return;
         }
@@ -3963,6 +4037,15 @@ impl Lowerer<'_> {
             .collect();
         if let Some(&last) = non_ns.last() {
             if !self.is_known_namespace(last) {
+                if non_ns.len() >= 2 && !self.type_names.contains(last) {
+                    return Some(
+                        non_ns
+                            .iter()
+                            .map(|seg| seg.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::"),
+                    );
+                }
                 return Some(last.clone());
             }
             if let Some(&isolated) = non_ns.iter().rev().find(|seg| {
@@ -6224,5 +6307,61 @@ mod tests {
         };
         assert_eq!(embedded("LazyBox"), vec!["T"]);
         assert_eq!(embedded("Handle"), vec!["Target"]);
+    }
+
+    #[test]
+    fn emits_using_imports_and_keeps_external_qualified_call_receivers() {
+        let source = concat!(
+            "using namespace kv::v1;\n",
+            "using kv::v1::Store;\n",
+            "namespace ws {\n",
+            "struct LocalSvc { static void Ping() {} };\n",
+            "void run() {\n",
+            "  using namespace extra::v2;\n",
+            "  auto stub = kv::v1::Store::NewStub(ch);\n",
+            "  auto s2 = Store::NewStub(ch);\n",
+            "  kv::v1::Admin::NewStub(ch)->Get();\n",
+            "  ws::LocalSvc::Ping();\n",
+            "  ext::LocalSvc::Ping();\n",
+            "}\n",
+            "}\n",
+        );
+        let hir = file(source).expect("valid C++ should extract");
+        let imports: Vec<(&str, Option<&str>, bool)> = hir
+            .imports
+            .iter()
+            .map(|imp| (imp.path.as_str(), imp.symbol.as_deref(), imp.is_glob))
+            .collect();
+        assert_eq!(
+            imports,
+            [
+                ("kv::v1", None, true),
+                ("kv::v1", Some("Store"), false),
+                ("extra::v2", None, true),
+            ]
+        );
+        assert!(hir.calls.iter().any(|call| {
+            call.callee == "NewStub"
+                && call.qualifier.as_deref() == Some("kv::v1::Store")
+                && call.qualifier_is_path
+        }));
+        assert!(hir.calls.iter().any(|call| {
+            call.callee == "NewStub"
+                && call.qualifier.as_deref() == Some("Store")
+                && call.qualifier_is_path
+        }));
+        assert!(hir.calls.iter().any(|call| {
+            call.callee == "Get" && call.qualifier.as_deref() == Some("kv::v1::Admin::NewStub(_)")
+        }));
+        assert!(hir.calls.iter().any(|call| {
+            call.callee == "Ping"
+                && call.qualifier.as_deref() == Some("LocalSvc")
+                && call.qualifier_is_path
+        }));
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "stub"
+                && matches!(&binding.source, BindingSource::CallReturn { expr, return_index: 0 }
+                    if expr == "kv::v1::Store::NewStub(_)")
+        }));
     }
 }

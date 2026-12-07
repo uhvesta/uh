@@ -66,6 +66,10 @@ struct FileBuilder {
     removed: u32,
     /// Whether git marked the file as binary.
     binary: bool,
+    /// Old file mode from an `old mode` header line.
+    old_mode: Option<String>,
+    /// New file mode from a `new mode` header line.
+    new_mode: Option<String>,
     /// Completed hunks for the current file.
     hunks: Vec<DiffHunk>,
     /// Hunk currently accumulating lines.
@@ -102,6 +106,14 @@ impl FileBuilder {
         if let Some(new_path) = line.strip_prefix("rename to ") {
             self.path = Some(new_path.trim().to_owned());
             self.change = FileChange::Renamed;
+            return;
+        }
+        if let Some(mode) = line.strip_prefix("old mode ") {
+            self.old_mode = Some(mode.trim().to_owned());
+            return;
+        }
+        if let Some(mode) = line.strip_prefix("new mode ") {
+            self.new_mode = Some(mode.trim().to_owned());
             return;
         }
         if line.starts_with("new file mode ") {
@@ -235,6 +247,8 @@ impl FileBuilder {
             added: self.added,
             removed: self.removed,
             binary: self.binary,
+            old_mode: self.old_mode.take(),
+            new_mode: self.new_mode.take(),
             hunks: mem::take(&mut self.hunks),
             new_lines: None,
         });

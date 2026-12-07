@@ -8,7 +8,7 @@ use uhdiff_hir::ids::FileId;
 use uhdiff_hir::parse::treesitter::Span;
 use uhdiff_index::interface_judge::lookup_scoped;
 use uhdiff_index::{TypeLookup, Workspace};
-use uhdiff_report::{Dag, DagEdge, DagNode, DagNodeKind, DagStats};
+use uhdiff_report::{Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats};
 
 use crate::csr::{CsrBuilder, CsrGraph, compute_topo_layers, tarjan_scc};
 
@@ -44,10 +44,18 @@ pub fn build(index: &Workspace) -> Dag {
     node_pairs.sort_by_key(|(scc_idx, _)| names.scc.get(*scc_idx).copied().unwrap_or(u32::MAX));
     let nodes: Vec<DagNode> = node_pairs.into_iter().map(|(_, node)| node).collect();
     let stats = DagStats {
-        files_indexed: index.files.len(),
+        // Under `--exclude-tests` the index knows the test files and leaves them out.
+        files_indexed: index
+            .files
+            .iter()
+            .filter(|file| !(index.meta.tests_excluded && file.is_test))
+            .count(),
         callables: num_types,
         edges: edges.len(),
         unresolved: 0,
+        opaque_external: 0,
+        untyped_stdlib: 0,
+        skipped_files: index.meta.skipped_files.len(),
     };
 
     Dag {
@@ -55,6 +63,8 @@ pub fn build(index: &Workspace) -> Dag {
         edges,
         external_boundaries: Vec::new(),
         unresolved_internal: Vec::new(),
+        opaque_external_chains: Vec::new(),
+        skipped_files: index.meta.skipped_files.clone(),
         stats,
         intra_scc_edges,
         companion_types_dag: None,
@@ -184,16 +194,16 @@ fn push_target_edges(
             candidates
         };
         let possible = (compatible.len() > 1).then_some(PossibleReason::AlternativeDefinition);
+        // A self reference (`type List struct { Next *List }`) is kept: it lands in
+        // `intra_scc_edges`, like a self-recursive call, never in the condensed edges.
         for to_idx in compatible {
-            if from_idx != to_idx {
-                raw_edges.push(RawEdge {
-                    from: from_idx,
-                    to: to_idx,
-                    dispatch,
-                    line,
-                    possible,
-                });
-            }
+            raw_edges.push(RawEdge {
+                from: from_idx,
+                to: to_idx,
+                dispatch,
+                line,
+                possible,
+            });
         }
     }
 }
@@ -363,10 +373,11 @@ fn build_type_nodes<'idx>(
     let mut nodes: Vec<(usize, DagNode)> = Vec::with_capacity(components.len());
 
     for (scc_idx, members) in components.iter().enumerate() {
+        // A group is named and located by its member with the smallest qualified name.
         let first = members
-            .first()
-            .copied()
-            .and_then(|tid| index.types.get(tid));
+            .iter()
+            .filter_map(|&tid| index.types.get(tid))
+            .min_by(|left, right| left.qualified_name.cmp(&right.qualified_name));
         let file = first
             .and_then(|decl| index.files.get(decl.file_id.idx()))
             .map_or_else(String::new, |indexed| indexed.rel_path.clone());
@@ -401,16 +412,38 @@ fn build_type_nodes<'idx>(
                     is_test,
                     changed: false,
                     members: member_names,
+                    is_initializer: false,
+                    member_spans: Vec::new(),
                 },
             ));
             continue;
         }
 
-        let mut member_names: Vec<String> = members
+        let mut member_spans: Vec<DagMember> = members
             .iter()
-            .filter_map(|&tid| index.types.get(tid).map(|decl| decl.qualified_name.clone()))
+            .filter_map(|&tid| index.types.get(tid))
+            .map(|decl| DagMember {
+                id: decl.qualified_name.clone(),
+                kind: DagNodeKind::Callable,
+                file: index
+                    .files
+                    .get(decl.file_id.idx())
+                    .map_or_else(String::new, |indexed| indexed.rel_path.clone()),
+                start_line: decl.span.start_line,
+                end_line: decl.span.end_line,
+                is_initializer: false,
+            })
             .collect();
-        member_names.sort();
+        member_spans.sort_by(|left, right| left.id.cmp(&right.id));
+        let member_names: Vec<String> = member_spans
+            .iter()
+            .map(|member| member.id.clone())
+            .collect();
+        // A group is test code when any member is.
+        let any_member_test = members
+            .iter()
+            .filter_map(|&tid| index.types.get(tid))
+            .any(|decl| decl.is_test);
 
         let lead = member_names.first().map_or("", String::as_str);
         let mut scc_id = String::with_capacity(10_usize.saturating_add(lead.len()));
@@ -428,9 +461,11 @@ fn build_type_nodes<'idx>(
                 start_line,
                 end_line,
                 topo_layer,
-                is_test,
+                is_test: any_member_test,
                 changed: false,
                 members: member_names,
+                is_initializer: false,
+                member_spans,
             },
         ));
     }

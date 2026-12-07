@@ -47,6 +47,7 @@
         </div>
 
         <div class="segmented-control" role="group" aria-label="Workspace mode" id="display-mode-switch">
+          <button type="button" class="seg-btn" data-display="simple" id="mode-simple" aria-pressed="false" title="Back to the simple review screen: files or symbols on the left, the diff on the right">Simple</button>
           <button type="button" class="seg-btn is-hidden" data-display="overview" id="mode-overview" aria-pressed="false" title="PR / Diff Overview">Overview</button>
           <button type="button" class="seg-btn is-active" data-display="reader" id="mode-reader" aria-pressed="true" title="Code Reader (g)">Reader</button>
           <button type="button" class="seg-btn" data-display="graph" id="mode-graph" aria-pressed="false" title="Interactive Graph Canvas (g)">Graph</button>
@@ -83,6 +84,9 @@
 
     <!-- Review Home Page (2 Lists: Pull Requests & Local Diffs) -->
     <section class="home-stage is-hidden" id="home-stage" aria-label="Review Queue Home"></section>
+
+    <!-- Simple Review Screen (Default): picker on the left, diff on the right -->
+    <section class="simple-stage is-hidden" id="simple-stage" aria-label="Review"></section>
 
     <!-- PR / Diff Pre-Code Overview Stage -->
     <section class="overview-stage is-hidden" id="overview-stage" aria-label="Review Overview"></section>

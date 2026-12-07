@@ -151,6 +151,7 @@ pub fn incremental_resolve(
         }
         if remapped_ok {
             remapped_out.unresolved.clone_from(&prev.output.unresolved);
+            remapped_out.opaque.clone_from(&prev.output.opaque);
         }
         if remapped_ok {
             let mut remapped_deps = Vec::with_capacity(prev.deps.len());
@@ -638,7 +639,7 @@ impl IncrementalSession {
         let (_, mut per_file) = calls::resolve_all_recording(ws, registry);
         let cached_overrides = calls::compute_all_overrides(ws, registry);
         let override_edges = calls::chain_override_edges(ws, &cached_overrides);
-        let generated_edges = calls::compute_generated_service_edges(ws);
+        let generated_edges = calls::compute_generated_service_edges(ws, registry);
         let out =
             calls::assemble_resolution_output(ws, &per_file, &generated_edges, &override_edges);
 
@@ -1464,11 +1465,12 @@ impl IncrementalSession {
         let t_overrides = Instant::now();
         let first_shifted_callable = remap.callables.first_shifted();
         if !hierarchy_changed && remap.callables.is_identity() {
-            // Exact reuse of override topology; refresh target start_line in case a body-only
-            // edit shifted line numbers in an edited file.
+            // Exact reuse of override topology; refresh the overridden declaration's start_line
+            // (an override edge's line, `calls::chain_override_edges`) in case a body-only edit
+            // shifted line numbers in an edited file.
             for edge in &mut self.override_edges {
-                if let Some(target) = new.callables.get(edge.to.idx()) {
-                    edge.line = target.span.start_line;
+                if let Some(base) = new.callables.get(edge.from.idx()) {
+                    edge.line = base.span.start_line;
                 }
             }
         } else if !hierarchy_changed {
@@ -1483,8 +1485,8 @@ impl IncrementalSession {
                 {
                     edge.to = CallableId(nt);
                 }
-                if let Some(target) = new.callables.get(edge.to.idx()) {
-                    edge.line = target.span.start_line;
+                if let Some(base) = new.callables.get(edge.from.idx()) {
+                    edge.line = base.span.start_line;
                 }
             }
             let mut next_overrides = remap
@@ -1549,10 +1551,9 @@ impl IncrementalSession {
             self.cached_overrides = next_overrides;
             self.override_edges = calls::chain_override_edges(new, &self.cached_overrides);
         }
-        if (hierarchy_changed || !remap.callables.is_identity())
-            && (!new.generated_rpcs.is_empty() || !self.generated_edges.is_empty())
-        {
-            self.generated_edges = calls::compute_generated_service_edges(new);
+        // Registration calls are evidence for these edges, so any edit can change them.
+        if !new.generated_rpcs.is_empty() || !self.generated_edges.is_empty() {
+            self.generated_edges = calls::compute_generated_service_edges(new, registry);
         }
         timing.overrides_ms = t_overrides.elapsed().as_secs_f64() * 1e3_f64;
 
@@ -2141,6 +2142,8 @@ mod structural_regression_tests {
                 .collect()
         };
         assert_eq!(override_lines(&inc_out), override_lines(&cold_out));
-        assert_eq!(override_lines(&inc_out), vec![15]);
+        // An override edge's line is the overridden declaration's (`Handler.handle`, line 2 of
+        // the `from` file), never the implementation's line in another file.
+        assert_eq!(override_lines(&inc_out), vec![2]);
     }
 }

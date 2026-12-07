@@ -18,11 +18,13 @@
 //! - Nested `def`s are callables named `outer.inner`.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::mem;
 
 use seated_tree::SeatedTree;
+use uhdiff_hir::edge::PossibleReason;
 use uhdiff_hir::hir::{
-    self, Binding, BindingSource, CallSite, Callable, CallableKind, Field, Import, Param, TypeDecl,
-    TypeKind,
+    self, Binding, BindingSource, CallSite, Callable, CallableKind, Field, GeneratedName, Import,
+    Param, TypeDecl, TypeKind,
 };
 use uhdiff_hir::parse::treesitter::{ParseError, ParsedTree, Span};
 
@@ -30,6 +32,16 @@ use crate::ast::{
     AstNode, TreeCursor, def_parts, fields, first_child, for_each_child, for_each_child_cursor,
     kinds, parse_with, two_fields,
 };
+
+/// Bazel's `native` module, which holds the native rules (`native.cc_library`).
+const NATIVE: &str = "native";
+
+/// Callee of a call through a value (`f()` with `f` a parameter): `f.__call__()`, the
+/// convention the Python adapter shares.
+const CALL_DUNDER: &str = "__call__";
+
+/// Marks a module-level lambda among [`FileTables::factory_candidates`] (not an identifier).
+const LAMBDA: &str = "<lambda>";
 
 /// How many module-level `a = b` aliases a struct member is followed through.
 const MAX_ALIAS_HOPS: u8 = 4;
@@ -45,20 +57,31 @@ const RULE_DEF_FNS: &[&str] = &[
     "transition",
 ];
 
+/// The [`CALLBACK_KWARGS`] whose function Bazel itself runs for the rule or attribute that
+/// lists it, whatever call they are written in (`attr.label(cfg = _transition)`): a call.
+/// Any other callback keyword of a plain call names a value (`sorted(xs, key = _key)`).
+const BAZEL_RUN_KWARGS: &[&str] = &["aspects", "cfg", "implementation", "init", "subrules"];
+
 /// Keyword arguments whose identifier value is a function reference invoked by the callee.
+/// Bazel's `cfg` (a transition), `aspects`, `subrules` and `init` (a provider's initializer)
+/// name rule-like callables Bazel runs for the rule or attribute that lists them.
 const CALLBACK_KWARGS: &[&str] = &[
+    "aspects",
     "callback",
+    "cfg",
     "cmp",
     "comparator",
     "fn",
     "func",
     "handler",
     "implementation",
+    "init",
     "initializer",
     "key",
     "mapper",
     "pred",
     "predicate",
+    "subrules",
     "transform",
 ];
 
@@ -97,7 +120,56 @@ struct FileTables {
     aliases: BTreeMap<String, String>,
     /// How many module-level assignments bind each name.
     assignment_counts: BTreeMap<String, u32>,
+    /// Module-level `name = factory(_impl, ...)` assignments that pass a function of this
+    /// file to a non-builtin call: candidate rule factories, with the identifiers passed.
+    factory_candidates: Vec<(String, Vec<String>)>,
+    /// Module-level names bound to the result of a rule factory call
+    /// (`add_test = unittest.make(_add_test_impl)`): callables that run the factory call
+    /// and, through it, the functions it was handed.
+    factories: BTreeSet<String>,
+    /// Module-level `name = ns.member` assignments of a function-named member: candidate
+    /// re-exports, with the namespace identifier.
+    member_alias_candidates: Vec<(String, String)>,
+    /// Module-level re-exports of a member of a loaded namespace or of a struct of this file
+    /// (`join = paths.join`): callables that call the member.
+    member_aliases: BTreeSet<String>,
+    /// Implementation functions of rule-like definitions: function name -> (the Bazel
+    /// context type it is handed, that parameter's position).
+    impl_ctx: BTreeMap<String, (&'static str, usize)>,
+    /// Module-level `NAME = {"k": f, ...}` / `NAME = [f, g]` literals with identifier
+    /// values: candidate dispatch tables, with those identifiers.
+    table_candidates: Vec<(String, Vec<String>)>,
+    /// Module-level dispatch tables: a once-assigned dict or list literal -> the functions of
+    /// this file, and the loaded function-named symbols, among its values. `TABLE[k]()`
+    /// calls one of them.
+    function_tables: BTreeMap<String, Vec<String>>,
 }
+
+/// The Bazel context type a definition function hands its implementation, and the
+/// parameter that receives it (`aspect` implementations take `(target, ctx)`).
+fn definer_ctx(definer: &str) -> Option<(&'static str, usize)> {
+    match definer {
+        "rule" | "subrule" => Some(("ctx", 0)),
+        "aspect" => Some(("ctx", 1)),
+        "repository_rule" => Some(("repository_ctx", 0)),
+        "module_extension" => Some(("module_ctx", 0)),
+        _ => None,
+    }
+}
+
+/// The Bazel context type conventionally held by a parameter named `name`.
+fn conventional_ctx(name: &str) -> Option<&'static str> {
+    match name {
+        "ctx" => Some("ctx"),
+        "rctx" | "repo_ctx" | "repository_ctx" => Some("repository_ctx"),
+        "mctx" | "module_ctx" => Some("module_ctx"),
+        _ => None,
+    }
+}
+
+/// The module under which calls on Bazel's context objects are named
+/// (`ext::bazel.ctx.actions.run`, `ext::bazel.repository_ctx.execute`).
+const BAZEL_API: &str = "bazel";
 
 /// One lexical function scope while walking bodies.
 #[derive(Debug)]
@@ -108,8 +180,27 @@ struct Scope {
     nested: BTreeMap<String, String>,
     /// Parameters and local variables (shadow file-level names).
     locals: BTreeSet<String>,
+    /// Names assigned in the body (a subset of `locals`; parameters are not listed).
+    assigned: BTreeSet<String>,
+    /// Parameters holding one of Bazel's context objects, with its type (`ctx`,
+    /// `repository_ctx`, `module_ctx`).
+    ctx_params: BTreeMap<String, &'static str>,
     /// Span of the whole function (binding visibility scope).
     span: Span,
+}
+
+impl Scope {
+    /// A scope for the callable at `callable` with the given locals.
+    const fn new(callable: usize, nested: BTreeMap<String, String>, span: Span) -> Self {
+        Self {
+            callable,
+            nested,
+            locals: BTreeSet::new(),
+            assigned: BTreeSet::new(),
+            ctx_params: BTreeMap::new(),
+            span,
+        }
+    }
 }
 
 /// Mutable lowering state for one file.
@@ -123,6 +214,26 @@ struct Lowerer<'src> {
     scopes: Vec<Scope>,
     /// Output HIR.
     hir: hir::File,
+    /// Index of the file's `module_init` initializer ([`Callable::is_initializer`]), which
+    /// owns the call sites of module-level code (BUILD targets, `MODULE.bazel` directives,
+    /// `.bzl` top-level initializers), once one was needed.
+    module_init: Option<usize>,
+    /// Span of the module-level statement being lowered, outside any function scope.
+    init_stmt: Option<Span>,
+    /// First through last module-level statement holding a call `module_init` owns.
+    init_span: Option<Span>,
+    /// Loop variables of the comprehensions being walked, innermost last: local to the
+    /// comprehension, they shadow every outer name only inside it.
+    comp_locals: Vec<BTreeSet<String>>,
+    /// Set while lowering a rule-like definition or a rule factory call
+    /// (`x = rule(implementation = _impl)`, `x_test = unittest.make(_impl)`): the functions
+    /// it is handed run when the defined callable does, so they are its calls, not
+    /// references.
+    defining: bool,
+    /// `proto_library` targets of the file: name -> `srcs` literals.
+    proto_srcs: BTreeMap<String, Vec<String>>,
+    /// `go_proto_library` targets of the file: `(importpath, proto target labels)`.
+    go_protos: Vec<(String, Vec<String>)>,
 }
 
 /// Parses Starlark source text and lowers it directly into a [`hir::File`].
@@ -149,8 +260,20 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
         tables: collect_tables(root, source),
         scopes: Vec::new(),
         hir: hir::File::default(),
+        module_init: None,
+        init_stmt: None,
+        init_span: None,
+        comp_locals: Vec::new(),
+        defining: false,
+        proto_srcs: BTreeMap::new(),
+        go_protos: Vec::new(),
     };
     lowerer.lower_module(root);
+    if let (Some(idx), Some(span)) = (lowerer.module_init, lowerer.init_span)
+        && let Some(init) = lowerer.hir.callables.get_mut(idx)
+    {
+        init.span = span;
+    }
     lowerer.hir
 }
 
@@ -221,6 +344,22 @@ fn collect_tables(root: AstNode<'_>, source: &str) -> FileTables {
             return;
         };
         let expr_kind = expr.kind_id();
+        let use_call = if expr_kind == ks.assignment {
+            expr.child_by_field_id(fs.right)
+        } else {
+            Some(expr)
+        };
+        if let Some((label, symbol)) = use_call.and_then(|call_node| symbol_use(call_node, source))
+        {
+            let _: &mut LoadedSym =
+                tables
+                    .loads
+                    .entry(symbol.clone())
+                    .or_insert_with(|| LoadedSym {
+                        symbol,
+                        kind: classify_label(&label),
+                    });
+        }
         if expr_kind == ks.call {
             let (func, args) = two_fields(expr, fs.function, fs.arguments);
             if func.is_some_and(|func_node| {
@@ -235,7 +374,167 @@ fn collect_tables(root: AstNode<'_>, source: &str) -> FileTables {
             // Other top-level expressions declare nothing.
         }
     });
+    let defs: BTreeSet<String> = tables.top_fns.clone();
+    for (name, idents) in mem::take(&mut tables.factory_candidates) {
+        if tables.assignment_counts.get(&name) == Some(&1)
+            && !defs.contains(&name)
+            && idents
+                .iter()
+                .any(|ident| ident == LAMBDA || defs.contains(ident))
+        {
+            let _: bool = tables.top_fns.insert(name.clone());
+            let _: bool = tables.factories.insert(name);
+        }
+    }
+    for (name, object) in mem::take(&mut tables.member_alias_candidates) {
+        if tables.assignment_counts.get(&name) == Some(&1)
+            && !tables.top_fns.contains(&name)
+            && (tables.loads.contains_key(&object) || tables.structs.contains_key(&object))
+        {
+            let _: bool = tables.top_fns.insert(name.clone());
+            let _: bool = tables.member_aliases.insert(name);
+        }
+    }
+    for (name, idents) in mem::take(&mut tables.table_candidates) {
+        if tables.assignment_counts.get(&name) != Some(&1) || tables.top_fns.contains(&name) {
+            continue;
+        }
+        let mut entries: Vec<String> = Vec::new();
+        for ident in idents {
+            let is_function = tables.top_fns.contains(&ident)
+                || (is_function_name(&ident) && tables.loads.contains_key(&ident));
+            if is_function && !entries.contains(&ident) {
+                entries.push(ident);
+            }
+        }
+        if !entries.is_empty() {
+            drop(tables.function_tables.insert(name, entries));
+        }
+    }
     tables
+}
+
+/// The identifiers among the values of a dict literal or the elements of a list or tuple
+/// literal, with their nodes, in source order; empty for any other expression.
+fn literal_value_idents(literal: AstNode<'_>) -> Vec<AstNode<'_>> {
+    let ks = kinds();
+    let fs = fields();
+    let kind = literal.kind_id();
+    let mut out = Vec::new();
+    if kind == ks.dictionary {
+        for_each_child(literal, |pair| {
+            if pair.kind_id() == ks.pair
+                && let Some(value) = pair.child_by_field_id(fs.value)
+                && value.kind_id() == ks.identifier
+            {
+                out.push(value);
+            }
+        });
+    } else if kind == ks.list || kind == ks.tuple {
+        for_each_child(literal, |elem| {
+            if elem.kind_id() == ks.identifier {
+                out.push(elem);
+            }
+        });
+    } else {
+        // No literal table.
+    }
+    out
+}
+
+/// Whether a namespace member named `name` may be a function: Starlark spells functions
+/// in `snake_case`, constants in `UPPER_CASE` and providers in `CamelCase`.
+fn is_function_name(name: &str) -> bool {
+    name.trim_start_matches('_')
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+}
+
+/// `MODULE.bazel` directives that name a `.bzl` symbol by label: `use_extension(label, name)`
+/// and `use_repo_rule(label, name)` load `name` from `label` like `load()` does.
+const SYMBOL_USE_FNS: &[&str] = &["use_extension", "use_repo_rule"];
+
+/// Returns `(label, symbol)` for a `use_extension("//pkg:f.bzl", "ext")` /
+/// `use_repo_rule(...)` call whose label and symbol are string literals.
+fn symbol_use(call: AstNode<'_>, source: &str) -> Option<(String, String)> {
+    let ks = kinds();
+    if !simple_callee(call, source).is_some_and(|callee| SYMBOL_USE_FNS.contains(&callee)) {
+        return None;
+    }
+    let args = call.child_by_field_id(fields().arguments)?;
+    let mut strings = Vec::new();
+    for_each_child(args, |arg| {
+        if arg.kind_id() == ks.string && strings.len() < 2 {
+            strings.push(strip_quotes(arg.text(source)));
+        }
+    });
+    let mut it = strings.into_iter();
+    let (label, symbol) = (it.next()?, it.next()?);
+    (!symbol.is_empty()).then_some((label, symbol))
+}
+
+/// The builtin type of a literal expression (`"x"` is a `str`, `[...]` a `list`).
+fn literal_type(node: AstNode<'_>, source: &str) -> Option<&'static str> {
+    let ks = kinds();
+    let kind = node.kind_id();
+    if ks.is_plain_string(node, kind, source) || kind == ks.string {
+        Some("str")
+    } else if kind == ks.list || kind == ks.list_comprehension {
+        Some("list")
+    } else if kind == ks.dictionary || kind == ks.dictionary_comprehension {
+        Some("dict")
+    } else if kind == ks.tuple {
+        Some("tuple")
+    } else if kind == ks.integer {
+        Some("int")
+    } else if kind == ks.float {
+        Some("float")
+    } else if kind == ks.true_kw || kind == ks.false_kw {
+        Some("bool")
+    } else {
+        None
+    }
+}
+
+/// Collects the names an assignment or loop target binds (`a`, `a, (b, c)`, `[a, b]`).
+fn collect_target_names(target: AstNode<'_>, source: &str, out: &mut Vec<String>) {
+    let ks = kinds();
+    let kind = target.kind_id();
+    if kind == ks.identifier {
+        out.push(target.text(source).to_owned());
+    } else if kind == ks.pattern_list
+        || kind == ks.tuple_pattern
+        || kind == ks.list_pattern
+        || kind == ks.tuple
+        || kind == ks.list
+    {
+        for_each_child(target, |child| collect_target_names(child, source, out));
+    } else {
+        // Subscripts and attributes (`d[k] = v`, `s.x = v`) bind no name.
+    }
+}
+
+/// Returns the identifiers passed as arguments of `call` (positionally or by keyword).
+fn ident_args(call: AstNode<'_>, source: &str) -> Vec<String> {
+    let ks = kinds();
+    let fs = fields();
+    let mut out = Vec::new();
+    if let Some(args) = call.child_by_field_id(fs.arguments) {
+        for_each_child(args, |arg| {
+            let value = if arg.kind_id() == ks.keyword_argument {
+                arg.child_by_field_id(fs.value)
+            } else {
+                Some(arg)
+            };
+            if let Some(val) = value
+                && val.kind_id() == ks.identifier
+            {
+                out.push(val.text(source).to_owned());
+            }
+        });
+    }
+    out
 }
 
 /// Records the symbols bound by one `load(label, "sym", alias = "sym")` argument list.
@@ -290,6 +589,75 @@ fn collect_load_args(args: AstNode<'_>, source: &str, loads: &mut BTreeMap<Strin
     }
 }
 
+/// Records what a module-level `name = <value>` may make a callable of: a re-export of a
+/// namespace member (`join = paths.join`), a lambda, a function alias (`_a = _f`) or a rule
+/// factory call passing a function (`x_test = unittest.make(_impl)`). Returns `true` when the
+/// value is not a call, so there is nothing more to record.
+fn collect_value_candidates(
+    name: &str,
+    right: AstNode<'_>,
+    source: &str,
+    tables: &mut FileTables,
+) -> bool {
+    let ks = kinds();
+    let fs = fields();
+    let right_kind = right.kind_id();
+    if right_kind == ks.attribute {
+        // `join = paths.join`: a re-export of a namespace member, a function when the
+        // namespace is loaded or a struct of this file (`tables.structs`, known only once the
+        // whole file was scanned; see `collect_tables`).
+        if let (Some(object), Some(member)) = two_fields(right, fs.object, fs.attribute)
+            && object.kind_id() == ks.identifier
+            && is_function_name(member.text(source))
+        {
+            tables
+                .member_alias_candidates
+                .push((name.to_owned(), object.text(source).to_owned()));
+        }
+        return true;
+    }
+    if right_kind == ks.lambda {
+        // `f = lambda x: g(x)` is a function `f` whose body runs when `f` is called.
+        tables
+            .factory_candidates
+            .push((name.to_owned(), vec![LAMBDA.to_owned()]));
+        return true;
+    }
+    if right_kind == ks.identifier {
+        drop(
+            tables
+                .aliases
+                .insert(name.to_owned(), right.text(source).to_owned()),
+        );
+        return true;
+    }
+    if right_kind != ks.call {
+        let idents: Vec<String> = literal_value_idents(right)
+            .into_iter()
+            .map(|value| value.text(source).to_owned())
+            .collect();
+        if !idents.is_empty() {
+            tables.table_candidates.push((name.to_owned(), idents));
+        }
+        return true;
+    }
+    if let Some(func_node) = right.child_by_field_id(fs.function) {
+        let func_kind = func_node.kind_id();
+        let callee = func_node.text(source);
+        let builtin = func_kind == ks.identifier
+            && (crate::is_global_function(callee)
+                || RULE_DEF_FNS.contains(&callee)
+                || callee == "provider");
+        if (func_kind == ks.identifier || func_kind == ks.attribute) && !builtin {
+            let idents = ident_args(right, source);
+            if !idents.is_empty() {
+                tables.factory_candidates.push((name.to_owned(), idents));
+            }
+        }
+    }
+    false
+}
+
 /// Records module-level rule callables, struct tables, providers and rule types.
 fn collect_assignment(assign: AstNode<'_>, source: &str, tables: &mut FileTables) {
     let ks = kinds();
@@ -320,14 +688,13 @@ fn collect_assignment(assign: AstNode<'_>, source: &str, tables: &mut FileTables
         None
     };
 
-    let right_kind = right.kind_id();
-    if left_kind == ks.identifier && right_kind == ks.identifier {
-        if let Some(name) = first_name {
-            drop(tables.aliases.insert(name, right.text(source).to_owned()));
-        }
+    if left_kind == ks.identifier
+        && let Some(name) = first_name.as_deref()
+        && collect_value_candidates(name, right, source, tables)
+    {
         return;
     }
-    if right_kind != ks.call {
+    if right.kind_id() != ks.call {
         return;
     }
     let (func, args) = two_fields(right, fs.function, fs.arguments);
@@ -341,11 +708,26 @@ fn collect_assignment(assign: AstNode<'_>, source: &str, tables: &mut FileTables
         return;
     };
     if RULE_DEF_FNS.contains(&callee) && left_kind == ks.identifier {
+        let positional = args
+            .and_then(first_child)
+            .filter(|arg| arg.kind_id() == ks.identifier);
+        if let Some(ctx) = definer_ctx(callee)
+            && let Some(implementation) = kwarg(right, source, "implementation").or(positional)
+            && implementation.kind_id() == ks.identifier
+        {
+            let _: Option<(&str, usize)> = tables
+                .impl_ctx
+                .insert(implementation.text(source).to_owned(), ctx);
+        }
         if rule_provider_refs(right, source).is_some() {
             let _: bool = tables.type_names.insert(name.clone());
         }
         let _: bool = tables.top_fns.insert(name);
     } else if callee == "provider" {
+        // `Info, _new_info = provider(init = _init)`: calling `Info` runs `_init`.
+        if kwarg(right, source, "init").is_some() {
+            let _: bool = tables.top_fns.insert(name.clone());
+        }
         let _: bool = tables.type_names.insert(name);
     } else if callee == "struct" && left_kind == ks.identifier {
         let mut members = BTreeMap::new();
@@ -381,7 +763,9 @@ fn classify_label(label: &str) -> LabelKind {
         if !repo.is_empty() {
             return LabelKind::External(label.to_owned());
         }
-        return LabelKind::Workspace(format!("//{rest}"));
+        // `@//` and `@@//`: the main repository, which for a file of a nested repository
+        // may be an enclosing one; the index tells them from the file's own `//`.
+        return LabelKind::Workspace(format!("@//{rest}"));
     }
     if label.starts_with("//") {
         return LabelKind::Workspace(label.to_owned());
@@ -515,9 +899,11 @@ impl Lowerer<'_> {
         let file_span = root.span();
         for_each_child(root, |child| {
             if child.kind_id() == ks.function_definition {
+                self.init_stmt = None;
                 self.lower_def(child, None);
                 return;
             }
+            self.init_stmt = Some(child.span());
             let Some(expr) = statement_expr(child) else {
                 self.walk(child);
                 return;
@@ -528,9 +914,108 @@ impl Lowerer<'_> {
             } else if expr_kind == ks.assignment {
                 self.lower_top_assignment(expr, file_span);
             } else {
+                if expr_kind == ks.call {
+                    self.record_build_fact(expr);
+                }
                 self.walk(expr);
             }
         });
+        self.init_stmt = None;
+        self.emit_proto_bindings();
+    }
+
+    /// Records what a module-level call of a build or root file states about the workspace
+    /// layout, for the index:
+    /// - `module(name =, repo_name =)` and `workspace(name =)`: the repository's names for
+    ///   itself; `local_path_override(module_name =, path =)` and
+    ///   `local_repository(name =, path =)`: another repository kept in a workspace
+    ///   directory ([`hir::GENERATED_REPO_BINDING`]);
+    /// - `proto_library(name =, srcs = [...])` and `go_proto_library(importpath =, proto =)`
+    ///   (also `go_grpc_library`, `protos = [...]`): the Go import path of a `.proto` file's
+    ///   generated code ([`Self::emit_proto_bindings`]).
+    fn record_build_fact(&mut self, call: AstNode<'_>) {
+        let Some(callee) = simple_callee(call, self.source) else {
+            return;
+        };
+        let text = |key: &str| {
+            kwarg(call, self.source, key)
+                .filter(|value| kinds().is_plain_string(*value, value.kind_id(), self.source))
+                .map(|value| strip_quotes(value.text(self.source)))
+                .filter(|value| !value.is_empty())
+        };
+        let texts = |key: &str| {
+            let mut out = Vec::new();
+            if let Some(list) = kwarg(call, self.source, key) {
+                for_each_child(list, |item| {
+                    if kinds().is_plain_string(item, item.kind_id(), self.source) {
+                        out.push(strip_quotes(item.text(self.source)));
+                    }
+                });
+            }
+            out
+        };
+        let mut repos: Vec<(String, String)> = Vec::new();
+        match callee {
+            "module" => {
+                repos.extend(text("name").map(|name| (name, String::new())));
+                repos.extend(text("repo_name").map(|name| (name, String::new())));
+            }
+            "workspace" => repos.extend(text("name").map(|name| (name, String::new()))),
+            "local_path_override" => repos.extend(text("module_name").zip(text("path"))),
+            "local_repository" | "new_local_repository" => {
+                repos.extend(text("name").zip(text("path")));
+            }
+            "proto_library" => {
+                if let Some(name) = text("name") {
+                    drop(self.proto_srcs.insert(name, texts("srcs")));
+                }
+            }
+            "go_proto_library" | "go_grpc_library" => {
+                if let Some(importpath) = text("importpath") {
+                    let mut protos = texts("protos");
+                    protos.extend(text("proto"));
+                    self.go_protos.push((importpath, protos));
+                }
+            }
+            _ => {}
+        }
+        for (name, dir) in repos {
+            self.hir.generated.push(GeneratedName::new(
+                "starlark".to_owned(),
+                Some(dir),
+                name,
+                hir::GENERATED_REPO_BINDING.to_owned(),
+            ));
+        }
+    }
+
+    /// Emits a module binding ([`hir::GENERATED_MODULE_BINDING`]) per `.proto` source of each
+    /// `go_proto_library` of the file: the library's `importpath` is how Go code imports
+    /// what those files generate. Only `proto_library` targets of the same package are
+    /// followed (`proto = ":x_proto"`), and only their sources in the package directory.
+    fn emit_proto_bindings(&mut self) {
+        for (importpath, protos) in mem::take(&mut self.go_protos) {
+            for label in protos {
+                let Some(target) = label.strip_prefix(':') else {
+                    continue;
+                };
+                for src in self.proto_srcs.get(target).into_iter().flatten() {
+                    let file = src.trim_start_matches(':');
+                    let is_proto = file
+                        .rsplit_once('.')
+                        .is_some_and(|(_, extension)| extension == "proto");
+                    if !is_proto || file.contains(['/', ':', '@']) {
+                        continue;
+                    }
+                    self.hir.generated.push(GeneratedName::new(
+                        "go".to_owned(),
+                        Some(importpath.clone()),
+                        String::new(),
+                        format!("{}{file}", hir::GENERATED_MODULE_BINDING),
+                    ));
+                }
+            }
+        }
     }
 
     /// Emits one [`Import`] per loaded symbol with a workspace or external label.
@@ -547,6 +1032,28 @@ impl Lowerer<'_> {
                 false,
                 Span::new(0, 0, 0, 0),
             ));
+        }
+    }
+
+    /// A dispatch table (the top-level `name = {..}` or `[..]` literal `literal`, whose
+    /// entries [`FileTables::function_tables`] lists) names its functions as values:
+    /// a reference site for each.
+    fn reference_table_entries(&mut self, name: &str, literal: AstNode<'_>) {
+        let Some(table) = self.tables.function_tables.get(name).cloned() else {
+            return;
+        };
+        for value in literal_value_idents(literal) {
+            let ident = value.text(self.source);
+            if !table.iter().any(|entry| entry == ident) {
+                continue;
+            }
+            let resolved = self
+                .local_function(ident)
+                .map(|function| (None, function))
+                .or_else(|| self.loaded_ref(ident));
+            if let Some((qualifier, function)) = resolved {
+                self.push_site(function, qualifier, value.span(), true);
+            }
         }
     }
 
@@ -583,20 +1090,44 @@ impl Lowerer<'_> {
             .then(|| simple_callee(right, self.source))
             .flatten();
 
-        if let Some(rule_fn) = callee
-            && RULE_DEF_FNS.contains(&rule_fn)
-            && left_kind == ks.identifier
+        if left_kind == ks.identifier
             && let Some(name) = first_name
+            && (callee.is_some_and(|rule_fn| RULE_DEF_FNS.contains(&rule_fn))
+                || self.tables.factories.contains(name))
         {
             self.lower_rule_def(name, assign, right);
+            return;
+        }
+        if left_kind == ks.identifier
+            && let Some(name) = first_name
+            && self.tables.member_aliases.contains(name)
+        {
+            self.lower_member_alias(name, assign, right);
             return;
         }
         let mut cached_span = None;
         if callee == Some("provider")
             && let Some(name) = first_name
         {
-            let span = *cached_span.get_or_insert_with(|| assign.span());
+            // A provider is a type: calling it constructs an instance (no binding, so the
+            // call reaches the type). With `init = _init` it is also a callable that runs
+            // `_init`; the raw constructor of `Info, _new_info = provider(init = ...)`
+            // constructs without it.
+            let span = assign.span();
             self.push_provider(name, right, span);
+            if left_kind != ks.identifier {
+                let mut names = Vec::new();
+                collect_target_names(left, self.source, &mut names);
+                if let Some(raw) = names.get(1) {
+                    self.push_provider(raw, right, span);
+                }
+            }
+            if self.tables.top_fns.contains(name) {
+                self.lower_rule_def(name, assign, right);
+            } else {
+                self.walk(right);
+            }
+            return;
         } else if callee == Some("struct") && left_kind == ks.identifier {
             if let Some(name) = first_name {
                 let span = *cached_span.get_or_insert_with(|| assign.span());
@@ -615,6 +1146,7 @@ impl Lowerer<'_> {
                 assign,
                 cached_span,
             );
+            self.reference_table_entries(left.text(self.source), right);
         }
         self.walk(right);
     }
@@ -647,13 +1179,32 @@ impl Lowerer<'_> {
             Vec::new(),
             assign_span,
         ));
-        self.scopes.push(Scope {
-            callable: idx,
-            nested: BTreeMap::new(),
-            locals: BTreeSet::new(),
-            span: assign_span,
-        });
+        self.scopes
+            .push(Scope::new(idx, BTreeMap::new(), assign_span));
+        let outer = mem::replace(&mut self.defining, true);
         self.walk(call);
+        self.defining = outer;
+        drop(self.scopes.pop());
+    }
+
+    /// Lowers a re-export `name = ns.member` ([`FileTables::member_aliases`]) into a callable
+    /// `name` that calls the member, as [`Self::push_struct_members`] does for a struct field.
+    fn lower_member_alias(&mut self, name: &str, assign: AstNode<'_>, member: AstNode<'_>) {
+        let span = assign.span();
+        let idx = self.hir.callables.len();
+        self.hir.callables.push(Callable::new(
+            name.to_owned(),
+            CallableKind::Function,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            span,
+        ));
+        self.scopes.push(Scope::new(idx, BTreeMap::new(), span));
+        if let Some((qualifier, callee)) = self.resolve_attribute(member) {
+            self.push_call(callee, qualifier, member.span());
+        }
         drop(self.scopes.pop());
     }
 
@@ -708,7 +1259,11 @@ impl Lowerer<'_> {
                 let type_name = value
                     .filter(|val| val.kind_id() == ks.identifier)
                     .map(|val| val.text(self.source))
-                    .filter(|val| *val != name && self.tables.type_names.contains(*val))
+                    .filter(|val| {
+                        *val != name
+                            && (self.tables.type_names.contains(*val)
+                                || self.tables.loads.contains_key(*val))
+                    })
                     .map_or_else(String::new, str::to_owned);
                 fields_out.push(Field::new(
                     Some(key.text(self.source).to_owned()),
@@ -823,21 +1378,76 @@ impl Lowerer<'_> {
                 (short, full)
             })
             .collect();
-        self.scopes.push(Scope {
-            callable: idx,
-            nested,
-            locals: param_names.into_iter().collect(),
-            span: def_span,
-        });
+        let impl_ctx = self
+            .scopes
+            .is_empty()
+            .then(|| self.tables.impl_ctx.get(&name).copied())
+            .flatten();
+        let mut scope = Scope::new(idx, nested, def_span);
+        for (pos, param) in param_names.iter().enumerate() {
+            let ctx = match impl_ctx {
+                Some((ty, at)) if at == pos => Some(ty),
+                Some(_) | None => conventional_ctx(param),
+            };
+            if let Some(ty) = ctx {
+                let _: Option<&str> = scope.ctx_params.insert(param.clone(), ty);
+            }
+        }
+        scope.locals = param_names.into_iter().collect();
+        // Default values are evaluated once, where the `def` statement runs: by the
+        // enclosing function, or at load time (the file's `module_init`) for a top-level one.
+        let outer_stmt = self.init_stmt;
+        if self.scopes.is_empty() {
+            self.init_stmt = Some(def_span);
+        }
         for default in defaults {
             self.walk(default);
         }
+        self.init_stmt = outer_stmt;
+        self.scopes.push(scope);
         if let Some(body_node) = body {
             let mut body_cursor = body_node.walk();
             self.collect_locals_cursor(&mut body_cursor);
             self.walk_cursor(&mut body_cursor);
         }
+        self.bind_unbound_locals();
         drop(self.scopes.pop());
+    }
+
+    /// Gives every parameter and local of the innermost scope that no assignment bound
+    /// precisely a binding of unknown type, so a use of it is never read as the file-level
+    /// or loaded name it shadows (`def f(tools): tools.compile()` with `tools` loaded).
+    fn bind_unbound_locals(&mut self) {
+        let Some(scope) = self.scopes.last() else {
+            return;
+        };
+        let (callable, span) = (scope.callable, scope.span);
+        let bound: BTreeSet<&str> = self
+            .hir
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.enclosing_callable == Some(callable) && binding.scope_span == span
+            })
+            .map(|binding| binding.name.as_str())
+            .collect();
+        let unbound: Vec<String> = scope
+            .locals
+            .iter()
+            .filter(|name| name.as_str() != "_" && !bound.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in unbound {
+            self.hir.bindings.push(Binding::new(
+                name,
+                BindingSource::ExplicitType {
+                    type_name: String::new(),
+                },
+                Some(callable),
+                span,
+                span,
+            ));
+        }
     }
 
     /// Records every local variable assigned in a function body (for shadowing).
@@ -854,10 +1464,11 @@ impl Lowerer<'_> {
             {
                 return;
             }
+            // A comprehension's loop variables are local to the comprehension
+            // (`Self::comprehension_locals`), not to the function.
             if (kind == ks.assignment
                 || kind == ks.augmented_assignment
-                || kind == ks.for_statement
-                || kind == ks.for_in_clause)
+                || kind == ks.for_statement)
                 && let Some(left) = child.child_by_field_id(fs.left)
             {
                 self.add_locals(left);
@@ -868,19 +1479,14 @@ impl Lowerer<'_> {
 
     /// Adds the identifiers bound by an assignment / loop target to the innermost scope.
     fn add_locals(&mut self, target: AstNode<'_>) {
-        let ks = kinds();
         let Some(scope) = self.scopes.last_mut() else {
             return;
         };
-        if target.kind_id() == ks.identifier {
-            let _: bool = scope.locals.insert(target.text(self.source).to_owned());
-        } else {
-            let source = self.source;
-            for_each_child(target, |child| {
-                if child.kind_id() == ks.identifier {
-                    let _: bool = scope.locals.insert(child.text(source).to_owned());
-                }
-            });
+        let mut names = Vec::new();
+        collect_target_names(target, self.source, &mut names);
+        for name in names {
+            let _: bool = scope.locals.insert(name.clone());
+            let _: bool = scope.assigned.insert(name);
         }
     }
 
@@ -912,6 +1518,43 @@ impl Lowerer<'_> {
             if qualified.is_some() {
                 self.lower_def(node, qualified);
             }
+            return;
+        }
+        if kind == ks.list_comprehension
+            || kind == ks.dictionary_comprehension
+            || kind == ks.set_comprehension
+            || kind == ks.generator_expression
+        {
+            let mut names = Vec::new();
+            let mut elems = Vec::new();
+            for_each_child(node, |child| {
+                if child.kind_id() == ks.for_in_clause
+                    && let (Some(left), right) = two_fields(child, fs.left, fs.right)
+                {
+                    let start = names.len();
+                    collect_target_names(left, self.source, &mut names);
+                    let collection = right.map_or("", |iter| iter.text(self.source));
+                    for name in names.get(start..).into_iter().flatten() {
+                        elems.push((name.clone(), collection.to_owned()));
+                    }
+                }
+            });
+            // Bound for the comprehension only, so a use inside it never reads an outer name.
+            let (enclosing, span) = (self.scopes.last().map(|scope| scope.callable), node.span());
+            for (name, collection) in elems {
+                if name != "_" {
+                    self.hir.bindings.push(Binding::new(
+                        name,
+                        BindingSource::CollectionElem { collection },
+                        enclosing,
+                        span,
+                        span,
+                    ));
+                }
+            }
+            self.comp_locals.push(names.into_iter().collect());
+            for_each_child_cursor(cursor, |child_cursor| self.walk_cursor(child_cursor));
+            drop(self.comp_locals.pop());
             return;
         }
         if kind == ks.call {
@@ -985,8 +1628,20 @@ impl Lowerer<'_> {
             BindingSource::FunctionValue {
                 target: "<closure>".to_owned(),
             }
+        } else if value_kind == ks.subscript {
+            // `tc = ctx.toolchains["//t:type"]`: an element of the subscripted value.
+            let Some(collection) = value.child_by_field_id(fields().value) else {
+                return;
+            };
+            BindingSource::CollectionElem {
+                collection: collection.text(self.source).to_owned(),
+            }
         } else {
-            return;
+            // A literal has its builtin type; any other value (an operator expression) has
+            // no workspace type, and the binding still shadows outer names of its name.
+            BindingSource::ExplicitType {
+                type_name: literal_type(value, self.source).unwrap_or("").to_owned(),
+            }
         };
         let span = cached_span.unwrap_or_else(|| assign.span());
         self.hir.bindings.push(Binding::new(
@@ -1016,13 +1671,15 @@ impl Lowerer<'_> {
                 }
             },
             |ident| {
-                // Calling a parameter or local variable is a dynamic call with no static target,
-                // unless the local holds a known function (`impl = _impl`).
-                if self.local_function(ident).is_none()
-                    && self.is_local(ident)
-                    && !self.is_function_local(ident)
-                {
-                    None
+                // Calling a local holding a known function (`impl = _impl`) calls it; calling
+                // any other parameter or local is a call through a value of unknown type,
+                // `local.__call__()` as Python records it, which the resolver reports.
+                if self.local_function(ident).is_none() && self.is_local(ident) {
+                    if self.is_function_local(ident) {
+                        Some((None, ident.to_owned()))
+                    } else {
+                        Some((Some(ident.to_owned()), CALL_DUNDER.to_owned()))
+                    }
                 } else {
                     Some(self.resolve_bare(ident))
                 }
@@ -1030,6 +1687,24 @@ impl Lowerer<'_> {
         );
         if let Some((qualifier, callee)) = target {
             self.push_call(callee, qualifier, call.span());
+        } else if func_kind == ks.subscript {
+            self.lower_table_call(func, call.span());
+        } else {
+            // A call of any other expression's value (`f()()`, `(a or b)()`): the value has
+            // no name to resolve, and the calls inside it are lowered on their own.
+            let text = func.text(self.source).to_owned();
+            self.push_call(CALL_DUNDER.to_owned(), Some(text), call.span());
+        }
+        // `use_extension("//pkg:f.bzl", "ext")` uses the extension (or repository rule) `ext`
+        // of that file: a reference through the load-like import `collect_tables` recorded.
+        if let Some((label, symbol)) = symbol_use(call, self.source)
+            && self
+                .tables
+                .loads
+                .get(&symbol)
+                .is_some_and(|loaded| loaded.kind == classify_label(&label))
+        {
+            self.push_call(symbol.clone(), Some(symbol), call.span());
         }
         let defines = if callee_ident.is_some_and(|name| RULE_DEF_FNS.contains(&name)) {
             Definer::Rule
@@ -1043,7 +1718,48 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Emits call sites for function references passed as arguments.
+    /// Lowers `TABLE[key](..)`: a call of each function a module-level dispatch table of
+    /// this file holds ([`FileTables::function_tables`]; each only possibly the one called
+    /// when there are several), else a call through the subscript's value, of unknown type,
+    /// which the resolver reports.
+    fn lower_table_call(&mut self, subscript: AstNode<'_>, span: Span) {
+        let ks = kinds();
+        let table = subscript
+            .child_by_field_id(fields().value)
+            .filter(|value| value.kind_id() == ks.identifier)
+            .map(|value| value.text(self.source))
+            .filter(|name| !self.is_local(name))
+            .and_then(|name| self.tables.function_tables.get(name))
+            .cloned();
+        let Some(entries) = table else {
+            let text = subscript.text(self.source).to_owned();
+            self.push_call(CALL_DUNDER.to_owned(), Some(text), span);
+            return;
+        };
+        let Some(owner) = self.call_owner() else {
+            return;
+        };
+        let slot = format!("__table_{}", span.start_byte);
+        let possible = (entries.len() > 1).then_some(PossibleReason::ReassignableBinding);
+        for entry in entries {
+            let source = if self.tables.top_fns.contains(&entry) {
+                BindingSource::FunctionValue { target: entry }
+            } else {
+                BindingSource::Alias { target: entry }
+            };
+            self.hir.bindings.push(
+                Binding::new(slot.clone(), source, Some(owner), span, span).with_possible(possible),
+            );
+        }
+        self.hir
+            .calls
+            .push(CallSite::new(slot, None, Vec::new(), Some(owner), span));
+    }
+
+    /// Emits the sites for functions passed as arguments: a call where the callee is known
+    /// to run the function (a rule-like definition's `implementation`, an attribute's `cfg`
+    /// or `aspects`, a rule factory's arguments), else a reference
+    /// ([`CallSite::function_reference`]: `sorted(xs, key = _key)`, `apply(_cb, xs)`).
     /// `calls_first` is set for `maybe(repo_rule, ...)`, which calls its first argument.
     fn lower_callback_args(&mut self, args: AstNode<'_>, defines: Definer, calls_first: bool) {
         let ks = kinds();
@@ -1053,15 +1769,17 @@ impl Lowerer<'_> {
             let kind = arg.kind_id();
             if kind == ks.keyword_argument {
                 let (name, value) = two_fields(arg, fs.name, fs.value);
-                if name.is_some_and(|key| CALLBACK_KWARGS.contains(&key.text(self.source)))
+                let key = name.map_or("", |key| key.text(self.source));
+                if CALLBACK_KWARGS.contains(&key)
                     && let Some(val) = value
                 {
-                    self.push_callback_ref(val, true);
+                    let run = defines != Definer::None || BAZEL_RUN_KWARGS.contains(&key);
+                    self.push_callback_ref(val, true, !run);
                 }
             } else if kind == ks.identifier {
                 if defines == Definer::Rule && position == 0 {
                     // `rule(_impl, ...)`: the first positional argument is the implementation.
-                    self.push_callback_ref(arg, true);
+                    self.push_callback_ref(arg, true, false);
                 } else if defines == Definer::None {
                     // `maybe(checkstyle_test, ...)`: a function passed positionally, local or loaded.
                     self.push_positional_ref(arg, calls_first && position == 0);
@@ -1069,7 +1787,7 @@ impl Lowerer<'_> {
                     // `provider(...)` or non-first rule positional arg.
                 }
             } else if (kind == ks.list || kind == ks.tuple) && defines == Definer::None {
-                self.push_callback_ref(arg, false);
+                self.push_callback_ref(arg, false, true);
             } else {
                 // Other argument kinds carry no direct function ref.
             }
@@ -1077,8 +1795,10 @@ impl Lowerer<'_> {
         });
     }
 
-    /// Emits a call site for an identifier argument that names a known function.
-    fn push_callback_ref(&mut self, value: AstNode<'_>, explicit: bool) {
+    /// Emits a site for an identifier argument that names a known function: a reference
+    /// when `reference` (and no definition is being lowered, [`Lowerer::defining`]), else a
+    /// call.
+    fn push_callback_ref(&mut self, value: AstNode<'_>, explicit: bool, reference: bool) {
         let ks = kinds();
         let kind = value.kind_id();
         if kind == ks.identifier {
@@ -1090,10 +1810,19 @@ impl Lowerer<'_> {
                 local
             };
             if let Some((qualifier, callee)) = resolved {
-                self.push_call(callee, qualifier, value.span());
+                self.push_site(callee, qualifier, value.span(), reference && !self.defining);
             }
-        } else if kind == ks.list || kind == ks.tuple {
-            for_each_child(value, |child| self.push_callback_ref(child, explicit));
+        } else if kind == ks.list
+            || kind == ks.tuple
+            || (explicit
+                && (kind == ks.binary_operator
+                    || kind == ks.parenthesized_expression
+                    || kind == ks.conditional_expression))
+        {
+            // `aspects = [a] + extra`, `cfg = a if c else b`: every operand may be the value.
+            for_each_child(value, |child| {
+                self.push_callback_ref(child, explicit, reference);
+            });
         } else {
             // Other expressions are not direct function references.
         }
@@ -1116,20 +1845,53 @@ impl Lowerer<'_> {
                 self.loaded_ref(ident)
             });
         if let Some((qualifier, callee)) = resolved {
-            self.push_call(callee, qualifier, value.span());
+            self.push_site(callee, qualifier, value.span(), !called && !self.defining);
         }
     }
 
-    /// Pushes a call site enclosed by the innermost scope (or top level).
+    /// The callable a call site being lowered belongs to: the innermost function scope, or,
+    /// for module-level code, the file's `module_init` initializer, created on first use and
+    /// grown to span every module-level statement holding a call.
+    fn call_owner(&mut self) -> Option<usize> {
+        if let Some(scope) = self.scopes.last() {
+            return Some(scope.callable);
+        }
+        let stmt = self.init_stmt?;
+        self.init_span = Some(self.init_span.map_or(stmt, |span| {
+            Span::new(
+                span.start_line.min(stmt.start_line),
+                span.end_line.max(stmt.end_line),
+                span.start_byte.min(stmt.start_byte),
+                span.end_byte.max(stmt.end_byte),
+            )
+        }));
+        Some(*self.module_init.get_or_insert_with(|| {
+            let idx = self.hir.callables.len();
+            self.hir.callables.push(Callable::module_init(stmt));
+            idx
+        }))
+    }
+
+    /// Pushes a call site enclosed by the innermost scope (or `module_init`).
     fn push_call(&mut self, callee: String, qualifier: Option<String>, span: Span) {
-        let enclosing = self.scopes.last().map(|scope| scope.callable);
-        self.hir.calls.push(CallSite::new(
-            callee,
-            qualifier,
-            Vec::new(),
-            enclosing,
-            span,
-        ));
+        self.push_site(callee, qualifier, span, false);
+    }
+
+    /// Pushes a site enclosed by the innermost scope (or `module_init`): a call, or with
+    /// `reference` a function named as a value and not called there
+    /// ([`CallSite::function_reference`]).
+    fn push_site(
+        &mut self,
+        callee: String,
+        qualifier: Option<String>,
+        span: Span,
+        reference: bool,
+    ) {
+        let enclosing = self.call_owner();
+        self.hir.calls.push(
+            CallSite::new(callee, qualifier, Vec::new(), enclosing, span)
+                .with_function_reference(reference),
+        );
     }
 
     /// Returns `true` if `name` is a local of the innermost scope bound to a function value.
@@ -1146,12 +1908,16 @@ impl Lowerer<'_> {
 
     /// Returns `true` if `name` is a parameter or local variable in any enclosing scope.
     fn is_local(&self, name: &str) -> bool {
-        self.scopes.iter().any(|scope| scope.locals.contains(name))
+        self.comp_locals.iter().any(|names| names.contains(name))
+            || self.scopes.iter().any(|scope| scope.locals.contains(name))
     }
 
     /// Returns the qualified callable name if `name` is a visible nested or top-level
-    /// function of this file (not shadowed by a local variable).
+    /// function of this file (not shadowed by a local or comprehension variable).
     fn local_function(&self, name: &str) -> Option<String> {
+        if self.comp_locals.iter().any(|names| names.contains(name)) {
+            return None;
+        }
         for scope in self.scopes.iter().rev() {
             if let Some(full) = scope.nested.get(name) {
                 return Some(full.clone());
@@ -1195,8 +1961,74 @@ impl Lowerer<'_> {
         if let Some(full) = self.local_function(name) {
             return (None, full);
         }
-        self.loaded_ref(name)
-            .unwrap_or_else(|| (None, name.to_owned()))
+        if let Some(loaded) = self.loaded_ref(name) {
+            return loaded;
+        }
+        // Module-level code of a BUILD, `WORKSPACE` or `MODULE.bazel` file sees every native
+        // rule as a predeclared global (`cc_library(...)` is `native.cc_library(...)`); a
+        // `.bzl` file cannot call an undeclared name at module level at all.
+        if self.scopes.is_empty()
+            && !self.is_local(name)
+            && !self.tables.loads.contains_key(name)
+            && !self.tables.assignment_counts.contains_key(name)
+            && !crate::is_global_function(name)
+        {
+            return (Some(NATIVE.to_owned()), name.to_owned());
+        }
+        (None, name.to_owned())
+    }
+
+    /// The Bazel context type (`ctx`, `repository_ctx`, `module_ctx`) the identifier `root`
+    /// holds: a parameter that is one by its rule-like definition or by convention, never
+    /// reassigned or shadowed.
+    fn ctx_type(&self, root: AstNode<'_>) -> Option<&'static str> {
+        if root.kind_id() != kinds().identifier {
+            return None;
+        }
+        let name = root.text(self.source);
+        if self.is_local(BAZEL_API) || self.comp_locals.iter().any(|names| names.contains(name)) {
+            return None;
+        }
+        let scope = self
+            .scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.locals.contains(name))?;
+        if scope.assigned.contains(name) {
+            return None;
+        }
+        scope.ctx_params.get(name).copied()
+    }
+
+    /// For a call of the member `member` on `object`, when that is a function of Bazel's
+    /// API on one of its context objects (`ctx.runfiles()`, `ctx.actions.run()`,
+    /// `ctx.fragments.cpp.minimum_os_version()`, `rctx.execute()` with `rctx` a
+    /// `repository_ctx` parameter), the qualifier naming its API type under [`BAZEL_API`]
+    /// (`bazel.ctx.actions`, `bazel.repository_ctx`), whatever the parameter is called.
+    /// Only members Bazel documents are named ([`crate::ctx_api_member`]): any other
+    /// (`ctx.helper()`, a field of a struct that merely is called `ctx`) is a call on a
+    /// value of unknown type. Values read from the context (`ctx.attr.dep`,
+    /// `ctx.toolchains[...]`) are user data, not API objects.
+    fn ctx_api_qualifier(&self, object: AstNode<'_>, member: &str) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        let mut path: Vec<&str> = Vec::new();
+        let mut root = object;
+        while root.kind_id() == ks.attribute {
+            let (inner, name) = two_fields(root, fs.object, fs.attribute);
+            path.push(name?.text(self.source));
+            root = inner?;
+        }
+        path.reverse();
+        let ty = self.ctx_type(root)?;
+        crate::ctx_api_member(ty, &path, member).then(|| {
+            let mut qualifier = format!("{BAZEL_API}.{ty}");
+            for step in path {
+                qualifier.push('.');
+                qualifier.push_str(step);
+            }
+            qualifier
+        })
     }
 
     /// Resolves `obj.attr()` to `(qualifier, callee)`, rewriting same-file struct namespaces.
@@ -1207,6 +2039,9 @@ impl Lowerer<'_> {
             return None;
         };
         let attr = attr_node.text(self.source);
+        if let Some(api) = self.ctx_api_qualifier(object, attr) {
+            return Some((Some(api), attr.to_owned()));
+        }
         let object_text = object.text(self.source);
         if object.kind_id() == ks.identifier
             && !self.is_local(object_text)
@@ -1233,6 +2068,85 @@ mod tests {
 
     use super::file;
 
+    /// `(language, module, name, declared)` of every build fact of `source`.
+    fn build_facts(source: &str) -> Vec<(String, Option<String>, String, String)> {
+        file(source)
+            .expect("parses")
+            .generated
+            .into_iter()
+            .map(|fact| (fact.language, fact.module, fact.name, fact.declared))
+            .collect()
+    }
+
+    #[test]
+    fn records_repository_names_and_local_overrides() {
+        let fact = |name: &str, dir: &str| {
+            (
+                "starlark".to_owned(),
+                Some(dir.to_owned()),
+                name.to_owned(),
+                "#repo".to_owned(),
+            )
+        };
+        assert_eq!(
+            build_facts(concat!(
+                "module(name = \"my_mod\", repo_name = \"short\", version = \"1\")\n",
+                "bazel_dep(name = \"rules_x\", version = \"1\")\n",
+                "local_path_override(module_name = \"rules_x\", path = \"../..\")\n",
+            )),
+            vec![
+                fact("my_mod", ""),
+                fact("short", ""),
+                fact("rules_x", "../.."),
+            ]
+        );
+        assert_eq!(
+            build_facts(concat!(
+                "workspace(name = \"wsname\")\n",
+                "local_repository(name = \"vendored\", path = \"third_party/vendored\")\n",
+                "http_archive(name = \"remote\", urls = [])\n",
+            )),
+            vec![fact("wsname", ""), fact("vendored", "third_party/vendored")]
+        );
+        // Computed names say nothing.
+        assert_eq!(build_facts("module(name = NAME)\n"), vec![]);
+    }
+
+    #[test]
+    fn records_go_import_paths_of_proto_sources() {
+        let facts = build_facts(concat!(
+            "proto_library(name = \"a_proto\", srcs = [\"a.proto\", \"sub/b.proto\"])\n",
+            "proto_library(name = \"c_proto\", srcs = [\":c.proto\"])\n",
+            "go_proto_library(\n",
+            "    name = \"a_go_proto\",\n",
+            "    importpath = \"example.com/app/proto/a\",\n",
+            "    proto = \":a_proto\",\n",
+            ")\n",
+            "go_grpc_library(\n",
+            "    name = \"c_go_grpc\",\n",
+            "    importpath = \"example.com/app/proto/c\",\n",
+            "    protos = [\":c_proto\", \"//other:d_proto\"],\n",
+            ")\n",
+            "go_proto_library(name = \"no_path\", proto = \":a_proto\")\n",
+        ));
+        let binding = |module: &str, src: &str| {
+            (
+                "go".to_owned(),
+                Some(module.to_owned()),
+                String::new(),
+                format!("#proto:{src}"),
+            )
+        };
+        // Only sources in the package directory, of targets of the same package.
+        assert_eq!(
+            facts,
+            vec![
+                binding("example.com/app/proto/a", "a.proto"),
+                binding("example.com/app/proto/c", "c.proto"),
+            ]
+        );
+    }
+
     #[test]
     fn extracts_starlark_loads_defs_and_calls() {
         let source = concat!(
@@ -1252,8 +2166,12 @@ mod tests {
         assert_eq!(hir.imports[1].symbol.as_deref(), Some("go_library"));
         assert_eq!(hir.imports[1].alias.as_deref(), Some("lib"));
 
-        assert_eq!(hir.callables.len(), 1);
+        // `go_binary(...)` is module-level code: the file's `module_init` calls it.
+        assert_eq!(hir.callables.len(), 2);
         assert_eq!(hir.callables[0].name, "my_macro");
+        assert_eq!(hir.callables[1].name, "module-init");
+        assert!(hir.callables[1].is_initializer);
+        assert_eq!(hir.calls[1].enclosing_callable, Some(1));
         assert_eq!(hir.calls.len(), 2);
         assert_eq!(hir.calls[0].callee, "go_library");
         assert_eq!(hir.calls[0].qualifier.as_deref(), Some("lib"));
@@ -1274,11 +2192,12 @@ mod tests {
         let hir = file(source).expect("valid Starlark should extract");
 
         let paths: Vec<&str> = hir.imports.iter().map(|imp| imp.path.as_str()).collect();
+        // `@//` keeps its marker: the main repository, not necessarily the file's own.
         assert_eq!(
             paths,
             [
                 ":local.bzl",
-                "//rules/private:bzl_library.bzl",
+                "@//rules/private:bzl_library.bzl",
                 "//lib:paths.bzl"
             ]
         );
@@ -1326,9 +2245,18 @@ mod tests {
             .collect();
         assert_eq!(
             callables,
-            ["_join", "_impl", "_impl.inner", "foo", "join", "bar"]
+            // `module_init` owns the module-level `provider(...)` / `struct(...)` calls.
+            [
+                "module-init",
+                "_join",
+                "_impl",
+                "_impl.inner",
+                "foo",
+                "join",
+                "bar"
+            ]
         );
-        let member = &hir.callables[4];
+        let member = &hir.callables[5];
         assert_eq!(member.owner_type.as_deref(), Some("ns"));
 
         let edges: Vec<(Option<&str>, &str)> = hir
@@ -1348,7 +2276,8 @@ mod tests {
         assert!(edges.contains(&(Some("foo"), "_impl")));
         assert!(edges.contains(&(Some("bar"), "_join")));
         assert!(edges.contains(&(Some("join"), "_join")));
-        assert!(!edges.iter().any(|(_, callee)| *callee == "cb"));
+        // A call through a local value is recorded (the resolver reports it), not dropped.
+        assert!(edges.contains(&(Some("_impl"), "__call__")));
         assert!(edges.contains(&(Some("_impl"), "fn")));
         assert_eq!(hir.types[2].methods, ["join"]);
 

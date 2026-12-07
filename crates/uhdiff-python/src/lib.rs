@@ -3,51 +3,167 @@
 extern crate alloc;
 
 mod ast;
+mod builtins;
 pub mod extract;
 mod fx;
+mod redef;
+mod std_returns;
 
 use std::path::Path;
 
 use tree_sitter::Language;
 use uhdiff_hir::hir;
-use uhdiff_hir::language::{Adapter, LambdaTarget, Subtyping};
+use uhdiff_hir::language::{
+    Adapter, FinishedType, LambdaTarget, LibraryCall, Subtyping, TypeOracle,
+};
 use uhdiff_hir::parse::treesitter::{ParseError, SourceParser};
 
-/// Python standard library top-level modules.
+pub(crate) use crate::builtins::is_builtin_type_name;
+
+/// The qualifier the extractor writes on a pytest fixture requested by parameter name
+/// (`def test_x(db)` records the reference `__fixture__.db`), resolved through
+/// [`Adapter::injected_definition_files`]. No source file binds the name.
+pub(crate) const FIXTURE_MARKER: &str = "__fixture__";
+
+/// Python standard library top-level modules: `CPython`'s `sys.stdlib_module_names` (3.10
+/// through 3.14, private `_` modules included), plus the long-standing modules 3.12 and
+/// 3.13 removed (`distutils`, `imp`, `asyncore`, `asynchat`, `smtpd`, `cgi`, ...) that real
+/// code still imports. `test` is left out: it is a common first-party package name.
 const PYTHON_STDLIB: &[&str] = &[
     "__future__",
+    "_abc",
+    "_aix_support",
+    "_ast",
+    "_asyncio",
+    "_bisect",
+    "_blake2",
+    "_bz2",
+    "_codecs",
+    "_collections",
+    "_collections_abc",
+    "_compat_pickle",
+    "_compression",
+    "_contextvars",
+    "_crypt",
+    "_csv",
+    "_ctypes",
+    "_curses",
+    "_curses_panel",
+    "_datetime",
+    "_dbm",
+    "_decimal",
+    "_elementtree",
+    "_functools",
+    "_gdbm",
+    "_hashlib",
+    "_heapq",
+    "_imp",
+    "_io",
+    "_json",
+    "_locale",
+    "_lsprof",
+    "_lzma",
+    "_markupbase",
+    "_md5",
+    "_msi",
+    "_multiprocessing",
+    "_opcode",
+    "_operator",
+    "_osx_support",
+    "_overlapped",
+    "_pickle",
+    "_posixshmem",
+    "_posixsubprocess",
+    "_py_abc",
+    "_pydatetime",
+    "_pydecimal",
+    "_pyio",
+    "_pylong",
+    "_queue",
+    "_random",
+    "_scproxy",
+    "_sha1",
+    "_sha2",
+    "_sha256",
+    "_sha3",
+    "_sha512",
+    "_signal",
+    "_sitebuiltins",
+    "_socket",
+    "_sqlite3",
+    "_sre",
+    "_ssl",
+    "_stat",
+    "_statistics",
+    "_string",
+    "_strptime",
+    "_struct",
+    "_symtable",
+    "_thread",
+    "_threading_local",
+    "_tkinter",
+    "_tokenize",
+    "_tracemalloc",
+    "_typing",
+    "_uuid",
+    "_warnings",
+    "_weakref",
+    "_weakrefset",
+    "_winapi",
+    "_zoneinfo",
     "abc",
+    "aifc",
+    "annotationlib",
+    "antigravity",
     "argparse",
     "array",
     "ast",
+    "asynchat",
     "asyncio",
+    "asyncore",
     "atexit",
+    "audioop",
     "base64",
+    "bdb",
     "binascii",
     "bisect",
     "builtins",
     "bz2",
+    "cProfile",
     "calendar",
     "cgi",
+    "cgitb",
+    "chunk",
+    "cmath",
     "cmd",
+    "code",
     "codecs",
+    "codeop",
     "collections",
     "colorsys",
+    "compileall",
+    "compression",
     "concurrent",
     "configparser",
     "contextlib",
     "contextvars",
     "copy",
     "copyreg",
+    "crypt",
     "csv",
     "ctypes",
+    "curses",
     "dataclasses",
     "datetime",
+    "dbm",
     "decimal",
     "difflib",
     "dis",
+    "distutils",
+    "doctest",
     "email",
     "encodings",
+    "ensurepip",
     "enum",
     "errno",
     "faulthandler",
@@ -59,17 +175,23 @@ const PYTHON_STDLIB: &[&str] = &[
     "ftplib",
     "functools",
     "gc",
+    "genericpath",
+    "getopt",
     "getpass",
     "gettext",
     "glob",
     "graphlib",
+    "grp",
     "gzip",
     "hashlib",
     "heapq",
     "hmac",
     "html",
     "http",
+    "idlelib",
     "imaplib",
+    "imghdr",
+    "imp",
     "importlib",
     "inspect",
     "io",
@@ -77,39 +199,62 @@ const PYTHON_STDLIB: &[&str] = &[
     "itertools",
     "json",
     "keyword",
+    "lib2to3",
     "linecache",
     "locale",
     "logging",
     "lzma",
     "mailbox",
+    "mailcap",
     "marshal",
     "math",
     "mimetypes",
     "mmap",
+    "modulefinder",
+    "msilib",
+    "msvcrt",
     "multiprocessing",
     "netrc",
+    "nis",
+    "nntplib",
+    "nt",
+    "ntpath",
+    "nturl2path",
     "numbers",
+    "opcode",
     "operator",
+    "optparse",
     "os",
+    "ossaudiodev",
     "pathlib",
     "pdb",
     "pickle",
+    "pickletools",
+    "pipes",
     "pkgutil",
     "platform",
     "plistlib",
     "poplib",
+    "posix",
     "posixpath",
     "pprint",
     "profile",
     "pstats",
     "pty",
     "pwd",
+    "py_compile",
+    "pyclbr",
+    "pydoc",
+    "pydoc_data",
+    "pyexpat",
     "queue",
     "quopri",
     "random",
     "re",
+    "readline",
     "reprlib",
     "resource",
+    "rlcompleter",
     "runpy",
     "sched",
     "secrets",
@@ -120,10 +265,16 @@ const PYTHON_STDLIB: &[&str] = &[
     "shutil",
     "signal",
     "site",
+    "smtpd",
     "smtplib",
+    "sndhdr",
     "socket",
     "socketserver",
+    "spwd",
     "sqlite3",
+    "sre_compile",
+    "sre_constants",
+    "sre_parse",
     "ssl",
     "stat",
     "statistics",
@@ -131,17 +282,22 @@ const PYTHON_STDLIB: &[&str] = &[
     "stringprep",
     "struct",
     "subprocess",
+    "sunau",
     "symtable",
     "sys",
     "sysconfig",
     "syslog",
+    "tabnanny",
     "tarfile",
+    "telnetlib",
     "tempfile",
     "termios",
     "textwrap",
+    "this",
     "threading",
     "time",
     "timeit",
+    "tkinter",
     "token",
     "tokenize",
     "tomllib",
@@ -149,18 +305,24 @@ const PYTHON_STDLIB: &[&str] = &[
     "traceback",
     "tracemalloc",
     "tty",
+    "turtle",
+    "turtledemo",
     "types",
     "typing",
     "unicodedata",
     "unittest",
     "urllib",
+    "uu",
     "uuid",
     "venv",
     "warnings",
     "wave",
     "weakref",
     "webbrowser",
+    "winreg",
+    "winsound",
     "wsgiref",
+    "xdrlib",
     "xml",
     "xmlrpc",
     "zipapp",
@@ -189,7 +351,6 @@ const PYTHON_STDLIB_QUALIFIERS: &[&str] = &[
     "json",
     "logging",
     "math",
-    "object",
     "os",
     "pathlib",
     "re",
@@ -362,6 +523,63 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
 pub(crate) fn is_stdlib_module(name: &str) -> bool {
     let root = name.split('.').next().unwrap_or(name);
     PYTHON_STDLIB.contains(&root)
+}
+
+/// Returns `true` if `name` is a known standard-library package or submodule (`os.path`,
+/// `collections.abc`), preventing `from gettext import gettext as _` from being treated as a
+/// submodule import.
+pub(crate) fn is_stdlib_submodule(name: &str) -> bool {
+    matches!(
+        name,
+        "asyncio.locks"
+            | "asyncio.queues"
+            | "asyncio.streams"
+            | "asyncio.subprocess"
+            | "asyncio.tasks"
+            | "collections.abc"
+            | "concurrent.futures"
+            | "ctypes.util"
+            | "ctypes.wintypes"
+            | "distutils.util"
+            | "email.header"
+            | "email.message"
+            | "email.mime"
+            | "email.parser"
+            | "email.policy"
+            | "email.utils"
+            | "html.entities"
+            | "html.parser"
+            | "http.client"
+            | "http.cookiejar"
+            | "http.cookies"
+            | "http.server"
+            | "importlib.abc"
+            | "importlib.machinery"
+            | "importlib.metadata"
+            | "importlib.resources"
+            | "importlib.util"
+            | "logging.config"
+            | "logging.handlers"
+            | "multiprocessing.managers"
+            | "multiprocessing.pool"
+            | "multiprocessing.shared_memory"
+            | "os.path"
+            | "tkinter.filedialog"
+            | "tkinter.messagebox"
+            | "tkinter.ttk"
+            | "typing.io"
+            | "typing.re"
+            | "unittest.mock"
+            | "urllib.error"
+            | "urllib.parse"
+            | "urllib.request"
+            | "urllib.response"
+            | "urllib.robotparser"
+            | "xml.dom"
+            | "xml.etree"
+            | "xml.etree.ElementTree"
+            | "xml.sax"
+    )
 }
 
 /// Returns the parent directory of a repo-relative path (`""` at the root).
@@ -636,6 +854,15 @@ impl Adapter for PythonAdapter {
         false
     }
 
+    fn undeclared_bare_names_are_globals(&self) -> bool {
+        // An undeclared name is a star import's or a dynamic one: not known to be external.
+        false
+    }
+
+    fn is_global_object(&self, _name: &str) -> bool {
+        false
+    }
+
     fn self_calls_dispatch_to_overrides(&self) -> bool {
         // Every Python method is virtual.
         true
@@ -679,8 +906,263 @@ impl Adapter for PythonAdapter {
         false
     }
 
+    fn stdlib_type_alias(&self, _module: &str, _ty: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    fn stdlib_type_module(&self, _ty: &str) -> Option<&'static str> {
+        None
+    }
+    /// What `with x as v` binds `v` to for an external context manager `x`
+    /// (`x.__enter__()`): the manager itself, as for files, sessions, clients, connections,
+    /// executors and archives, except for the standard-library managers known to hand out
+    /// something else.
+    fn external_base_member(&self, _base: &str, _method: &str) -> Option<bool> {
+        // A library base class may declare any method.
+        None
+    }
+
+    /// No standard-library method sets are modelled here: unknown (`false`), the default.
+    fn lacks_stdlib_member(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// Standard-library container reads and callable/copy wrappers whose untyped return value
+    /// flows from an input or receiver rather than being created by the library.
+    fn stdlib_result_is_input(&self, target: &str) -> bool {
+        matches!(
+            target,
+            "collections.OrderedDict.get"
+                | "collections.OrderedDict.pop"
+                | "collections.OrderedDict.popitem"
+                | "collections.OrderedDict.setdefault"
+                | "collections.defaultdict.get"
+                | "collections.defaultdict.pop"
+                | "collections.defaultdict.popitem"
+                | "collections.defaultdict.setdefault"
+                | "collections.ChainMap.get"
+                | "collections.ChainMap.pop"
+                | "collections.ChainMap.popitem"
+                | "collections.ChainMap.setdefault"
+                | "collections.UserDict.get"
+                | "collections.UserDict.pop"
+                | "collections.UserDict.popitem"
+                | "collections.UserDict.setdefault"
+                | "collections.abc.Mapping.get"
+                | "collections.abc.MutableMapping.get"
+                | "collections.abc.MutableMapping.pop"
+                | "collections.abc.MutableMapping.popitem"
+                | "collections.abc.MutableMapping.setdefault"
+                | "collections.deque.pop"
+                | "collections.deque.popleft"
+                | "collections.UserList.pop"
+                | "weakref.WeakKeyDictionary.get"
+                | "weakref.WeakKeyDictionary.pop"
+                | "weakref.WeakKeyDictionary.popitem"
+                | "weakref.WeakKeyDictionary.setdefault"
+                | "weakref.WeakValueDictionary.get"
+                | "weakref.WeakValueDictionary.pop"
+                | "weakref.WeakValueDictionary.popitem"
+                | "weakref.WeakValueDictionary.setdefault"
+                | "builtins.dict.get"
+                | "builtins.dict.pop"
+                | "builtins.dict.popitem"
+                | "builtins.dict.setdefault"
+                | "builtins.list.get"
+                | "builtins.list.pop"
+                | "builtins.list.popitem"
+                | "builtins.list.setdefault"
+                | "builtins.tuple.get"
+                | "builtins.tuple.pop"
+                | "builtins.tuple.popitem"
+                | "builtins.tuple.setdefault"
+                | "functools.partial"
+                | "functools.wraps"
+                | "copy.copy"
+                | "copy.deepcopy"
+                | "weakref.proxy"
+                | "weakref.ref"
+        )
+    }
+
+    /// Library subtyping is not modelled: unknown (`None`), the default.
+    fn library_subtype(&self, _sub: &str, _base: &str) -> Option<bool> {
+        None
+    }
+
+    /// Library member types by type argument are not modelled: `None`, the default.
+    fn library_member_type(
+        &self,
+        _owner: &str,
+        _receiver_type: &str,
+        _step: &str,
+        _arg_types: Option<&[Option<&str>]>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Library parameter types are not modelled: `None`, the default.
+    fn library_param_type(&self, _call: LibraryCall<'_>, _arg_index: usize) -> Option<String> {
+        None
+    }
+
+    /// The extractor writes no deferred type expressions: `None`, the default.
+    fn finish_type(
+        &self,
+        _expr: &str,
+        _callee: &str,
+        _file: u32,
+        _oracle: &mut dyn TypeOracle,
+    ) -> Option<FinishedType> {
+        None
+    }
+
+    /// A stub `x.pyi` describes the module `x.py` beside it.
+    fn declaration_stub_for(&self, rel_path: &str) -> Vec<String> {
+        rel_path
+            .strip_suffix(".pyi")
+            .map_or_else(Vec::new, |stem| vec![format!("{stem}.py")])
+    }
+
+    /// Type arguments are not inferred from a call's arguments: none, the default.
+    fn infer_type_arguments(
+        &self,
+        type_params: &[&str],
+        _pairs: &[(&str, &str)],
+    ) -> Vec<Option<String>> {
+        vec![None; type_params.len()]
+    }
+
+    fn external_member_return(
+        &self,
+        is_stdlib: bool,
+        owner: &str,
+        member: &str,
+        slot: usize,
+    ) -> Option<&'static str> {
+        // Only the call's own value (slot 0); other return slots stay unknown.
+        if slot != 0 {
+            return None;
+        }
+        if !matches!(member, "__enter__" | "__aenter__") {
+            return is_stdlib
+                .then(|| std_returns::std_return(owner, member))
+                .flatten();
+        }
+        let ty = owner.rsplit('.').next().unwrap_or(owner);
+        // A lock's `__enter__` returns `acquire()`'s flag, a temporary directory's its path,
+        // and these others their argument (or `None`): no workspace type, so the value stays
+        // untyped rather than taken for the manager.
+        let hands_out_other = matches!(
+            ty,
+            "Lock"
+                | "RLock"
+                | "Semaphore"
+                | "BoundedSemaphore"
+                | "Condition"
+                | "TemporaryDirectory"
+                | "nullcontext"
+                | "closing"
+                | "aclosing"
+                | "suppress"
+                | "redirect_stdout"
+                | "redirect_stderr"
+                | "chdir"
+        );
+        if is_stdlib && hands_out_other {
+            return None;
+        }
+        Some("Self")
+    }
+    fn provided_method_trait(&self, _method: &str) -> Option<&'static str> {
+        None
+    }
+    fn enum_provided_method(&self, _method: &str) -> Option<(&'static str, bool)> {
+        None
+    }
+    fn capitalized_calls_construct(&self) -> bool {
+        true
+    }
+    fn external_module_members_are_namespaces(&self) -> bool {
+        true
+    }
     fn later_glob_imports_shadow(&self) -> bool {
         true
+    }
+    /// `from m import *` without `__all__` binds every top-level name not starting with an
+    /// underscore (Python reference, "The import statement").
+    fn glob_import_exports(&self, name: &str) -> bool {
+        !name.starts_with('_')
+    }
+    /// A subscript reads what the value's declared type says it holds (`list[T]`,
+    /// `dict[K, V]`, a class's `__getitem__`); a container alone never types its elements.
+    fn index_reads_declared_element(&self) -> bool {
+        true
+    }
+    fn is_builtin_type(&self, name: &str) -> bool {
+        is_builtin_type_name(name)
+    }
+    fn is_builtin_type_method(&self, method: &str) -> bool {
+        self.is_builtin_method(method) || builtins::is_builtin_type_method(method)
+    }
+    /// `pkg.sub.engine` is the submodule `pkg/sub/engine.py`, or whatever the module
+    /// `pkg.sub` binds `engine` to (`from . import impl as engine` in its `__init__.py`).
+    fn module_member_spec(&self, spec: &str) -> Option<(String, String)> {
+        let dots = spec.chars().take_while(|ch| *ch == '.').count();
+        let (prefix, rest) = spec.split_at_checked(dots)?;
+        let (parent, name) = rest.rsplit_once('.').unwrap_or(("", rest));
+        if name.is_empty() || (dots == 0 && parent.is_empty()) {
+            return None;
+        }
+        Some((format!("{prefix}{parent}"), name.to_owned()))
+    }
+    /// A type is named by the module that declares it and its own name there, whatever the
+    /// file calls either: `dt.datetime` under `import datetime as dt` and `DateTime` under
+    /// `from datetime import datetime as DateTime` are both `datetime` + `datetime`, and
+    /// `collections.abc.Mapping` is `collections.abc` + `Mapping`.
+    fn external_type_identity(
+        &self,
+        written: &str,
+        (path, symbol, alias): (&str, Option<&str>, Option<&str>),
+    ) -> Option<(String, Option<String>)> {
+        if path.starts_with('.') {
+            return None;
+        }
+        let base = written.split(['[', '<']).next().unwrap_or(written).trim();
+        // The dotted name `written` stands for: what the import binds, then the rest.
+        let (mut full, rest): (Vec<&str>, &str) = match (symbol, alias) {
+            (Some(sym), bound) => {
+                let rest = base.strip_prefix(bound.unwrap_or(sym))?;
+                let mut names: Vec<&str> = path.split('.').collect();
+                names.push(sym);
+                (names, rest)
+            }
+            (None, Some(bound)) => (path.split('.').collect(), base.strip_prefix(bound)?),
+            (None, None) => (path.split('.').collect(), base.strip_prefix(path)?),
+        };
+        if !rest.is_empty() && !rest.starts_with('.') {
+            return None;
+        }
+        full.extend(rest.split('.').filter(|name| !name.is_empty()));
+        let (member, module) = full.split_last()?;
+        // The module alone (`v: datetime` under `import datetime`) names no type in it.
+        (!module.is_empty()).then(|| (module.join("."), Some((*member).to_owned())))
+    }
+    /// A pytest fixture requested by parameter name ([`FIXTURE_MARKER`]) is one of the
+    /// requesting file, else of the `conftest.py` of its directory, else of the nearest one
+    /// above it.
+    fn injected_definition_files(&self, file_path: &str, marker: &str) -> Vec<String> {
+        if marker != FIXTURE_MARKER {
+            return Vec::new();
+        }
+        let mut files = vec![file_path.to_owned()];
+        let mut dir = file_path.rsplit_once('/').map(|(parent, _)| parent);
+        while let Some(parent) = dir {
+            files.push(format!("{parent}/conftest.py"));
+            dir = parent.rsplit_once('/').map(|(above, _)| above);
+        }
+        files.push("conftest.py".to_owned());
+        files.dedup();
+        files
     }
     /// A comprehension's targets are declared from its start, so no use reads a later local;
     /// one declared after a use hides outer bindings of its name there (the core's Python rule).
@@ -688,6 +1170,26 @@ impl Adapter for PythonAdapter {
         false
     }
     fn interface_literal_methods(&self, _literal: &str) -> Option<Vec<hir::MethodSig>> {
+        None
+    }
+
+    /// Returns [`hir::FIXTURE_DEF_PREFIX`] so pytest fixture definitions are resolved only
+    /// from `@pytest.fixture` / `@pytest_asyncio.fixture` / `@fixture` bindings rather than
+    /// arbitrary `conftest.py` helper functions.
+    ///
+    /// Note: `autouse=True` fixtures do not emit automatic per-test `function_ref` edges when
+    /// unrequested, avoiding `O(tests * autouse_fixtures)` edges without call-site source
+    /// evidence; explicit parameter requests, `@pytest.mark.usefixtures`, and
+    /// `request.getfixturevalue(...)` still resolve them.
+    fn injected_binding_prefix(&self) -> Option<&'static str> {
+        Some(hir::FIXTURE_DEF_PREFIX)
+    }
+
+    fn library_functional_arity(&self, _type_name: &str) -> Option<usize> {
+        None
+    }
+
+    fn universal_object_method_origin(&self, _method: &str) -> Option<&'static str> {
         None
     }
 }
@@ -785,8 +1287,53 @@ mod tests {
         assert!(!tree.root_node().has_error());
     }
 
+    /// `object` is a builtin class, not a library module: a call through it
+    /// (`object.__setattr__(self, ..)`) is the language's own, like one through `dict`.
     #[test]
-    fn recognizes_object_as_stdlib_qualifier() {
-        assert!(PythonAdapter.is_stdlib_qualifier("object"));
+    fn object_is_a_builtin_type_not_a_stdlib_qualifier() {
+        assert!(!PythonAdapter.is_stdlib_qualifier("object"));
+        assert!(PythonAdapter.is_builtin_type("object"));
+        assert!(PythonAdapter.is_builtin_type("Exception"));
+        assert!(PythonAdapter.is_builtin_type_method("__init__"));
+        assert!(!PythonAdapter.is_builtin_type("collections.OrderedDict"));
+    }
+
+    #[test]
+    fn splits_a_module_path_into_parent_and_member() {
+        let split = |spec: &str| PythonAdapter.module_member_spec(spec);
+        assert_eq!(
+            split("pkg.sub.engine"),
+            Some(("pkg.sub".to_owned(), "engine".to_owned()))
+        );
+        assert_eq!(
+            split(".sub.engine"),
+            Some((".sub".to_owned(), "engine".to_owned()))
+        );
+        assert_eq!(
+            split(".engine"),
+            Some((".".to_owned(), "engine".to_owned()))
+        );
+        assert_eq!(
+            split("..engine"),
+            Some(("..".to_owned(), "engine".to_owned()))
+        );
+        assert_eq!(split("pkg"), None);
+        assert_eq!(split("."), None);
+    }
+
+    #[test]
+    fn exposes_fixture_injected_binding_prefix() {
+        assert_eq!(
+            PythonAdapter.injected_binding_prefix(),
+            Some(super::hir::FIXTURE_DEF_PREFIX)
+        );
+        assert_eq!(
+            PythonAdapter.library_functional_arity("Callable[[int], str]"),
+            None
+        );
+        assert_eq!(
+            PythonAdapter.universal_object_method_origin("toString"),
+            None
+        );
     }
 }

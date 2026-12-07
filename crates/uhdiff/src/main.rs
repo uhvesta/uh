@@ -17,6 +17,7 @@ use uhdiff_cpp::CppAdapter;
 use uhdiff_go::GoAdapter;
 use uhdiff_hir::hir;
 use uhdiff_hir::language::Registry;
+use uhdiff_hir::parse::discover::SkippedSource;
 use uhdiff_hir::progress::Phase;
 use uhdiff_java::JavaAdapter;
 use uhdiff_pipeline::BridgeFilter;
@@ -417,17 +418,11 @@ fn run_graph(args: &GraphArgs, out: &mut impl io::Write) -> io::Result<()> {
 
     if output_format == DagOutputFormat::Bin && options.diff.is_none() {
         bar.state().set_phase(Phase::Serializing);
-        let unresolved =
-            pipeline::build_and_write_binary_dag(&args.path, &registry, &options, out)?;
+        let summary = pipeline::build_and_write_binary_dag(&args.path, &registry, &options, out)?;
         let flush_res = out.flush();
         bar.finish();
         flush_res?;
-        if args.strict && unresolved > 0 {
-            return Err(io::Error::other(format!(
-                "strict mode failed: {unresolved} unresolved internal call(s)"
-            )));
-        }
-        return Ok(());
+        return graph_verdict(args.strict, summary.unresolved, &summary.skipped_files);
     }
 
     if matches!(
@@ -435,7 +430,7 @@ fn run_graph(args: &GraphArgs, out: &mut impl io::Write) -> io::Result<()> {
         DagOutputFormat::Json | DagOutputFormat::PrettyJson
     ) && options.diff.is_none()
     {
-        let (write_res, flush_res, strict_err) =
+        let (write_res, flush_res, unresolved, skipped) =
             pipeline::build_and_visit_borrowed_dag(&args.path, &registry, &options, |report| {
                 bar.state().set_phase(Phase::Serializing);
                 let write_res = if output_format == DagOutputFormat::PrettyJson {
@@ -444,26 +439,21 @@ fn run_graph(args: &GraphArgs, out: &mut impl io::Write) -> io::Result<()> {
                     report.write_compact_json(out).and_then(|()| writeln!(out))
                 };
                 let flush_res = out.flush();
-                let strict_err =
-                    (args.strict && !report.unresolved_internal.is_empty()).then(|| {
-                        io::Error::other(format!(
-                            "strict mode failed: {} unresolved internal call(s)",
-                            report.unresolved_internal.len()
-                        ))
-                    });
-                (write_res, flush_res, strict_err)
+                (
+                    write_res,
+                    flush_res,
+                    report.unresolved_internal.len(),
+                    report.skipped_files.to_vec(),
+                )
             })?;
 
         bar.finish();
         write_res?;
         flush_res?;
-        if let Some(err) = strict_err {
-            return Err(err);
-        }
-        return Ok(());
+        return graph_verdict(args.strict, unresolved, &skipped);
     }
 
-    let report = pipeline::build_dag(&args.path, &registry, &options)?;
+    let mut report = pipeline::build_dag(&args.path, &registry, &options)?;
     bar.state().set_phase(Phase::Serializing);
 
     let write_res = match output_format {
@@ -475,12 +465,8 @@ fn run_graph(args: &GraphArgs, out: &mut impl io::Write) -> io::Result<()> {
     let flush_res = out.flush();
     bar.finish();
 
-    let strict_err = (args.strict && !report.unresolved_internal.is_empty()).then(|| {
-        io::Error::other(format!(
-            "strict mode failed: {} unresolved internal call(s)",
-            report.unresolved_internal.len()
-        ))
-    });
+    let unresolved = report.unresolved_internal.len();
+    let skipped = mem::take(&mut report.skipped_files);
 
     #[expect(
         clippy::mem_forget,
@@ -490,10 +476,54 @@ fn run_graph(args: &GraphArgs, out: &mut impl io::Write) -> io::Result<()> {
 
     write_res?;
     flush_res?;
-    if let Some(err) = strict_err {
-        return Err(err);
+    graph_verdict(args.strict, unresolved, &skipped)
+}
+
+/// Most skipped files the warning names before it says how many more there are.
+const SKIPPED_WARNING_NAMES: usize = 5;
+
+/// What `uh graph` says after writing a graph, whatever the format: a warning on stderr when
+/// source files are missing from it (unreadable, too large, binary, unparsable), and the
+/// `--strict` verdict, which fails on unresolved internal calls and on skipped files alike:
+/// either way the graph is known to be incomplete.
+fn graph_verdict(strict: bool, unresolved: usize, skipped: &[SkippedSource]) -> io::Result<()> {
+    if !skipped.is_empty() {
+        let mut names = String::new();
+        for file in skipped.iter().take(SKIPPED_WARNING_NAMES) {
+            if !names.is_empty() {
+                names.push_str(", ");
+            }
+            names.push_str(&file.rel_path);
+            names.push_str(" (");
+            names.push_str(file.reason);
+            names.push(')');
+        }
+        let more = skipped.len().saturating_sub(SKIPPED_WARNING_NAMES);
+        if more > 0 {
+            names.push_str(", and ");
+            names.push_str(&more.to_string());
+            names.push_str(" more");
+        }
+        drop(writeln!(
+            io::stderr(),
+            "uh: warning: {} source file(s) skipped, the graph does not cover them: {names}",
+            skipped.len()
+        ));
     }
-    Ok(())
+    if !strict || (unresolved == 0 && skipped.is_empty()) {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    if unresolved > 0 {
+        failures.push(format!("{unresolved} unresolved internal call(s)"));
+    }
+    if !skipped.is_empty() {
+        failures.push(format!("{} skipped source file(s)", skipped.len()));
+    }
+    Err(io::Error::other(format!(
+        "strict mode failed: {}",
+        failures.join(", ")
+    )))
 }
 
 /// Parses a single source file via [`Registry`] and writes its HIR in the chosen format.
@@ -507,10 +537,12 @@ fn run_parse(path: &Path, output_format: OutputFormat, out: &mut impl io::Write)
     }
 }
 
-/// Dispatches a file to its registered [`uhdiff_hir::language::Adapter`].
+/// Dispatches one explicitly named file to the [`uhdiff_hir::language::Adapter`] that owns
+/// its file name or extension, wherever it lives (see
+/// [`uhdiff_hir::language::Registry::adapter_for_file`]).
 fn extract_by_path(path: &Path, source: &str) -> io::Result<hir::File> {
     let registry = build_registry();
-    let adapter = registry.adapter_for(path).ok_or_else(|| {
+    let adapter = registry.adapter_for_file(path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unsupported file type: '{}'", path.display()),
@@ -521,8 +553,8 @@ fn extract_by_path(path: &Path, source: &str) -> io::Result<hir::File> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::{env, fs, process};
+    use std::path::{Path, PathBuf};
+    use std::{env, fs, io, process};
 
     use clap::CommandFactory as _;
 
@@ -548,6 +580,747 @@ mod tests {
             "unexpected output: {}",
             String::from_utf8_lossy(&out)
         );
+    }
+
+    /// The `uh graph --json` output for `root`, through the on-disk cache in `cache` if given.
+    fn graph_json(root: &Path, cache: Option<&Path>) -> String {
+        let mut options = super::DagOptions::new(false);
+        if let Some(dir) = cache {
+            options = options.with_cache(
+                super::ParseCacheConfig::new(dir.to_path_buf()).with_verify_content_hash(true),
+            );
+        }
+        let registry = super::build_registry();
+        let (json, _stats) = super::pipeline::build_and_visit_borrowed_dag_with_cache(
+            root,
+            &registry,
+            &options,
+            None,
+            |dag| serde_json::to_string(dag).expect("serializable DAG"),
+        )
+        .expect("graph builds");
+        json
+    }
+
+    /// An `override` edge's line is the overridden declaration's first line. An incremental
+    /// cached run after an edit to the file declaring both refreshes it from the declaration,
+    /// as a fresh run computes it, not from the override.
+    #[test]
+    fn incremental_cached_graph_keeps_override_lines_of_a_fresh_run() {
+        let root = env::temp_dir().join(format!("uhdiff_inc_override_{}", process::id()));
+        let cache = env::temp_dir().join(format!("uhdiff_inc_override_cache_{}", process::id()));
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&cache));
+        fs::create_dir_all(&root).expect("temp dir");
+        let file = root.join("Shapes.java");
+        let source = "package shapes;\n\ninterface Shape {\n    int area();\n}\n\n\
+            class Square implements Shape {\n    public int area() {\n        return 4;\n    }\n}\n";
+        fs::write(&file, source).expect("write");
+        let cold = graph_json(&root, Some(&cache));
+        assert_eq!(cold, graph_json(&root, None));
+        assert!(
+            cold.contains(r#""dispatch":"override","call_lines":[4]"#),
+            "{cold}"
+        );
+
+        // Shift the override down a line; the declaration stays on line 4.
+        fs::write(&file, source.replace("class Square", "\nclass Square")).expect("write");
+        let fresh = graph_json(&root, None);
+        assert!(
+            fresh.contains(r#""dispatch":"override","call_lines":[4]"#),
+            "{fresh}"
+        );
+        assert_eq!(graph_json(&root, Some(&cache)), fresh);
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&cache));
+    }
+
+    /// A scratch workspace and a scratch cache directory, both removed on drop. Every graph
+    /// taken through [`Self::checked`] is asserted to be what an uncached run prints: the
+    /// property the cache has to keep whatever happened to the workspace, the cache
+    /// directory or the flags before.
+    struct Scratch {
+        /// The workspace.
+        root: PathBuf,
+        /// The cache directory.
+        cache: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let root = env::temp_dir().join(format!("uhdiff_{name}_{}", process::id()));
+            let cache = env::temp_dir().join(format!("uhdiff_{name}_cache_{}", process::id()));
+            drop(fs::remove_dir_all(&root));
+            drop(fs::remove_dir_all(&cache));
+            fs::create_dir_all(&root).expect("temp dir");
+            Self { root, cache }
+        }
+
+        fn write(&self, rel: &str, content: impl AsRef<[u8]>) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("parent dir");
+            }
+            fs::write(path, content).expect("write");
+        }
+
+        /// The JSON of one run with `options`, through the cache when `cached`. A diff run
+        /// goes through the owned graph and the others through the borrowed one, as the
+        /// command line does.
+        fn run(&self, flags: &super::DagOptions, cached: bool) -> String {
+            let options = if cached {
+                flags
+                    .clone()
+                    .with_cache(super::ParseCacheConfig::new(self.cache.clone()))
+            } else {
+                flags.clone()
+            };
+            let registry = super::build_registry();
+            if options.diff.is_some() {
+                let dag = super::pipeline::build_dag(&self.root, &registry, &options)
+                    .expect("graph builds");
+                return serde_json::to_string(&dag).expect("serializable DAG");
+            }
+            let (json, _stats) = super::pipeline::build_and_visit_borrowed_dag_with_cache(
+                &self.root,
+                &registry,
+                &options,
+                None,
+                |dag| serde_json::to_string(dag).expect("serializable DAG"),
+            )
+            .expect("graph builds");
+            json
+        }
+
+        /// The cached graph, after asserting that an uncached run prints the same bytes.
+        fn checked(&self, options: &super::DagOptions, context: &str) -> String {
+            let cached = self.run(options, true);
+            let fresh = self.run(options, false);
+            assert!(
+                cached == fresh,
+                "{context}: the cached graph is not the uncached one\n\
+                 cached: {cached}\nfresh:  {fresh}\noptions: {options:?}"
+            );
+            cached
+        }
+
+        /// Every file of the cache directory, in a fixed order.
+        fn cache_files(&self) -> Vec<PathBuf> {
+            let mut found = Vec::new();
+            let mut dirs = vec![self.cache.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        found.push(path);
+                    }
+                }
+            }
+            found.sort();
+            found
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.root));
+            drop(fs::remove_dir_all(&self.cache));
+        }
+    }
+
+    /// The flags of a run: layer, boundaries and whether tests are in the graph.
+    fn flags(
+        layer: super::DagLayer,
+        boundaries: super::BoundaryMode,
+        include_tests: bool,
+    ) -> super::DagOptions {
+        let mut options = super::DagOptions::new(include_tests);
+        options.layer = layer;
+        options.boundaries = boundaries;
+        options
+    }
+
+    /// The call graph with every boundary and tests.
+    fn calls() -> super::DagOptions {
+        flags(super::DagLayer::Calls, super::BoundaryMode::All, true)
+    }
+
+    /// `options` as a diff run over a patch that adds one line at each `(file, line)`.
+    fn with_patch(
+        mut options: super::DagOptions,
+        touched: &[(&str, u32)],
+        bridges: bool,
+    ) -> super::DagOptions {
+        let hunks: Vec<String> = touched
+            .iter()
+            .map(|(file, line)| {
+                format!("--- a/{file}\n+++ b/{file}\n@@ -{line},0 +{line},1 @@\n+x\n")
+            })
+            .collect();
+        options.diff = Some(super::DiffInput::Patch(hunks.concat()));
+        options.bridges = bridges;
+        options
+    }
+
+    /// The ids of the nodes a diff run marked changed.
+    fn changed_ids(json: &str) -> Vec<String> {
+        let dag: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        dag["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .filter(|node| node["changed"] == true)
+            .map(|node| node["id"].as_str().expect("id").to_owned())
+            .collect()
+    }
+
+    const TYPES_AND_CALLS: &str = "class Greeter:\n    def greet(self):\n        return helper()\n\n\n\
+        def helper():\n    return 1\n";
+
+    /// PIPE3-1, PIPE3-2. A run of one layer after an edit leaves nothing of the older state
+    /// for a later run of another layer to pick up.
+    #[test]
+    fn a_run_of_one_layer_leaves_nothing_stale_for_another() {
+        let work = Scratch::new("layers");
+        let of_layer = |wanted| flags(wanted, super::BoundaryMode::All, true);
+        let order = [
+            super::DagLayer::Types,
+            super::DagLayer::Calls,
+            super::DagLayer::Both,
+            super::DagLayer::Calls,
+            super::DagLayer::Types,
+        ];
+        work.write("m.py", TYPES_AND_CALLS);
+        for first in order {
+            drop(work.checked(&of_layer(first), "cold"));
+        }
+        for (round, pair) in order.windows(2).enumerate() {
+            let [first, second] = pair else { continue };
+            // A new function, a renamed type and a renamed callee: every layer changes.
+            let edited = TYPES_AND_CALLS
+                .replace("Greeter", &format!("Greeter{round}"))
+                .replace("helper", &format!("helper{round}"));
+            work.write(
+                "m.py",
+                format!("{edited}\n\ndef extra{round}():\n    return 2\n"),
+            );
+            drop(work.checked(&of_layer(*first), "first layer after the edit"));
+            let graph = work.checked(&of_layer(*second), "second layer after the edit");
+            assert!(graph.contains(&format!("Greeter{round}")), "{graph}");
+            drop(work.checked(&of_layer(super::DagLayer::Both), "both layers"));
+        }
+    }
+
+    /// PIPE3-4. A renamed file is seen under every flag combination that had a warm graph.
+    #[test]
+    fn a_renamed_file_is_seen_under_every_flag() {
+        let work = Scratch::new("rename");
+        let modes = [
+            flags(super::DagLayer::Calls, super::BoundaryMode::All, true),
+            flags(
+                super::DagLayer::Calls,
+                super::BoundaryMode::ThirdParty,
+                true,
+            ),
+            flags(super::DagLayer::Calls, super::BoundaryMode::None, true),
+            flags(super::DagLayer::Both, super::BoundaryMode::None, false),
+            flags(super::DagLayer::Types, super::BoundaryMode::All, true),
+        ];
+        work.write("a.py", "import os\n\n\ndef f():\n    return os.getcwd()\n");
+        work.write("c.py", "from a import f\n\n\ndef g():\n    return f()\n");
+        for mode in &modes {
+            drop(work.checked(mode, "cold"));
+            drop(work.checked(mode, "warm"));
+        }
+        fs::rename(work.root.join("a.py"), work.root.join("b.py")).expect("rename");
+        for mode in &modes {
+            let renamed = work.checked(mode, "after the rename");
+            assert!(!renamed.contains("a.py::f"), "{renamed}");
+        }
+        assert!(work.checked(&calls(), "warm again").contains("b.py::f"));
+    }
+
+    /// PIPE3-6. A symlink to a file is a source file under the link's path and an edit to
+    /// its target is seen; a symlink to a directory is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_is_indexed_and_its_target_is_watched() {
+        use std::os::unix::fs::symlink;
+
+        let work = Scratch::new("symlink");
+        work.write("real/impl.py", "def f():\n    return 1\n");
+        work.write("pkg/user.py", "def g():\n    return 2\n");
+        symlink("../real/impl.py", work.root.join("pkg/link.py")).expect("file symlink");
+        symlink("real", work.root.join("mirror")).expect("dir symlink");
+        let cold = work.checked(&calls(), "cold");
+        assert!(cold.contains("pkg/link.py::f"), "{cold}");
+        assert!(!cold.contains("mirror/"), "{cold}");
+        drop(work.checked(&calls(), "warm"));
+
+        work.write(
+            "real/impl.py",
+            "def f():\n    return 1\n\n\ndef added():\n    return f()\n",
+        );
+        let edited = work.checked(&calls(), "after an edit to the target");
+        assert!(edited.contains("pkg/link.py::added"), "{edited}");
+
+        fs::remove_file(work.root.join("pkg/link.py")).expect("remove link");
+        symlink("user.py", work.root.join("pkg/link.py")).expect("retarget");
+        let retargeted = work.checked(&calls(), "after the link is pointed elsewhere");
+        assert!(retargeted.contains("pkg/link.py::g"), "{retargeted}");
+        assert!(!retargeted.contains("pkg/link.py::f"), "{retargeted}");
+    }
+
+    /// PIPE3-9. A cache file with one byte changed, cut short or emptied is rebuilt, never
+    /// read: whichever file it is, the next run prints what an uncached run prints.
+    #[test]
+    fn a_damaged_cache_file_never_changes_the_graph() {
+        let work = Scratch::new("damage");
+        work.write("m.py", TYPES_AND_CALLS);
+        work.write(
+            "n.py",
+            "from m import helper\n\n\ndef caller():\n    return helper()\n",
+        );
+        let modes = [
+            calls(),
+            flags(super::DagLayer::Types, super::BoundaryMode::All, true),
+            flags(super::DagLayer::Both, super::BoundaryMode::None, true),
+        ];
+        let warm = |context: &str| {
+            for mode in &modes {
+                drop(work.checked(mode, context));
+            }
+        };
+        warm("cold");
+        warm("warm");
+        let count = work.cache_files().len();
+        assert!(count >= 4, "the cache holds several files: {count}");
+        for (nth, damage) in (0..count).zip(["flip", "truncate", "empty"].iter().cycle()) {
+            let files = work.cache_files();
+            let Some(path) = files.get(nth) else { break };
+            let mut bytes = fs::read(path).expect("read cache file");
+            let middle = bytes.len().checked_div(2).unwrap_or(0);
+            match *damage {
+                "flip" => {
+                    if let Some(byte) = bytes.get_mut(middle) {
+                        *byte ^= 0x40;
+                    }
+                }
+                "truncate" => bytes.truncate(middle),
+                _ => bytes.clear(),
+            }
+            fs::write(path, bytes).expect("damage cache file");
+            warm(&format!("after {damage} of {}", path.display()));
+        }
+    }
+
+    /// PIPE3-R1. A boundary has one `origin` and one `kind`, whichever file the walk reads
+    /// first: the same two files under swapped names give the same boundaries.
+    #[test]
+    fn a_boundary_origin_does_not_depend_on_file_names() {
+        let variable = "package p\n\nimport \"time\"\n\nvar epoch = time.Unix(0, 0).UTC()\n";
+        let function =
+            "package p\n\nimport \"time\"\n\nfunc F(t time.Time) time.Time { return t.UTC() }\n";
+        let boundaries = |first: &str, second: &str, name: &str| {
+            let work = Scratch::new(name);
+            work.write("go.mod", "module x\n\ngo 1.21\n");
+            work.write("a.go", first);
+            work.write("b.go", second);
+            let json = work.checked(&calls(), name);
+            let dag: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+            dag["external_boundaries"].clone()
+        };
+        let one = boundaries(variable, function, "origin_ab");
+        let other = boundaries(function, variable, "origin_ba");
+        assert_eq!(one, other);
+        let utc = one
+            .as_array()
+            .expect("boundaries")
+            .iter()
+            .find(|boundary| boundary["id"] == "ext::time.Time.UTC")
+            .expect("the method boundary");
+        assert_eq!(utc["origin"], "time", "{utc}");
+    }
+
+    /// PIPE3-3. A source file the graph cannot hold is listed with the reason, a call into
+    /// it is unresolved and names it (never a dependency), and a file that is not UTF-8 is
+    /// decoded and indexed. Cached runs say the same.
+    #[test]
+    fn a_skipped_source_file_is_listed_and_calls_into_it_are_unresolved() {
+        let work = Scratch::new("skipped");
+        work.write(
+            "app.py",
+            "from gen.big import make\n\n\ndef run():\n    return make()\n",
+        );
+        work.write("gen/big.py", b"def make():\n    return 1\n\x00\n");
+        work.write("latin.py", b"# caf\xe9\ndef ok():\n    return 1\n");
+        let modes = [
+            calls(),
+            flags(super::DagLayer::Types, super::BoundaryMode::All, true),
+            flags(super::DagLayer::Both, super::BoundaryMode::ThirdParty, true),
+        ];
+        let listed = r#""skipped_files":[{"file":"gen/big.py","reason":"binary content"}]"#;
+        for round in ["cold", "warm"] {
+            for mode in &modes {
+                let json = work.checked(mode, round);
+                assert!(json.contains(listed), "{round}: {json}");
+                assert!(json.contains(r#""skipped_files":1}"#), "{round}: {json}");
+            }
+        }
+        let graph = work.checked(&calls(), "warm");
+        assert!(graph.contains("latin.py::ok"), "{graph}");
+        assert!(!graph.contains("ext::gen"), "{graph}");
+        assert!(
+            graph.contains("target file skipped (binary content): gen/big.py"),
+            "{graph}"
+        );
+
+        // An edit elsewhere (the incremental path) keeps the list; fixing the file ends it.
+        work.write("latin.py", b"# caf\xe9\ndef ok():\n    return 2\n");
+        assert!(work.checked(&calls(), "after an edit").contains(listed));
+        work.write("gen/big.py", "def make():\n    return 1\n");
+        let fixed = work.checked(&calls(), "after the fix");
+        assert!(!fixed.contains("skipped_files"), "{fixed}");
+        assert!(fixed.contains(r#""to":"gen/big.py::make""#), "{fixed}");
+    }
+
+    /// PIPE3-5. With tests excluded, a production call into test code is a call the graph
+    /// cannot follow: unresolved, in every language, never a dependency boundary. The flag
+    /// can be switched on one cache.
+    #[test]
+    fn a_call_into_excluded_test_code_is_unresolved_not_a_dependency() {
+        let work = Scratch::new("exclude_tests");
+        work.write(
+            "app/views.py",
+            "from tests.helpers import make\n\n\ndef view():\n    return make()\n",
+        );
+        work.write("tests/helpers.py", "def make():\n    return 1\n");
+        work.write(
+            "tests/test_v.py",
+            "from tests.helpers import make\n\n\ndef test_v():\n    assert make()\n",
+        );
+        work.write("go/go.mod", "module x\n\ngo 1.21\n");
+        work.write(
+            "go/p/p.go",
+            "package p\n\nfunc Prod() int { return helper() }\n",
+        );
+        work.write(
+            "go/p/h_test.go",
+            "package p\n\nfunc helper() int { return 1 }\n",
+        );
+        let with_tests = calls();
+        let without_tests = flags(super::DagLayer::Calls, super::BoundaryMode::All, false);
+        for round in ["cold", "warm"] {
+            let excluded = work.checked(&without_tests, round);
+            let dag: serde_json::Value = serde_json::from_str(&excluded).expect("valid JSON");
+            assert!(!excluded.contains("ext::tests"), "{round}: {excluded}");
+            assert!(!excluded.contains("ext::helper"), "{round}: {excluded}");
+            assert!(!excluded.contains("h_test.go::"), "{round}: {excluded}");
+            assert!(
+                !excluded.contains("tests/helpers.py::"),
+                "{round}: {excluded}"
+            );
+            let unresolved: Vec<&str> = dag["unresolved_internal"]
+                .as_array()
+                .expect("unresolved")
+                .iter()
+                .filter_map(|call| call["file"].as_str())
+                .collect();
+            assert_eq!(
+                unresolved,
+                ["app/views.py", "go/p/p.go"],
+                "{round}: {excluded}"
+            );
+            assert_eq!(dag["external_boundaries"], serde_json::json!([]), "{round}");
+            assert_eq!(dag["stats"]["files_indexed"], 2_u64, "{round}: {excluded}");
+
+            let included = work.checked(&with_tests, round);
+            assert!(
+                included.contains(r#""to":"tests/helpers.py::make""#),
+                "{included}"
+            );
+            assert!(
+                included.contains(r#""id":"go/p/h_test.go::p.helper""#),
+                "{included}"
+            );
+        }
+    }
+
+    /// PIPE3-7. A bridge into a recursive group names the member it enters, as a direct
+    /// edge does (`a -> b -> c <-> d`, with `a` and `d` changed).
+    #[test]
+    fn a_bridge_into_a_recursive_group_names_the_member() {
+        let work = Scratch::new("bridge_member");
+        work.write(
+            "m.py",
+            "def a():\n    return b()\n\n\ndef b():\n    return c(1)\n\n\n\
+             def c(n):\n    return d(n)\n\n\ndef d(n):\n    return c(n - 1) if n else 0\n",
+        );
+        let sliced = with_patch(calls(), &[("m.py", 2), ("m.py", 14)], true);
+        let json = work.checked(&sliced, "bridges");
+        assert!(
+            json.contains(
+                r#"{"from":"m.py::a","to":"scc::m.py::c","dispatch":"bridge","call_lines":[],"to_member":"m.py::c"}"#
+            ),
+            "{json}"
+        );
+    }
+
+    /// PIPE3-8. A comment or blank line between two functions is no change to the module
+    /// initializer whose span encloses them; a line of one of its statements is. The
+    /// comment directly above a function is part of that function, in every language.
+    #[test]
+    fn a_diff_marks_the_code_a_line_belongs_to() {
+        let work = Scratch::new("diff_marks");
+        work.write(
+            "m.py",
+            "import functools\n\nLIMIT = 4\n\n\ndef helper(x, y=0):\n    return x + 9\n\n\n\
+             class K:\n    attr = helper(22)\n\n    def meth(self):\n        return helper(3)\n\n\n\
+             def ping(n):\n    return pong(n)\n\n\n# just a comment\n\n\
+             def pong(n):\n    return ping(n - 2) if n else 0\n\n\nprint(helper(5))\n",
+        );
+        let marked = |touched: &[(&str, u32)]| {
+            changed_ids(&work.checked(&with_patch(calls(), touched, false), "diff"))
+        };
+        assert_eq!(
+            marked(&[("m.py", 21)]),
+            Vec::<String>::new(),
+            "a comment in a gap"
+        );
+        assert_eq!(
+            marked(&[("m.py", 19)]),
+            Vec::<String>::new(),
+            "a blank line in a gap"
+        );
+        assert_eq!(marked(&[("m.py", 27)]), vec!["m.py::module-init"]);
+        assert_eq!(marked(&[("m.py", 11)]), vec!["m.py::module-init"]);
+        assert_eq!(marked(&[("m.py", 14)]), vec!["m.py::K.meth"]);
+
+        work.write("go.mod", "module x\n\ngo 1.21\n");
+        work.write(
+            "d.go",
+            "package main\n\n// F does things.\n// More.\nfunc F() int {\n\treturn 1\n}\n\n\
+             // detached\n\nfunc G() int {\n\treturn F()\n}\n",
+        );
+        work.write(
+            "A.java",
+            "package p;\n\nclass A {\n    /**\n     * Doc.\n     */\n    @Deprecated\n    int f() {\n        return 1;\n    }\n}\n",
+        );
+        work.write(
+            "src/lib.rs",
+            "/// Doc.\n#[inline]\nfn documented() -> i32 {\n    1\n}\n",
+        );
+        work.write(
+            "defs.bzl",
+            "# About rule_impl.\ndef rule_impl():\n    return 1\n",
+        );
+        work.write("p.py", "x = 1\n\n\n# About f.\ndef f():\n    return 1\n");
+        assert_eq!(marked(&[("d.go", 3)]), vec!["d.go::main.F"]);
+        assert_eq!(
+            marked(&[("d.go", 9)]),
+            Vec::<String>::new(),
+            "a detached comment"
+        );
+        assert_eq!(marked(&[("A.java", 5)]), vec!["A.java::p/A.f"]);
+        assert_eq!(marked(&[("src/lib.rs", 1)]), vec!["src/lib.rs::documented"]);
+        assert_eq!(marked(&[("defs.bzl", 1)]), vec!["defs.bzl::rule_impl"]);
+        assert_eq!(marked(&[("p.py", 4)]), vec!["p.py::f"]);
+    }
+
+    /// A small deterministic pseudo-random sequence of edits, renames, deletions, damage
+    /// to the cache and flag changes over real adapters: after every step the cached graph
+    /// is the uncached one.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk: the operations are the arms of one match over one workspace"
+    )]
+    fn a_pseudo_random_sequence_of_edits_and_flags_matches_uncached_runs() {
+        let work = Scratch::new("walk");
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33_u32).checked_rem(bound).unwrap_or(0)
+        };
+        // File `n` defines `work_n` and calls `work_<target>`; `shift` blank lines move it.
+        let mut files: Vec<(String, u64, u64)> = [1_u64, 2, 3, 4, 5, 0]
+            .iter()
+            .zip(0_u32..)
+            .map(|(&target, nth)| (format!("m{nth}.py"), target, 0))
+            .collect();
+        let render = |nth: usize, target: u64, shift: u64| {
+            format!(
+                "import os\nfrom m{target} import work_{target}\n{}\n\nclass Box{nth}:\n    pass\n\n\n\
+                 def work_{nth}(n):\n    return work_{target}(n) if n else os.getpid()\n",
+                "\n".repeat(usize::try_from(shift).expect("small"))
+            )
+        };
+        for (nth, (name, target, shift)) in files.iter().enumerate() {
+            work.write(name, render(nth, *target, *shift));
+        }
+        work.write(
+            "test_all.py",
+            "from m0 import work_0\n\n\ndef test_all():\n    assert work_0(3)\n",
+        );
+        work.write("go.mod", "module x\n\ngo 1.21\n");
+        work.write(
+            "main.go",
+            "package main\n\nimport \"time\"\n\nfunc main() { _ = time.Now().UTC() }\n",
+        );
+        // TS files whose bare imports a manifest maps (edited by op 7).
+        work.write(
+            "web/lib/a.ts",
+            "export function fa(): number { return 1 }\n",
+        );
+        work.write(
+            "web/lib2/a.ts",
+            "export function fa(): number { return 2 }\n",
+        );
+        work.write(
+            "web/app.ts",
+            "import { fa } from '@lib/a'\nimport { fb } from '@x/pkg'\nexport function run() { return fa() + fb() }\n",
+        );
+        work.write(
+            "web/pkg/src/index.ts",
+            "export function fb(): number { return 3 }\n",
+        );
+
+        for step in 0..48_u32 {
+            let nth = usize::try_from(pick(6)).expect("small");
+            let op = pick(8);
+            match op {
+                0 | 1 => {
+                    if let Some(file) = files.get_mut(nth) {
+                        file.1 = pick(6);
+                    }
+                }
+                2 => {
+                    if let Some(file) = files.get_mut(nth) {
+                        file.2 = pick(3);
+                    }
+                }
+                3 => {
+                    if let Some(file) = files.get_mut(nth) {
+                        let renamed = if file.0.starts_with('m') {
+                            format!("pkg/r{nth}.py")
+                        } else {
+                            format!("m{nth}.py")
+                        };
+                        drop(fs::remove_file(work.root.join(&file.0)));
+                        file.0 = renamed;
+                    }
+                }
+                4 => {
+                    let test = work.root.join("test_all.py");
+                    if test.exists() {
+                        fs::remove_file(test).expect("remove test");
+                    } else {
+                        work.write(
+                            "test_all.py",
+                            "from m1 import work_1\n\n\ndef test_all():\n    assert work_1(2)\n",
+                        );
+                    }
+                }
+                5 => {
+                    let cached = work.cache_files();
+                    let count = u64::try_from(cached.len()).expect("small");
+                    let at = usize::try_from(pick(count.max(1))).expect("small");
+                    if let Some(path) = cached.get(at) {
+                        let mut bytes = fs::read(path).expect("read cache file");
+                        let middle = bytes.len().checked_div(2).unwrap_or(0);
+                        if let Some(byte) = bytes.get_mut(middle) {
+                            *byte ^= 0x01;
+                        }
+                        fs::write(path, bytes).expect("damage cache file");
+                    }
+                }
+                6 => work.write(
+                    "bin.py",
+                    if pick(2) == 0 {
+                        &b"def hidden():\n    return 1\n\x00"[..]
+                    } else {
+                        &b"def hidden():\n    return 1\n"[..]
+                    },
+                ),
+                7 => {
+                    // A manifest edit: `paths` retargeted or dropped, a workspace package
+                    // named, renamed or removed. Only the manifests change.
+                    match pick(5) {
+                        0 => work.write(
+                            "web/tsconfig.json",
+                            "{ // c\n \"compilerOptions\": { \"paths\": { \"@lib/*\": [\"./lib/*\"], } } }\n",
+                        ),
+                        1 => work.write(
+                            "web/tsconfig.json",
+                            "{ \"compilerOptions\": { \"paths\": { \"@lib/*\": [\"./lib2/*\"] } } }\n",
+                        ),
+                        2 => drop(fs::remove_file(work.root.join("web/tsconfig.json"))),
+                        3 => {
+                            work.write("package.json", "{ \"workspaces\": [\"web/*\"] }\n");
+                            work.write(
+                                "web/pkg/package.json",
+                                if pick(2) == 0 {
+                                    "{ \"name\": \"@x/pkg\", \"exports\": \"./dist/index.js\" }\n"
+                                } else {
+                                    "{ \"name\": \"@x/other\" }\n"
+                                },
+                            );
+                        }
+                        _ => drop(fs::remove_file(work.root.join("package.json"))),
+                    }
+                }
+                _ => {}
+            }
+            for (at, (name, target, shift)) in files.iter().enumerate() {
+                work.write(name, render(at, *target, *shift));
+            }
+
+            let layer = [
+                super::DagLayer::Calls,
+                super::DagLayer::Types,
+                super::DagLayer::Both,
+            ][usize::try_from(pick(3)).expect("small")];
+            let boundaries = [
+                super::BoundaryMode::All,
+                super::BoundaryMode::ThirdParty,
+                super::BoundaryMode::None,
+            ][usize::try_from(pick(3)).expect("small")];
+            let mut options = flags(layer, boundaries, pick(2) == 0);
+            let diff = pick(4);
+            if diff < 2 {
+                let touched = files.get(nth).map_or("m0.py", |file| file.0.as_str());
+                let line = u32::try_from(pick(12)).expect("small").saturating_add(1);
+                options = with_patch(options, &[(touched, line), ("main.go", 5)], diff == 0);
+            }
+            drop(work.checked(&options, &format!("step {step} (op {op})")));
+        }
+    }
+
+    /// `uh parse` names one file explicitly, so it parses any file an adapter handles,
+    /// including Go files in directories (`testdata/`, `_*`, `.*`) and with names (`_x.go`)
+    /// that `uh graph` skips like the go tool does.
+    #[test]
+    fn parse_accepts_files_that_graph_discovery_skips() {
+        let source = "package main\nfunc main() {}\n";
+        for path in [
+            "pkg/testdata/main.go",
+            "_build/main.go",
+            ".hidden/main.go",
+            "/abs/.cache/pkg/main.go",
+            "_main.go",
+        ] {
+            let hir = extract_by_path(Path::new(path), source)
+                .unwrap_or_else(|err| panic!("{path}: {err}"));
+            assert_eq!(hir.callables.len(), 1, "{path}");
+        }
+        let err = extract_by_path(Path::new("testdata/notes.txt"), "hello")
+            .expect_err("no adapter handles .txt");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -723,11 +1496,19 @@ mod tests {
                 .any(|edge| edge.from.ends_with("py_top") && edge.to.ends_with("py_leaf")),
             "expected Python py_top -> py_leaf edge"
         );
+        // `repo` is declared as the interface `Repo`: the call binds to `Repo.save`, and the
+        // structural implementation is reached through that declaration's override edge.
         assert!(
-            dag.edges
-                .iter()
-                .any(|edge| edge.from.ends_with("run") && edge.to.ends_with("MemRepo.save")),
-            "expected TypeScript dynamic dispatch run -> MemRepo.save"
+            dag.edges.iter().any(|edge| edge.from.ends_with("run")
+                && edge.to.ends_with("Repo.save")
+                && !edge.to.ends_with("MemRepo.save")),
+            "expected TypeScript run -> Repo.save (the declared receiver type's method)"
+        );
+        assert!(
+            dag.edges.iter().any(|edge| edge.from.ends_with("Repo.save")
+                && !edge.from.ends_with("MemRepo.save")
+                && edge.to.ends_with("MemRepo.save")),
+            "expected TypeScript dynamic dispatch Repo.save -> MemRepo.save"
         );
 
         let types_dag = dag

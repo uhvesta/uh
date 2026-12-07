@@ -7,19 +7,68 @@
 //! compacted back into `parse_base.uhdm` once delta count or size exceeds the compaction threshold.
 //! Corrupted, truncated, or schema-mismatched packfiles are ignored gracefully and rebuilt
 //! atomically on save.
+//!
+//! # The cache invariant: every file names the inputs it was derived from
+//!
+//! A cached run must print exactly what a `--no-cache` run on the same tree with the same flags
+//! prints. The cache directory holds several derived artefacts that are written by different
+//! code paths (a `--layer types` run never computes a resolution, a body-only incremental run
+//! rewrites only the shards it touched, a second `--boundaries` mode adds its own DAG), so no
+//! artefact may ever be trusted because of *when* it was written or *what else* is in the
+//! directory. Instead:
+//!
+//! 1. **`manifest.uhdc` is the only description of a workspace state**: the indexed files (path,
+//!    language, test flag, content digest, export-surface digest, stat identity), the skipped
+//!    files, the workspace manifests (`go.mod`, `go.work`, `Cargo.toml`, root `MODULE.bazel`)
+//!    with their digests, and `include_tests`. [`detect_changes`] compares it with the disk.
+//! 2. **[`StateKeys`] is the only place that turns a manifest into keys.** Every key is a digest
+//!    of content (paths, content digests, flags, schema versions), never of a timestamp or a
+//!    counter, so two manifests describing the same sources have the same keys, and any
+//!    difference in the sources an artefact depends on gives it another key.
+//! 3. **Every artefact is a sealed file** ([`uhdiff_mmap::Seal`]): its payload followed by the
+//!    artefact kind, its key and a checksum of all its bytes. All of them are written by
+//!    [`uhdiff_mmap::write_sealed_atomic`] and opened by [`uhdiff_mmap::open_sealed_payload`]
+//!    (through [`FlatArchive::open_sealed`] for `.uhdm` archives), which hand out the payload
+//!    only when the seal carries the expected kind and key and the checksum matches. A file
+//!    derived from other sources, written by another schema version, or damaged on disk
+//!    therefore cannot be opened: the caller sees a miss and rebuilds.
+//!
+//! | artefact | key ([`StateKeys`] method) | depends on |
+//! |---|---|---|
+//! | `dag_calls_<mode>.uhdm` | [`StateKeys::calls_dag`] | every source byte, the boundary mode |
+//! | `scc_core.uhdg`, `types_dag.uhdg`, `symtab_tables.uhdm`, `res_overrides.uhdm` | `scc_core`, `types_dag`, `symtab_tables`, `res_overrides` | every source byte |
+//! | `symtab_NN.uhdm`, `res_NN.uhdm` | `symtab_shard`, `res_shard` | every file's export surface, and the content of the files in the shard |
+//! | `parse_base.uhdm`, `parse_delta_*.uhdm` | [`parse_pack_seal`] | nothing global: each entry is addressed by its own content digest, path and language |
+//!
+//! Consequences the code relies on (and that a new artefact must keep):
+//!
+//! - A run that does not compute an artefact simply leaves the file alone. It stays valid for
+//!   the key in its seal, which is either still the current key (nothing it depends on changed)
+//!   or not (then it cannot be opened).
+//! - There is no "generation" shared between files and no ordering requirement between writes;
+//!   a crash between two writes, or two processes saving at once, leaves each file valid for
+//!   its own key.
+//! - Staleness is impossible by construction; the only failure mode is a miss, which costs a
+//!   rebuild.
+//!
+//! To add a cached artefact: give it a kind constant and a [`StateKeys`] method, write it with
+//! the seal that method returns, and open it with the same seal. Do not add a second way to
+//! write or open cache files.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::cell::Cell;
 use core::cmp::Reverse;
 use core::iter;
 use core::mem;
 use core::num::NonZeroUsize;
 use core::str;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::env;
 use std::fs;
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::Command;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,31 +78,39 @@ use crate::mmap_cache::{
     ResShardSlot,
 };
 use crate::pipeline::{
-    BoundaryMode, READ_BUF_INITIAL_BYTES, read_file_into, read_file_with_stamp_into,
+    BoundaryMode, READ_BUF_INITIAL_BYTES, decode_source, read_file_into, read_file_with_stamp_into,
 };
-use uhdiff_hir::edge::{Confidence, DispatchKind, ExternalKind, PossibleReason, UnresolvedCall};
+use uhdiff_hir::edge::{
+    Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
+};
 use uhdiff_hir::fx::{FxBuildHasher, FxHashMap, FxHashSet};
 use uhdiff_hir::hir::{
     Binding, BindingSource, CallSite, Callable, CallableKind, ContextualArg, ExportMember, Field,
-    File as HirFile, GeneratedName, ImplementsEvidence, Import, MethodSig, ModDecl, Param,
-    ReturnedValue, TraitImpl, TypeDecl, TypeKind, Visibility,
+    File as HirFile, GeneratedName, GeneratedRole, ImplementsEvidence, Import, MethodSig, ModDecl,
+    Param, ReturnedValue, TraitImpl, TypeDecl, TypeKind, Visibility,
 };
 use uhdiff_hir::ids::{CallableId, FileId, TypeId};
 use uhdiff_hir::intern::{StringInterner, SymId};
 use uhdiff_hir::language::{Registry, Subtyping};
-use uhdiff_hir::parse::discover::{self, DiscoveredFile, WorkspaceMeta};
+use uhdiff_hir::parse::discover::{
+    self, DiscoveredFile, DiscoveredManifest, SkippedSource, WorkspaceMeta,
+};
+use uhdiff_hir::parse::js_modules::JsModules;
 use uhdiff_hir::parse::treesitter::Span;
 use uhdiff_index::{
-    CachedSymtabParts, ExtractedFile, FileFlags, IndexedBinding, IndexedBindingExtra, IndexedCall,
-    IndexedCallExtra, IndexedCallable, IndexedFile, IndexedType, TypeBaseEntry, Workspace,
+    CachedSymtabParts, ExtractedFile, FileFlags, GeneratedExtras, IndexedBinding,
+    IndexedBindingExtra, IndexedCall, IndexedCallExtra, IndexedCallable, IndexedFile, IndexedType,
+    TypeBaseEntry, Workspace,
 };
 use uhdiff_mmap::rows::{ParsePackEntryRow, ParsePackMetaRow};
-use uhdiff_mmap::{FlatArchive, FlatArchiveWriter};
-use uhdiff_report::{Dag, DagEdge, DagNode, DagNodeKind, DagStats, ExternalBoundary};
+use uhdiff_mmap::{
+    FlatArchive, FlatArchiveWriter, MappedFile, Seal, open_sealed_payload, write_sealed_atomic,
+};
+use uhdiff_report::{Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats, ExternalBoundary};
 use uhdiff_resolve::calls::{ExternalHit, ResolutionOutput, ResolvedEdge};
 
 /// Binary parse-packfile schema version; bumped whenever the layout or `ExtractedFile` fields change.
-const PARSE_PACK_SCHEMA_VERSION: u32 = 3_u32;
+const PARSE_PACK_SCHEMA_VERSION: u32 = 18_u32;
 
 /// `.uhdm` section tag for `[ParsePackMetaRow; 1]`.
 const TAG_PARSE_META: u32 = 201_u32;
@@ -98,22 +155,24 @@ const MAX_BINDING_DEPTH: usize = 64_usize;
 pub struct ParseCacheConfig {
     /// Root directory where per-repository cache shards are stored.
     pub dir: PathBuf,
-    /// Retained for backwards compatibility as a no-op: cache lookups always read source files
-    /// once and verify their 256-bit BLAKE3 content hash.
+    /// Hash every file's content (BLAKE3) on each run instead of trusting an unchanged
+    /// `(size, mtime)` outside the racy window, or git's index for tracked files
+    /// (`--cache-verify-hash`).
     pub verify_content_hash: bool,
 }
 
 impl ParseCacheConfig {
-    /// Creates a new [`ParseCacheConfig`] rooted at `dir` with content-addressed BLAKE3 validation.
+    /// Creates a new [`ParseCacheConfig`] rooted at `dir` that trusts unchanged `(size, mtime)`
+    /// stamps (and git's index) and hashes everything else.
     #[must_use]
     pub const fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            verify_content_hash: true,
+            verify_content_hash: false,
         }
     }
 
-    /// Backwards-compatible no-op builder; BLAKE3 content verification is always enabled.
+    /// Sets [`Self::verify_content_hash`].
     #[must_use]
     pub const fn with_verify_content_hash(mut self, verify_content_hash: bool) -> Self {
         self.verify_content_hash = verify_content_hash;
@@ -149,18 +208,194 @@ impl CacheStats {
     }
 }
 
-/// Cached stat + BLAKE3 stamp collected during parse-cache extraction so manifest construction
-/// avoids a redundant second pass over all source files on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExtractedFileStamp {
+/// Stat identity of a file as the cache last read it: the cheap tier of change detection.
+///
+/// A file whose stat identity is unchanged, and whose newest timestamp is older than the moment
+/// the cache started reading (see [`FileStat::is_racy`]), has the content the cache recorded.
+/// The change time and inode make that hold for an edit that keeps size and modification time
+/// (`touch -r`, `cp -p`, an editor restoring the mtime): writing content or resetting the mtime
+/// always moves the change time, and replacing the file changes the inode. Platforms without
+/// them (non-Unix) fall back to `(size, mtime)`; `--cache-verify-hash` trusts no stat at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FileStat {
     /// File byte size on disk.
     pub size: u64,
-    /// Last modification timestamp seconds since Unix epoch.
+    /// Modification time, seconds since the Unix epoch (negative before 1970).
     pub mtime_secs: i64,
-    /// Last modification timestamp sub-second nanoseconds.
+    /// Modification time, sub-second nanoseconds.
     pub mtime_nanos: u32,
+    /// Inode change time, seconds since the Unix epoch (`0` where unavailable).
+    pub ctime_secs: i64,
+    /// Inode change time, sub-second nanoseconds.
+    pub ctime_nanos: u32,
+    /// Inode number (`0` where unavailable).
+    pub inode: u64,
+}
+
+impl FileStat {
+    /// Reads the stat identity out of `meta` (of the link target, for a symlink).
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta.modified().map_or((0_i64, 0_u32), |time| {
+            match time.duration_since(UNIX_EPOCH) {
+                Ok(dur) => (
+                    i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+                    dur.subsec_nanos(),
+                ),
+                Err(err) => {
+                    let dur = err.duration();
+                    let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+                    (secs.saturating_neg(), dur.subsec_nanos())
+                }
+            }
+        });
+        let (ctime_secs, ctime_nanos, inode) = change_identity(meta);
+        Self {
+            size: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            inode,
+        }
+    }
+
+    /// Stats `path`, following symlinks.
+    fn at(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|meta| Self::of(&meta))
+    }
+
+    /// Whether the file may have been written at or after `observed_secs`, the moment the cache
+    /// started reading the tree, without its stat identity showing it: its newest timestamp is
+    /// inside the window before that moment, or later (the "racy git" case, handled the way git
+    /// does: such a file is never trusted by stat and is hashed instead).
+    const fn is_racy(&self, observed_secs: u64) -> bool {
+        let newest = if self.mtime_secs > self.ctime_secs {
+            self.mtime_secs
+        } else {
+            self.ctime_secs
+        };
+        if newest < 0_i64 {
+            return false;
+        }
+        newest
+            .cast_unsigned()
+            .saturating_add(RACY_MTIME_WINDOW_SECS)
+            >= observed_secs
+    }
+
+    /// Appends the stat identity to `buf`.
+    fn encode(&self, buf: &mut Vec<u8>) {
+        write_var_u64(buf, self.size);
+        write_u64_le(buf, self.mtime_secs.cast_unsigned());
+        write_var_u32(buf, self.mtime_nanos);
+        write_u64_le(buf, self.ctime_secs.cast_unsigned());
+        write_var_u32(buf, self.ctime_nanos);
+        write_var_u64(buf, self.inode);
+    }
+
+    /// Reads a stat identity written by [`Self::encode`].
+    fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            size: reader.read_var_u64()?,
+            mtime_secs: reader.read_u64_le()?.cast_signed(),
+            mtime_nanos: reader.read_var_u32()?,
+            ctime_secs: reader.read_u64_le()?.cast_signed(),
+            ctime_nanos: reader.read_var_u32()?,
+            inode: reader.read_var_u64()?,
+        })
+    }
+}
+
+/// `(ctime_secs, ctime_nanos, inode)` of `meta`.
+#[cfg(unix)]
+fn change_identity(meta: &fs::Metadata) -> (i64, u32, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (
+        meta.ctime(),
+        u32::try_from(meta.ctime_nsec()).unwrap_or(0_u32),
+        meta.ino(),
+    )
+}
+
+/// `(ctime_secs, ctime_nanos, inode)` of `meta`: unavailable on this platform.
+#[cfg(not(unix))]
+const fn change_identity(_meta: &fs::Metadata) -> (i64, u32, u64) {
+    (0_i64, 0_u32, 0_u64)
+}
+
+/// Stat identity + BLAKE3 digest collected during parse-cache extraction so manifest
+/// construction avoids a redundant second pass over all source files on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExtractedFileStamp {
+    /// Stat identity, read from the open descriptor before the content.
+    pub stat: FileStat,
     /// 256-bit BLAKE3 content hash of the source file bytes.
     pub blake3: [u8; 32],
+}
+
+/// Why a discovered source file was left out of the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SkipReason {
+    /// Larger than the source size cap.
+    TooLarge,
+    /// Binary content or terminal escape sequences in the leading bytes.
+    Binary,
+    /// Could not be opened or read.
+    Unreadable,
+    /// The language adapter could not parse it at all.
+    ParseFailed,
+}
+
+impl SkipReason {
+    /// Stable one-byte tag for the manifest.
+    const fn tag(self) -> u8 {
+        match self {
+            Self::TooLarge => 0_u8,
+            Self::Binary => 1_u8,
+            Self::Unreadable => 2_u8,
+            Self::ParseFailed => 3_u8,
+        }
+    }
+
+    /// Inverse of [`Self::tag`].
+    const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0_u8 => Some(Self::TooLarge),
+            1_u8 => Some(Self::Binary),
+            2_u8 => Some(Self::Unreadable),
+            3_u8 => Some(Self::ParseFailed),
+            _ => None,
+        }
+    }
+
+    /// The reason as the report words it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too large",
+            Self::Binary => "binary content",
+            Self::Unreadable => "unreadable",
+            Self::ParseFailed => "parse failed",
+        }
+    }
+}
+
+/// Whether the walks of a cached run keep test files: always. `--exclude-tests` is applied by
+/// the index, which leaves the declarations of a test file out but knows the file is there, so
+/// a production call into test code is a call the graph cannot follow (unresolved) and not a
+/// call out of the workspace. The manifest therefore lists test files in either mode, and
+/// `include_tests` is part of every key.
+pub(crate) const WALK_TEST_FILES: bool = true;
+
+/// A discovered source file that is not in the graph, with the reason and its stat identity
+/// (so the cache notices when it changes and may have become indexable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkippedFile {
+    /// Slash-normalized path relative to the workspace root.
+    pub rel_path: String,
+    /// Why it was skipped.
+    pub reason: SkipReason,
+    /// Stat identity when it was skipped (default when it could not be stat'ed).
+    pub stat: FileStat,
 }
 
 /// Identifies which memory-mapped packfile layer owns a cached payload slice.
@@ -183,7 +418,8 @@ impl LoadedPackLayer {
     /// Opens `path` via `mmap` and validates its parse-packfile metadata, index, and payload
     /// sections in O(1). Returns `None` on any I/O, truncation, corruption, or schema mismatch.
     fn open_validated(path: &Path, expected_meta_hash: u64, expect_delta: bool) -> Option<Self> {
-        let archive = FlatArchive::open(path).ok()?;
+        let seal = parse_pack_seal(expected_meta_hash, expect_delta);
+        let archive = FlatArchive::open_sealed(path, seal).ok()?;
         let meta = archive
             .section_slice::<ParsePackMetaRow>(TAG_PARSE_META)?
             .first()
@@ -410,8 +646,9 @@ impl PendingPackPersist {
 }
 
 /// Extracts discovered files using the single-packfile `.uhdm` parse cache configured by `config`,
-/// returning extracted files, precomputed file stamps (for zero-reread manifest building), cache
-/// statistics, and a [`PendingPackPersist`] handle to commit packfile updates concurrently.
+/// returning extracted files, precomputed file stamps (for zero-reread manifest building), the
+/// discovered files that were skipped (sorted by path, each with its reason), cache statistics,
+/// and a [`PendingPackPersist`] handle to commit packfile updates concurrently.
 pub(crate) fn extract_discovered_with_cache_deferred(
     root: &Path,
     files: &[DiscoveredFile],
@@ -423,6 +660,7 @@ pub(crate) fn extract_discovered_with_cache_deferred(
 ) -> (
     Vec<ExtractedFile>,
     Vec<ExtractedFileStamp>,
+    Vec<SkippedFile>,
     CacheStats,
     PendingPackPersist,
 ) {
@@ -433,11 +671,19 @@ pub(crate) fn extract_discovered_with_cache_deferred(
     let stack = load_parse_pack_stack(&repo_dir, meta_hash);
 
     // Build LPT (largest-file-first) work order so large cache misses start immediately.
-    let mut order: Vec<(usize, u64)> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(at, file)| (file.size <= max_code_file_bytes).then_some((at, file.size)))
-        .collect();
+    let mut skipped: Vec<SkippedFile> = Vec::new();
+    let mut order: Vec<(usize, u64)> = Vec::with_capacity(files.len());
+    for (at, file) in files.iter().enumerate() {
+        if file.size <= max_code_file_bytes {
+            order.push((at, file.size));
+        } else {
+            skipped.push(SkippedFile {
+                rel_path: file.rel_path.clone(),
+                reason: SkipReason::TooLarge,
+                stat: FileStat::at(&file.abs_path).unwrap_or_default(),
+            });
+        }
+    }
     order.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
 
     let next = AtomicUsize::new(0_usize);
@@ -454,7 +700,7 @@ pub(crate) fn extract_discovered_with_cache_deferred(
         max_code_file_bytes,
         is_binary_or_ansi,
     };
-    let mut outcomes: Vec<WorkerOutcome> = thread::scope(|scope| {
+    let results: Vec<Result<WorkerOutcome, SkippedFile>> = thread::scope(|scope| {
         let handles: Vec<_> = iter::repeat_with(|| {
             scope.spawn(|| {
                 let mut done = Vec::new();
@@ -467,9 +713,7 @@ pub(crate) fn extract_discovered_with_cache_deferred(
                     let Some(file) = files.get(at) else {
                         continue;
                     };
-                    if let Some(outcome) = process_one_file(at, file, process_ctx, &mut read_buf) {
-                        done.push(outcome);
-                    }
+                    done.push(process_one_file(at, file, process_ctx, &mut read_buf));
                 }
                 done
             })
@@ -486,7 +730,15 @@ pub(crate) fn extract_discovered_with_cache_deferred(
             .collect()
     });
 
+    let mut outcomes: Vec<WorkerOutcome> = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(skip) => skipped.push(skip),
+        }
+    }
     outcomes.sort_unstable_by_key(|outcome| outcome.discovery_idx);
+    skipped.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
 
     let mut hits = 0_usize;
     let mut misses = 0_usize;
@@ -512,7 +764,13 @@ pub(crate) fn extract_discovered_with_cache_deferred(
         records,
         misses,
     };
-    (extracted, stamps, CacheStats::new(hits, misses), pending)
+    (
+        extracted,
+        stamps,
+        skipped,
+        CacheStats::new(hits, misses),
+        pending,
+    )
 }
 
 /// Extracts discovered files using the single-packfile `.uhdm` parse cache configured by `config`
@@ -525,8 +783,8 @@ pub(crate) fn extract_discovered_with_cache(
     max_code_file_bytes: u64,
     is_binary_or_ansi: fn(&str) -> bool,
     config: &ParseCacheConfig,
-) -> (Vec<ExtractedFile>, CacheStats) {
-    let (extracted, _stamps, stats, pending) = extract_discovered_with_cache_deferred(
+) -> (Vec<ExtractedFile>, Vec<SkippedFile>, CacheStats) {
+    let (extracted, _stamps, skipped, stats, pending) = extract_discovered_with_cache_deferred(
         root,
         files,
         registry,
@@ -536,7 +794,7 @@ pub(crate) fn extract_discovered_with_cache(
         config,
     );
     pending.commit();
-    (extracted, stats)
+    (extracted, skipped, stats)
 }
 
 /// Immutable shared context for parallel cache validation and extraction workers.
@@ -555,24 +813,26 @@ struct ProcessContext<'ctx> {
 }
 
 /// Processes one discovered file against the memory-mapped packfile stack, returning a
-/// [`WorkerOutcome`] on success or `None` if the file is unreadable, binary/ANSI, or fails to parse.
+/// [`WorkerOutcome`] on success or the [`SkippedFile`] record when the file is unreadable, too
+/// large, binary/ANSI, or fails to parse.
 fn process_one_file(
     discovery_idx: usize,
     file: &DiscoveredFile,
     ctx: ProcessContext<'_>,
     read_buf: &mut Vec<u8>,
-) -> Option<WorkerOutcome> {
-    // Always read source bytes once into the worker's reusable buffer and capture (size, mtime)
-    // via fstat on the already-open descriptor.
-    let (raw_bytes, size, mtime_secs, mtime_nanos) =
-        read_file_with_stamp_into(&file.abs_path, ctx.max_code_file_bytes, read_buf)?;
-    let blake3 = blake3_hash(raw_bytes);
-    let stamp = ExtractedFileStamp {
-        size,
-        mtime_secs,
-        mtime_nanos,
-        blake3,
+) -> Result<WorkerOutcome, SkippedFile> {
+    let skip = |reason: SkipReason, stat: FileStat| SkippedFile {
+        rel_path: file.rel_path.clone(),
+        reason,
+        stat,
     };
+    // Always read source bytes once into the worker's reusable buffer and capture the stat
+    // identity via fstat on the already-open descriptor, before the content.
+    let (raw_bytes, stat) =
+        read_file_with_stamp_into(&file.abs_path, ctx.max_code_file_bytes, read_buf)
+            .map_err(|reason| skip(reason, FileStat::at(&file.abs_path).unwrap_or_default()))?;
+    let blake3 = blake3_hash(raw_bytes);
+    let stamp = ExtractedFileStamp { stat, blake3 };
     let path_hash = fnv1a_64(file.rel_path.as_bytes());
     let lang_flags = pack_lang_flags(file.language_id, file.is_test);
 
@@ -582,7 +842,7 @@ fn process_one_file(
         && decoded.rel_path == file.rel_path
         && decoded.is_test == file.is_test
     {
-        return Some(WorkerOutcome {
+        return Ok(WorkerOutcome {
             discovery_idx,
             extracted: decoded,
             stamp,
@@ -596,20 +856,21 @@ fn process_one_file(
         });
     }
 
-    let source = str::from_utf8(raw_bytes).ok()?;
-    if (ctx.is_binary_or_ansi)(source) {
-        return None;
+    let source = decode_source(raw_bytes);
+    if (ctx.is_binary_or_ansi)(&source) {
+        return Err(skip(SkipReason::Binary, stat));
     }
     parse_and_encode_miss(
         discovery_idx,
         file,
-        source,
+        &source,
         stamp,
         path_hash,
         lang_flags,
         ctx.registry,
         ctx.meta,
     )
+    .ok_or_else(|| skip(SkipReason::ParseFailed, stat))
 }
 
 /// Parses a cache-missed file with its language adapter and encodes its binary payload.
@@ -653,31 +914,198 @@ pub(crate) fn repo_cache_dir(cache_root: &Path, repo_root: &Path) -> PathBuf {
     cache_root.join(format!("{repo_hash:016x}"))
 }
 
-/// Computes an O(1) generation fingerprint for `manifest` so zero-copy `.uhdm` archives are
-/// invalidated automatically whenever any file or manifest revision changes.
-#[must_use]
+/// Seal kind of `manifest.uhdc`.
+const KIND_MANIFEST: u32 = 1_u32;
+/// Seal kind of `parse_base.uhdm` / `parse_delta_*.uhdm`.
+const KIND_PARSE_PACK: u32 = 2_u32;
+/// Seal kind of `scc_core.uhdg`.
+const KIND_SCC_CORE: u32 = 3_u32;
+/// Seal kind of `types_dag.uhdg`.
+const KIND_TYPES_DAG: u32 = 4_u32;
+/// Seal kind of `symtab_tables.uhdm`.
+const KIND_SYMTAB_TABLES: u32 = 5_u32;
+/// Seal kind of `symtab_NN.uhdm`.
+const KIND_SYMTAB_SHARD: u32 = 6_u32;
+/// Seal kind of `res_NN.uhdm`.
+const KIND_RES_SHARD: u32 = 7_u32;
+/// Seal kind of `res_overrides.uhdm`.
+const KIND_RES_OVERRIDES: u32 = 8_u32;
+/// Seal kind of `dag_calls_<mode>.uhdm`.
+const KIND_CALLS_DAG: u32 = 9_u32;
+
+/// The first 8 bytes of the BLAKE3 digest of `bytes`, as a key.
 #[expect(
     clippy::little_endian_bytes,
-    reason = "deterministic little-endian fingerprint across hosts"
+    reason = "deterministic little-endian key across hosts"
 )]
-pub(crate) fn manifest_generation(manifest: &CacheManifest) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mix = |acc: &mut u64, bytes: &[u8]| {
-        for &byte in bytes {
-            *acc ^= u64::from(byte);
-            *acc = acc.wrapping_mul(0x0100_0000_01b3_u64);
+fn digest_key(bytes: &[u8]) -> u64 {
+    let digest = blake3_hash(bytes);
+    let (head, _) = digest.split_at(8_usize);
+    u64::from_le_bytes(head.try_into().unwrap_or([0_u8; 8]))
+}
+
+/// Seal of a parse packfile: the entries are addressed by their own content, so the key only
+/// covers what decides how an entry is read (the schema) and what every entry was extracted
+/// with (the workspace metadata hash), plus the base/delta role.
+fn parse_pack_seal(meta_hash: u64, is_delta: bool) -> Seal {
+    let mut buf = Vec::with_capacity(16_usize);
+    write_u32_le(&mut buf, PARSE_PACK_SCHEMA_VERSION);
+    write_u64_le(&mut buf, meta_hash);
+    write_bool(&mut buf, is_delta);
+    Seal::new(KIND_PARSE_PACK, digest_key(&buf))
+}
+
+/// Seal of `manifest.uhdc`: the manifest is the description of the state, so its key is the
+/// schema alone and its seal only proves the file is whole.
+fn manifest_seal() -> Seal {
+    let mut buf = Vec::with_capacity(4_usize);
+    write_u32_le(&mut buf, GRAPH_CACHE_VERSION);
+    Seal::new(KIND_MANIFEST, digest_key(&buf))
+}
+
+/// The keys of every derived artefact for the workspace state one [`CacheManifest`] describes.
+///
+/// This is the single place that decides what each cached artefact depends on (see the module
+/// documentation). All keys are digests of content; none involves a timestamp.
+#[derive(Debug, Clone)]
+pub(crate) struct StateKeys {
+    /// Digest of everything that can change any output: schema versions, `include_tests`,
+    /// workspace metadata and manifests, the skipped files, and every indexed file's path,
+    /// language, test flag and content digest.
+    source: u64,
+    /// Digest of everything that decides ids and cross-file resolution: as `source`, with each
+    /// file's export-surface digest in place of its content digest.
+    symbols: u64,
+    /// Content digest of each indexed file, in `FileId` order (for the per-shard keys).
+    content: Vec<[u8; 32]>,
+}
+
+impl StateKeys {
+    /// Derives the keys of the state `manifest` describes.
+    #[must_use]
+    pub(crate) fn of(manifest: &CacheManifest) -> Self {
+        let mut buf = Vec::with_capacity(
+            manifest
+                .files
+                .len()
+                .saturating_mul(96_usize)
+                .saturating_add(256_usize),
+        );
+        // Schema versions first: an artefact written by a build with another layout, or whose
+        // resolver output may differ, is never opened.
+        write_u32_le(&mut buf, GRAPH_CACHE_VERSION);
+        write_u32_le(&mut buf, PARSE_PACK_SCHEMA_VERSION);
+        write_u32_le(&mut buf, mmap_cache::RES_SHARD_SCHEMA_VERSION);
+        write_u32_le(&mut buf, mmap_cache::SYMTAB_SHARD_SCHEMA_VERSION);
+        write_bool(&mut buf, manifest.include_tests);
+        encode_workspace_meta(&mut buf, &manifest.meta);
+        write_var_usize(&mut buf, manifest.manifest_files.len());
+        for (path, digest) in &manifest.manifest_files {
+            write_str(&mut buf, path);
+            buf.extend_from_slice(digest);
         }
-    };
-    mix(&mut hash, &manifest.written_unix_secs.to_le_bytes());
-    mix(
-        &mut hash,
-        &(u64::try_from(manifest.files.len()).unwrap_or(u64::MAX)).to_le_bytes(),
-    );
-    mix(&mut hash, &[u8::from(manifest.include_tests)]);
-    for entry in &manifest.files {
-        mix(&mut hash, &entry.blake3);
+        write_var_usize(&mut buf, manifest.skipped_files.len());
+        for skipped in &manifest.skipped_files {
+            write_str(&mut buf, &skipped.rel_path);
+            buf.push(skipped.reason.tag());
+        }
+        write_var_usize(&mut buf, manifest.files.len());
+        let shared_len = buf.len();
+
+        let mut content = Vec::with_capacity(manifest.files.len());
+        for file in &manifest.files {
+            write_str(&mut buf, &file.rel_path);
+            write_str(&mut buf, &file.language_id);
+            write_bool(&mut buf, file.is_test);
+            buf.extend_from_slice(&file.blake3);
+            content.push(file.blake3);
+        }
+        let source = digest_key(&buf);
+
+        buf.truncate(shared_len);
+        buf.push(b'S');
+        for file in &manifest.files {
+            write_str(&mut buf, &file.rel_path);
+            write_str(&mut buf, &file.language_id);
+            write_bool(&mut buf, file.is_test);
+            write_u64_le(&mut buf, file.export_hash);
+        }
+        let symbols = digest_key(&buf);
+
+        Self {
+            source,
+            symbols,
+            content,
+        }
     }
-    hash
+
+    /// A seal of `kind` keyed by the whole source state plus `extra`.
+    fn source_seal(&self, kind: u32, extra: u8) -> Seal {
+        let mut buf = Vec::with_capacity(16_usize);
+        write_u64_le(&mut buf, self.source);
+        write_u32_le(&mut buf, kind);
+        buf.push(extra);
+        Seal::new(kind, digest_key(&buf))
+    }
+
+    /// A seal of `kind` for shard `shard_idx` of `num_shards`: the symbol state plus the content
+    /// of exactly the files the shard holds.
+    fn shard_seal(&self, kind: u32, shard_idx: usize, num_shards: usize) -> Seal {
+        let range = mmap_cache::shard_file_range(shard_idx, self.content.len(), num_shards);
+        let digests = self.content.get(range.clone()).unwrap_or(&[]);
+        let mut buf = Vec::with_capacity(digests.len().saturating_mul(32_usize).saturating_add(48));
+        write_u64_le(&mut buf, self.symbols);
+        write_u32_le(&mut buf, kind);
+        write_var_usize(&mut buf, shard_idx);
+        write_var_usize(&mut buf, num_shards);
+        write_var_usize(&mut buf, range.start);
+        write_var_usize(&mut buf, range.end);
+        for digest in digests {
+            buf.extend_from_slice(digest);
+        }
+        Seal::new(kind, digest_key(&buf))
+    }
+
+    /// Seal of `dag_calls_<mode>.uhdm`: the finished call DAG for one `--boundaries` mode.
+    #[must_use]
+    pub(crate) fn calls_dag(&self, boundaries: BoundaryMode) -> Seal {
+        let mode = match boundaries {
+            BoundaryMode::All => 0_u8,
+            BoundaryMode::ThirdParty => 1_u8,
+            BoundaryMode::None => 2_u8,
+        };
+        self.source_seal(KIND_CALLS_DAG, mode)
+    }
+
+    /// Seal of `scc_core.uhdg` (callable names and spans of every file).
+    fn scc_core(&self) -> Seal {
+        self.source_seal(KIND_SCC_CORE, 0_u8)
+    }
+
+    /// Seal of `types_dag.uhdg` (the finished type graph).
+    fn types_dag(&self) -> Seal {
+        self.source_seal(KIND_TYPES_DAG, 0_u8)
+    }
+
+    /// Seal of `symtab_tables.uhdm` (global tables, which hold spans of every file's globals).
+    fn symtab_tables(&self) -> Seal {
+        self.source_seal(KIND_SYMTAB_TABLES, 0_u8)
+    }
+
+    /// Seal of `res_overrides.uhdm` (override edges, which carry declaration lines).
+    fn res_overrides(&self) -> Seal {
+        self.source_seal(KIND_RES_OVERRIDES, 0_u8)
+    }
+
+    /// Seal of symbol-table shard `shard_idx` of `num_shards`.
+    fn symtab_shard(&self, shard_idx: usize, num_shards: usize) -> Seal {
+        self.shard_seal(KIND_SYMTAB_SHARD, shard_idx, num_shards)
+    }
+
+    /// Seal of resolution shard `shard_idx` of `num_shards`.
+    fn res_shard(&self, shard_idx: usize, num_shards: usize) -> Seal {
+        self.shard_seal(KIND_RES_SHARD, shard_idx, num_shards)
+    }
 }
 
 /// Returns the base parse-cache packfile path `<repo_dir>/parse_base.uhdm`.
@@ -890,7 +1318,7 @@ fn write_packfile_sections(
     writer.push_slice(TAG_PARSE_META, &[meta_row]);
     writer.push_slice(TAG_PARSE_INDEX, &index_rows);
     writer.push_owned_bytes(TAG_PARSE_PAYLOADS, payloads);
-    writer.write_atomic(target_path)
+    writer.write_sealed_atomic(target_path, parse_pack_seal(meta_hash, is_delta))
 }
 
 /// Best-effort removal of superseded delta overlay packfiles after compaction into `parse_base.uhdm`.
@@ -898,12 +1326,6 @@ fn cleanup_delta_files(paths: &[PathBuf]) {
     for path in paths {
         drop(fs::remove_file(path));
     }
-}
-
-/// Writes `bytes` to `tmp_path` and atomically renames it over `target_path`.
-fn write_atomic(tmp_path: &Path, target_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(tmp_path, bytes)?;
-    fs::rename(tmp_path, target_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,6 +1748,7 @@ pub fn encode_extracted_file(file: &ExtractedFile) -> Vec<u8> {
         member_candidates,
         mod_candidates,
         module,
+        stub_for,
         subtyping,
         flags,
     } = file;
@@ -1339,6 +1762,7 @@ pub fn encode_extracted_file(file: &ExtractedFile) -> Vec<u8> {
     write_vec_vec_string(&mut buf, member_candidates);
     write_vec_vec_string(&mut buf, mod_candidates);
     write_opt_string(&mut buf, module.as_deref());
+    write_vec_string(&mut buf, stub_for);
     write_subtyping(&mut buf, *subtyping);
     write_file_flags(&mut buf, *flags);
     buf
@@ -1360,6 +1784,7 @@ pub fn decode_extracted_file(bytes: &[u8], language_id: &'static str) -> Option<
     let member_candidates = read_vec_vec_string(&mut reader)?;
     let mod_candidates = read_vec_vec_string(&mut reader)?;
     let module = read_opt_string(&mut reader)?;
+    let stub_for = read_vec_string(&mut reader)?;
     let subtyping = read_subtyping(&mut reader)?;
     let flags = read_file_flags(&mut reader)?;
     if reader.remaining() != 0_usize {
@@ -1376,6 +1801,7 @@ pub fn decode_extracted_file(bytes: &[u8], language_id: &'static str) -> Option<
         member_candidates,
         mod_candidates,
         module,
+        stub_for,
         subtyping,
         flags,
     })
@@ -1398,6 +1824,7 @@ fn encode_hir_file(buf: &mut Vec<u8>, hir: &HirFile) {
         is_module,
         mod_decls,
         default_export_members,
+        glob_exports,
     } = hir;
 
     write_opt_string(buf, package.as_deref());
@@ -1417,6 +1844,7 @@ fn encode_hir_file(buf: &mut Vec<u8>, hir: &HirFile) {
     write_bool(buf, *is_module);
     write_vec(buf, mod_decls, encode_mod_decl);
     write_vec(buf, default_export_members, encode_export_member);
+    write_opt_vec_string(buf, glob_exports.as_deref());
 }
 
 /// Decodes a [`HirFile`] from `reader`.
@@ -1439,6 +1867,7 @@ fn decode_hir_file(reader: &mut Reader<'_>) -> Option<HirFile> {
     let is_module = reader.read_bool()?;
     let mod_decls = read_vec(reader, decode_mod_decl)?;
     let default_export_members = read_vec(reader, decode_export_member)?;
+    let glob_exports = read_opt_vec_string(reader)?;
 
     Some(HirFile {
         package,
@@ -1455,6 +1884,7 @@ fn decode_hir_file(reader: &mut Reader<'_>) -> Option<HirFile> {
         is_module,
         mod_decls,
         default_export_members,
+        glob_exports,
     })
 }
 
@@ -1466,12 +1896,15 @@ fn encode_import(buf: &mut Vec<u8>, import: &Import) {
         alias,
         is_glob,
         is_private,
+        yields_to_package,
         span,
     } = import;
     write_str(buf, path);
     write_opt_string(buf, symbol.as_deref());
     write_opt_string(buf, alias.as_deref());
-    let flags = u8::from(*is_glob) | (u8::from(*is_private) << 1_u32);
+    let flags = u8::from(*is_glob)
+        | (u8::from(*is_private) << 1_u32)
+        | (u8::from(*yields_to_package) << 2_u32);
     buf.push(flags);
     encode_span(buf, *span);
 }
@@ -1482,11 +1915,12 @@ fn decode_import(reader: &mut Reader<'_>) -> Option<Import> {
     let symbol = read_opt_string(reader)?;
     let alias = read_opt_string(reader)?;
     let flags = reader.read_u8()?;
-    if (flags & !0x03_u8) != 0_u8 {
+    if (flags & !0x07_u8) != 0_u8 {
         return None;
     }
     let is_glob = (flags & 0x01_u8) != 0_u8;
     let is_private = (flags & 0x02_u8) != 0_u8;
+    let yields_to_package = (flags & 0x04_u8) != 0_u8;
     let span = decode_span(reader)?;
     Some(Import {
         path,
@@ -1494,6 +1928,7 @@ fn decode_import(reader: &mut Reader<'_>) -> Option<Import> {
         alias,
         is_glob,
         is_private,
+        yields_to_package,
         span,
     })
 }
@@ -1691,6 +2126,9 @@ fn encode_callable(buf: &mut Vec<u8>, callable: &Callable) {
         is_property,
         is_static,
         consumes_self,
+        owner_is_ref,
+        is_c_exported,
+        c_abi_export,
         visibility,
         is_variadic,
         optional_params,
@@ -1701,6 +2139,8 @@ fn encode_callable(buf: &mut Vec<u8>, callable: &Callable) {
         is_overload_signature,
         implements,
         returned_values,
+        is_initializer,
+        superseded_at,
         span,
     } = callable;
 
@@ -1722,7 +2162,12 @@ fn encode_callable(buf: &mut Vec<u8>, callable: &Callable) {
         Some(false) => 1_u8,
         Some(true) => 2_u8,
     };
-    buf.push(kind_bits | (vis_bits << 2_u32) | (virtual_bits << 4_u32));
+    buf.push(
+        kind_bits
+            | (vis_bits << 2_u32)
+            | (virtual_bits << 4_u32)
+            | (u8::from(*is_initializer) << 6_u32),
+    );
 
     let bool_flags = u8::from(*is_test)
         | (u8::from(*is_property) << 1_u32)
@@ -1733,8 +2178,11 @@ fn encode_callable(buf: &mut Vec<u8>, callable: &Callable) {
         | (u8::from(*has_body) << 6_u32)
         | (u8::from(*is_overload_signature) << 7_u32);
     buf.push(bool_flags);
+    let ext_flags = u8::from(*owner_is_ref) | (u8::from(*is_c_exported) << 1_u32);
+    buf.push(ext_flags);
 
     write_opt_string(buf, owner_type.as_deref());
+    write_opt_string(buf, c_abi_export.as_deref());
     write_vec_string(buf, type_params);
     write_vec(buf, params, encode_param);
     write_vec_string(buf, return_types);
@@ -1748,6 +2196,7 @@ fn encode_callable(buf: &mut Vec<u8>, callable: &Callable) {
     }
     write_opt_string(buf, implements.as_deref());
     write_vec(buf, returned_values, encode_returned_value);
+    write_opt_u32(buf, *superseded_at);
     encode_span(buf, *span);
 }
 
@@ -1755,9 +2204,10 @@ fn encode_callable(buf: &mut Vec<u8>, callable: &Callable) {
 fn decode_callable(reader: &mut Reader<'_>) -> Option<Callable> {
     let name = reader.read_string()?;
     let meta_byte = reader.read_u8()?;
-    if (meta_byte & 0xc0_u8) != 0_u8 {
+    if (meta_byte & 0x80_u8) != 0_u8 {
         return None;
     }
+    let is_initializer = (meta_byte & 0x40_u8) != 0_u8;
     let kind = match meta_byte & 0x03_u8 {
         0_u8 => CallableKind::Function,
         1_u8 => CallableKind::Method,
@@ -1788,8 +2238,15 @@ fn decode_callable(reader: &mut Reader<'_>) -> Option<Callable> {
     let is_final = (bool_flags & 0x20_u8) != 0_u8;
     let has_body = (bool_flags & 0x40_u8) != 0_u8;
     let is_overload_signature = (bool_flags & 0x80_u8) != 0_u8;
+    let ext_flags = reader.read_u8()?;
+    if (ext_flags & !0x03_u8) != 0_u8 {
+        return None;
+    }
+    let owner_is_ref = (ext_flags & 0x01_u8) != 0_u8;
+    let is_c_exported = (ext_flags & 0x02_u8) != 0_u8;
 
     let owner_type = read_opt_string(reader)?;
+    let c_abi_export = read_opt_string(reader)?;
     let type_params = read_vec_string(reader)?;
     let params = read_vec(reader, decode_param)?;
     let return_types = read_vec_string(reader)?;
@@ -1801,6 +2258,7 @@ fn decode_callable(reader: &mut Reader<'_>) -> Option<Callable> {
     };
     let implements = read_opt_string(reader)?;
     let returned_values = read_vec(reader, decode_returned_value)?;
+    let superseded_at = read_opt_u32(reader)?;
     let span = decode_span(reader)?;
 
     Some(Callable {
@@ -1814,6 +2272,9 @@ fn decode_callable(reader: &mut Reader<'_>) -> Option<Callable> {
         is_property,
         is_static,
         consumes_self,
+        owner_is_ref,
+        is_c_exported,
+        c_abi_export,
         visibility,
         is_variadic,
         optional_params,
@@ -1824,6 +2285,8 @@ fn decode_callable(reader: &mut Reader<'_>) -> Option<Callable> {
         is_overload_signature,
         implements,
         returned_values,
+        is_initializer,
+        superseded_at,
         span,
     })
 }
@@ -1941,6 +2404,7 @@ fn encode_binding(buf: &mut Vec<u8>, binding: &Binding) {
         span,
         possible,
         exclusive_with,
+        arm,
         bounds,
     } = binding;
     write_str(buf, name);
@@ -1950,6 +2414,7 @@ fn encode_binding(buf: &mut Vec<u8>, binding: &Binding) {
     encode_span(buf, *span);
     encode_opt_possible_reason(buf, *possible);
     write_vec(buf, exclusive_with, |out, item| encode_span(out, *item));
+    encode_opt_span(buf, *arm);
     write_vec_string(buf, bounds);
 }
 
@@ -1962,6 +2427,7 @@ fn decode_binding(reader: &mut Reader<'_>) -> Option<Binding> {
     let span = decode_span(reader)?;
     let possible = decode_opt_possible_reason(reader)?;
     let exclusive_with = read_vec(reader, decode_span)?;
+    let arm = decode_opt_span(reader)?;
     let bounds = read_vec_string(reader)?;
     Some(Binding {
         name,
@@ -1971,6 +2437,7 @@ fn decode_binding(reader: &mut Reader<'_>) -> Option<Binding> {
         span,
         possible,
         exclusive_with,
+        arm,
         bounds,
     })
 }
@@ -1993,7 +2460,11 @@ fn encode_call_site(buf: &mut Vec<u8>, call: &CallSite) {
         macro_invocation,
         constructs_this_class,
         function_reference,
+        runs_initializer,
         contextual_arg,
+        via_trait,
+        receiver_is_ref,
+        is_field_call,
         span,
     } = call;
 
@@ -2008,8 +2479,16 @@ fn encode_call_site(buf: &mut Vec<u8>, call: &CallSite) {
         | (u8::from(*non_virtual) << 2_u32)
         | (u8::from(*macro_invocation) << 3_u32)
         | (u8::from(*constructs_this_class) << 4_u32)
-        | (u8::from(*function_reference) << 5_u32);
+        | (u8::from(*function_reference) << 5_u32)
+        | (u8::from(*runs_initializer) << 6_u32)
+        | (u8::from(*is_field_call) << 7_u32);
     buf.push(bool_flags);
+    let recv_ref_tag = match receiver_is_ref {
+        None => 0_u8,
+        Some(false) => 1_u8,
+        Some(true) => 2_u8,
+    };
+    buf.push(recv_ref_tag);
 
     write_opt_u32(buf, *arg_count);
     match arg_labels {
@@ -2035,6 +2514,7 @@ fn encode_call_site(buf: &mut Vec<u8>, call: &CallSite) {
             write_bool(buf, *unwrap_element);
         }
     }
+    write_opt_string(buf, via_trait.as_deref());
     encode_span(buf, *span);
 }
 
@@ -2047,15 +2527,20 @@ fn decode_call_site(reader: &mut Reader<'_>) -> Option<CallSite> {
     let enclosing_callable = read_opt_usize(reader)?;
 
     let bool_flags = reader.read_u8()?;
-    if (bool_flags & !0x3f_u8) != 0_u8 {
-        return None;
-    }
     let is_property_access = (bool_flags & 0x01_u8) != 0_u8;
     let qualifier_is_path = (bool_flags & 0x02_u8) != 0_u8;
     let non_virtual = (bool_flags & 0x04_u8) != 0_u8;
     let macro_invocation = (bool_flags & 0x08_u8) != 0_u8;
     let constructs_this_class = (bool_flags & 0x10_u8) != 0_u8;
     let function_reference = (bool_flags & 0x20_u8) != 0_u8;
+    let runs_initializer = (bool_flags & 0x40_u8) != 0_u8;
+    let is_field_call = (bool_flags & 0x80_u8) != 0_u8;
+    let receiver_is_ref = match reader.read_u8()? {
+        0_u8 => None,
+        1_u8 => Some(false),
+        2_u8 => Some(true),
+        _other => return None,
+    };
 
     let arg_count = read_opt_u32(reader)?;
     let arg_labels = match reader.read_u8()? {
@@ -2079,6 +2564,7 @@ fn decode_call_site(reader: &mut Reader<'_>) -> Option<CallSite> {
         }
         _other => return None,
     };
+    let via_trait = read_opt_string(reader)?;
     let span = decode_span(reader)?;
 
     Some(CallSite {
@@ -2097,9 +2583,40 @@ fn decode_call_site(reader: &mut Reader<'_>) -> Option<CallSite> {
         macro_invocation,
         constructs_this_class,
         function_reference,
+        runs_initializer,
         contextual_arg,
+        via_trait,
+        receiver_is_ref,
+        is_field_call,
         span,
     })
+}
+
+/// Encodes [`GeneratedRole`] as a 1-byte tag.
+const fn encode_generated_role(role: GeneratedRole) -> u8 {
+    match role {
+        GeneratedRole::Type => 0_u8,
+        GeneratedRole::Client => 1_u8,
+        GeneratedRole::Server => 2_u8,
+        GeneratedRole::Function => 3_u8,
+        GeneratedRole::Registrar => 4_u8,
+        GeneratedRole::Descriptor => 5_u8,
+        GeneratedRole::ServerInterface => 6_u8,
+    }
+}
+
+/// Decodes [`GeneratedRole`] from a 1-byte tag.
+const fn decode_generated_role(tag: u8) -> Option<GeneratedRole> {
+    match tag {
+        0_u8 => Some(GeneratedRole::Type),
+        1_u8 => Some(GeneratedRole::Client),
+        2_u8 => Some(GeneratedRole::Server),
+        3_u8 => Some(GeneratedRole::Function),
+        4_u8 => Some(GeneratedRole::Registrar),
+        5_u8 => Some(GeneratedRole::Descriptor),
+        6_u8 => Some(GeneratedRole::ServerInterface),
+        _other => None,
+    }
 }
 
 /// Encodes a [`GeneratedName`].
@@ -2110,6 +2627,9 @@ fn encode_generated_name(buf: &mut Vec<u8>, gen_name: &GeneratedName) {
         name,
         declared,
         rpcs,
+        role,
+        returns,
+        impl_arg,
     } = gen_name;
     write_str(buf, language);
     write_opt_string(buf, module.as_deref());
@@ -2119,6 +2639,18 @@ fn encode_generated_name(buf: &mut Vec<u8>, gen_name: &GeneratedName) {
         write_str(out, &pair.0);
         write_str(out, &pair.1);
     });
+    buf.push(encode_generated_role(*role));
+    write_vec(buf, returns, |out, pair| {
+        write_str(out, &pair.0);
+        write_str(out, &pair.1);
+    });
+    match impl_arg {
+        None => buf.push(0_u8),
+        Some(arg) => {
+            buf.push(1_u8);
+            write_var_u32(buf, *arg);
+        }
+    }
 }
 
 /// Decodes a [`GeneratedName`].
@@ -2132,12 +2664,26 @@ fn decode_generated_name(reader: &mut Reader<'_>) -> Option<GeneratedName> {
         let rpc = inp.read_string()?;
         Some((method, rpc))
     })?;
+    let role = decode_generated_role(reader.read_u8()?)?;
+    let returns = read_vec(reader, |inp| {
+        let member = inp.read_string()?;
+        let shape = inp.read_string()?;
+        Some((member, shape))
+    })?;
+    let impl_arg = match reader.read_u8()? {
+        0_u8 => None,
+        1_u8 => Some(reader.read_var_u32()?),
+        _other => return None,
+    };
     Some(GeneratedName {
         language,
         module,
         name,
         declared,
         rpcs,
+        role,
+        returns,
+        impl_arg,
     })
 }
 
@@ -2192,28 +2738,36 @@ fn encode_mod_decl(buf: &mut Vec<u8>, decl: &ModDecl) {
         inline,
         macro_use,
         span,
+        include_proto,
+        cfg_test,
     } = decl;
     write_str(buf, name);
-    let flags = u8::from(*inline) | (u8::from(*macro_use) << 1_u32);
+    let flags =
+        u8::from(*inline) | (u8::from(*macro_use) << 1_u32) | (u8::from(*cfg_test) << 2_u32);
     buf.push(flags);
     encode_span(buf, *span);
+    write_opt_string(buf, include_proto.as_deref());
 }
 
 /// Decodes a [`ModDecl`].
 fn decode_mod_decl(reader: &mut Reader<'_>) -> Option<ModDecl> {
     let name = reader.read_string()?;
     let flags = reader.read_u8()?;
-    if (flags & !0x03_u8) != 0_u8 {
+    if (flags & !0x07_u8) != 0_u8 {
         return None;
     }
     let inline = (flags & 0x01_u8) != 0_u8;
     let macro_use = (flags & 0x02_u8) != 0_u8;
+    let cfg_test = (flags & 0x04_u8) != 0_u8;
     let span = decode_span(reader)?;
+    let include_proto = read_opt_string(reader)?;
     Some(ModDecl {
         name,
         inline,
         macro_use,
         span,
+        include_proto,
+        cfg_test,
     })
 }
 
@@ -2293,6 +2847,7 @@ fn encode_opt_possible_reason(buf: &mut Vec<u8>, reason: Option<PossibleReason>)
         Some(PossibleReason::DecoratorWrapped) => 7_u8,
         Some(PossibleReason::ExternalShadowing) => 8_u8,
         Some(PossibleReason::UnionMember) => 9_u8,
+        Some(PossibleReason::ExternalPassthrough) => 10_u8,
     };
     buf.push(tag);
 }
@@ -2314,6 +2869,7 @@ fn decode_opt_possible_reason(reader: &mut Reader<'_>) -> Option<Option<Possible
         7_u8 => Some(Some(PossibleReason::DecoratorWrapped)),
         8_u8 => Some(Some(PossibleReason::ExternalShadowing)),
         9_u8 => Some(Some(PossibleReason::UnionMember)),
+        10_u8 => Some(Some(PossibleReason::ExternalPassthrough)),
         _other => None,
     }
 }
@@ -2640,6 +3196,30 @@ fn read_vec_string(reader: &mut Reader<'_>) -> Option<Vec<String>> {
     read_vec(reader, Reader::read_string)
 }
 
+/// Appends an optional `Vec<String>`.
+fn write_opt_vec_string(buf: &mut Vec<u8>, items: Option<&[String]>) {
+    match items {
+        None => buf.push(0_u8),
+        Some(list) => {
+            buf.push(1_u8);
+            write_vec_string(buf, list);
+        }
+    }
+}
+
+/// Reads an optional `Vec<String>`.
+#[expect(
+    clippy::option_option,
+    reason = "outer Option signals decode failure, inner Option is decoded optional field"
+)]
+fn read_opt_vec_string(reader: &mut Reader<'_>) -> Option<Option<Vec<String>>> {
+    match reader.read_u8()? {
+        0_u8 => Some(None),
+        1_u8 => Some(Some(read_vec_string(reader)?)),
+        _other => None,
+    }
+}
+
 /// Appends a `Vec<Option<String>>`.
 fn write_vec_opt_string(buf: &mut Vec<u8>, items: &[Option<String>]) {
     write_vec(buf, items, |out, item| {
@@ -2691,36 +3271,22 @@ pub(crate) fn decode_binding_source_bytes(bytes: &[u8]) -> Option<BindingSource>
 }
 
 /// Schema version for the manifest, resolved-graph, and symbol-table cache files.
-const GRAPH_CACHE_VERSION: u32 = 6_u32;
-
-/// Magic header for `manifest.uhdc`.
-const MANIFEST_MAGIC: [u8; 4] = *b"UHDM";
-
-/// Magic header for `scc_core.uhdg`.
-const SCC_CORE_MAGIC: [u8; 4] = *b"UHSC";
-
-/// Magic header for `types_dag.uhdg`.
-const TYPES_DAG_MAGIC: [u8; 4] = *b"UHTD";
+const GRAPH_CACHE_VERSION: u32 = 19_u32;
 
 /// Maximum number of changed files eligible for incremental body-only resolution before falling
 /// back to a full rebuild from the Phase-2 parse cache.
 pub(crate) const MAX_INCREMENTAL_FILES: usize = 256_usize;
 
-/// Safety window (seconds) for coarse filesystem mtimes on non-git change detection.
+/// Width (seconds) of the window before the cache's observation time inside which a file's
+/// timestamps cannot vouch for its content: covers coarse (1-2 s) filesystem timestamps.
 const RACY_MTIME_WINDOW_SECS: u64 = 2_u64;
 
-/// Directory names skipped during fast change-detection walks (matches `discover::files`).
-const CHANGE_IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    ".zig-cache",
-    "node_modules",
-    "target",
-    "vendor",
-    "zig-out",
-    "zig-pkg",
-];
+/// Environment variable that turns on the stderr note for every refused cache file.
+const CACHE_DEBUG_ENV: &str = "UHDIFF_CACHE_DEBUG";
+
+/// Digest recorded for a file whose content could not be read. Change detection never accepts
+/// it as "unchanged", whatever the file holds later.
+const UNREADABLE_DIGEST: [u8; 32] = [0_u8; 32];
 
 /// Cached metadata for a single indexed source file in `manifest.uhdc`.
 #[derive(Debug, Clone)]
@@ -2731,27 +3297,24 @@ pub(crate) struct ManifestFile {
     pub language_id: String,
     /// Whether the file is classified as a test file.
     pub is_test: bool,
-    /// File byte size when cached.
-    pub size: u64,
-    /// Modification time seconds since Unix epoch (signed for pre-1970 safety).
-    pub mtime_secs: i64,
-    /// Modification time sub-second nanoseconds.
-    pub mtime_nanos: u32,
+    /// Stat identity when the content was last read or verified.
+    pub stat: FileStat,
     /// 256-bit BLAKE3 content digest of the source file.
     pub blake3: [u8; 32],
     /// 64-bit fingerprint of the file's non-body / exported surface.
     pub export_hash: u64,
-    /// 64-bit fingerprint of type & field declaration spans (for `companion_types_dag`).
-    pub type_span_hash: u64,
 }
 
-/// Top-level workspace manifest persisted at `<repo_dir>/manifest.uhdc`.
+/// Top-level workspace manifest persisted at `<repo_dir>/manifest.uhdc`: the description of
+/// the workspace state every other cache file is keyed against (see [`StateKeys`]).
 #[derive(Debug, Clone)]
 pub(crate) struct CacheManifest {
     /// Whether tests were included when this cache was built.
     pub include_tests: bool,
-    /// Unix timestamp (seconds) when the cache was written (for racy-mtime guard).
-    pub written_unix_secs: u64,
+    /// Unix timestamp (seconds) taken BEFORE the run that recorded the stat identities started
+    /// reading the tree: a file whose timestamps are not older than this may have changed after
+    /// it was read without showing it (see [`FileStat::is_racy`]).
+    pub observed_unix_secs: u64,
     /// `git rev-parse HEAD` commit SHA if the workspace is a git repository.
     pub git_head: Option<String>,
     /// Tracked paths that were dirty relative to `git_head` when this cache was saved.
@@ -2759,27 +3322,43 @@ pub(crate) struct CacheManifest {
     pub git_dirty_paths: Vec<String>,
     /// Parsed workspace manifest metadata (`go.mod`, `Cargo.toml`, `MODULE.bazel`).
     pub meta: WorkspaceMeta,
-    /// Sorted `(rel_path, blake3)` of every manifest file discovered under the workspace.
+    /// Sorted `(rel_path, blake3)` of every workspace manifest the walk reads: each `go.mod`,
+    /// `go.work` and `Cargo.toml`, and the root `MODULE.bazel`.
     pub manifest_files: Vec<(String, [u8; 32])>,
-    /// Sorted relative paths of discovered source files skipped during extraction (oversized,
-    /// non-UTF-8, binary/ANSI, or parse failure).
-    pub skipped_files: Vec<String>,
+    /// Discovered source files left out of the graph, sorted by path.
+    pub skipped_files: Vec<SkippedFile>,
     /// Indexed source files in exact sorted `rel_path` (`FileId`) order.
     pub files: Vec<ManifestFile>,
+}
+
+impl CacheManifest {
+    /// The skipped files as the report lists them ([`WorkspaceMeta::skipped_files`]).
+    pub(crate) fn skipped_sources(&self) -> Vec<SkippedSource> {
+        skipped_sources(&self.skipped_files)
+    }
+}
+
+/// `skipped` as the report lists it: sorted by path, with the reason in words.
+pub(crate) fn skipped_sources(skipped: &[SkippedFile]) -> Vec<SkippedSource> {
+    let mut out: Vec<SkippedSource> = skipped
+        .iter()
+        .map(|file| SkippedSource {
+            rel_path: file.rel_path.clone(),
+            reason: file.reason.as_str(),
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// A single modified source file whose raw bytes were read and verified to differ from cache.
 pub(crate) struct ChangedFileInput {
     /// Existing `FileId` index in `CacheManifest::files`.
     pub file_idx: usize,
-    /// Raw UTF-8 source bytes.
+    /// Raw source bytes.
     pub bytes: Vec<u8>,
-    /// Updated file size.
-    pub size: u64,
-    /// Updated modification time seconds.
-    pub mtime_secs: i64,
-    /// Updated modification time nanoseconds.
-    pub mtime_nanos: u32,
+    /// Stat identity, taken before the bytes were read.
+    pub stat: FileStat,
     /// Fresh 256-bit BLAKE3 content digest.
     pub blake3: [u8; 32],
 }
@@ -2788,7 +3367,9 @@ pub(crate) struct ChangedFileInput {
 pub(crate) enum ChangeDetection {
     /// Exact same file set and manifests, with `changed` modified source files (may be empty!).
     SameTopology {
-        /// Loaded manifest (to be updated and re-saved if `changed` is non-empty).
+        /// Loaded manifest (to be updated and re-saved if `changed` is non-empty). Its stat
+        /// identities and observation time are already refreshed for every file this run
+        /// re-verified by content.
         manifest: Box<CacheManifest>,
         /// Genuinely modified files whose BLAKE3 content hash changed.
         changed: Vec<ChangedFileInput>,
@@ -2802,26 +3383,6 @@ fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0_u64, |dur| dur.as_secs())
-}
-
-/// Extracts `(size, mtime_secs, mtime_nanos)` from filesystem metadata.
-fn file_stat_stamp(path: &Path) -> Option<(u64, i64, u32)> {
-    let meta = fs::metadata(path).ok()?;
-    let size = meta.len();
-    let (secs, nanos) = meta.modified().map_or((0_i64, 0_u32), |time| {
-        match time.duration_since(UNIX_EPOCH) {
-            Ok(dur) => (
-                i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-                dur.subsec_nanos(),
-            ),
-            Err(err) => {
-                let dur = err.duration();
-                let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
-                (secs.saturating_neg(), dur.subsec_nanos())
-            }
-        }
-    });
-    Some((size, secs, nanos))
 }
 
 /// Queries `git -C <root> rev-parse HEAD`, returning `None` if not a git repo or HEAD is unborn.
@@ -2885,15 +3446,94 @@ fn query_git_dirty_tracked(root: &Path) -> Option<FxHashSet<String>> {
     Some(dirty)
 }
 
-/// Returns `true` if `name` is an ignored directory during workspace traversal.
-///
-/// A `"target"` directory nested under a `src/` source tree (e.g. Rust `src/target/` for
-/// `mod target;`) is a source module rather than a Cargo/Maven build output directory.
-fn is_change_ignored_dir(name: &str, parent_rel_dir: &str) -> bool {
-    if name == "target" && parent_rel_dir.split('/').any(|seg| seg == "src") {
-        return false;
+/// Queries `git -C <root> ls-files -z -v` and returns every path git can vouch for: tracked by
+/// the repository at `root` (slash-normalized, relative to `root`, which must be the worktree
+/// top level) with an ordinary index entry. A submodule appears as its own path only, so files
+/// inside it are not in the set; an entry flagged assume-unchanged or skip-worktree is left out
+/// too, because `git status` reports it clean whatever the file holds.
+fn query_git_tracked(root: &Path) -> Option<FxHashSet<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "-v"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    CHANGE_IGNORED_DIRS.contains(&name) || name.starts_with("bazel-")
+    let mut tracked = FxHashSet::default();
+    for entry in out.stdout.split(|&byte| byte == 0_u8) {
+        // `-v` prefixes each path with a status letter and a space; `H` is a plain cached entry.
+        let Some(path_bytes) = entry.strip_prefix(b"H ") else {
+            continue;
+        };
+        if let Ok(path_str) = str::from_utf8(path_bytes) {
+            let _: bool = tracked.insert(path_str.to_owned());
+        }
+    }
+    Some(tracked)
+}
+
+/// Whether a skipped file still is what it was when it was skipped: same stat identity, outside
+/// the racy window. Otherwise it may be indexable now and the cache must rebuild.
+fn skipped_file_unchanged(root: &Path, skipped: &SkippedFile, observed_secs: u64) -> bool {
+    FileStat::at(&root.join(&skipped.rel_path))
+        .is_some_and(|stat| stat == skipped.stat && !stat.is_racy(observed_secs))
+}
+
+/// Outcome of re-checking one cached file against the disk.
+enum EntryCheck {
+    /// Stat identity unchanged and trustworthy: the content was not read.
+    Same,
+    /// Content read and equal to the recorded digest: record this fresh stat identity so the
+    /// next run can trust it without reading.
+    Verified(FileStat),
+    /// Content changed: re-extract it.
+    Changed(ChangedFileInput),
+    /// The file is gone, unreadable or no longer parseable text: rebuild from scratch.
+    Rebuild,
+}
+
+/// Re-checks manifest entry `file_idx` at `abs`: unchanged when its stat identity matches and
+/// is outside the racy window (unless `verify_hash`), otherwise by BLAKE3 content hash. The
+/// stat is always taken before the content is read, so a write racing with this check leaves a
+/// timestamp at or after `now_secs` and is caught next time.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-file check shared by the git fast path and the stat walk"
+)]
+fn check_manifest_entry(
+    entry: &ManifestFile,
+    file_idx: usize,
+    abs: &Path,
+    observed_secs: u64,
+    verify_hash: bool,
+    max_code_file_bytes: u64,
+    is_binary_or_ansi: fn(&str) -> bool,
+    read_buf: &mut Vec<u8>,
+) -> EntryCheck {
+    let Some(stat) = FileStat::at(abs) else {
+        return EntryCheck::Rebuild;
+    };
+    if !verify_hash && stat == entry.stat && !stat.is_racy(observed_secs) {
+        return EntryCheck::Same;
+    }
+    let Some(raw) = read_file_into(abs, max_code_file_bytes, read_buf) else {
+        return EntryCheck::Rebuild;
+    };
+    let digest = blake3_hash(raw);
+    if digest == entry.blake3 {
+        return EntryCheck::Verified(stat);
+    }
+    if is_binary_or_ansi(&decode_source(raw)) {
+        return EntryCheck::Rebuild;
+    }
+    EntryCheck::Changed(ChangedFileInput {
+        file_idx,
+        bytes: raw.to_vec(),
+        stat,
+        blake3: digest,
+    })
 }
 
 /// Shared state for parallel directory walk during fast change detection.
@@ -2927,8 +3567,8 @@ fn walk_check_topology_no_stat(
     manifest: &CacheManifest,
     manifest_index: &FxHashMap<&str, usize>,
     skipped_set: &FxHashSet<&str>,
-) -> io::Result<(bool, Vec<String>)> {
-    let seen: Vec<AtomicBool> = iter::repeat_with(|| AtomicBool::new(false))
+) -> io::Result<(bool, Vec<String>, Vec<usize>)> {
+    let seen: Vec<AtomicU8> = iter::repeat_with(|| AtomicU8::new(WALK_UNSEEN))
         .take(manifest.files.len())
         .collect();
     let mut initial_dirs: Vec<(PathBuf, String)> = Vec::new();
@@ -3058,11 +3698,27 @@ fn walk_check_topology_no_stat(
         }
     }
 
-    let all_seen = seen.iter().all(|flag| flag.load(Ordering::Relaxed));
+    let mut all_seen = true;
+    let mut symlinks = Vec::new();
+    for (idx, flag) in seen.iter().enumerate() {
+        match flag.load(Ordering::Relaxed) {
+            WALK_UNSEEN => all_seen = false,
+            WALK_SEEN_SYMLINK => symlinks.push(idx),
+            _ => {}
+        }
+    }
     let topology_same = !has_added && all_seen;
     manifests.sort_unstable();
-    Ok((topology_same, manifests))
+    Ok((topology_same, manifests, symlinks))
 }
+
+/// [`scan_dir_no_stat`] mark: the manifest entry was not found on disk.
+const WALK_UNSEEN: u8 = 0_u8;
+/// [`scan_dir_no_stat`] mark: the manifest entry is a regular file on disk.
+const WALK_SEEN_FILE: u8 = 1_u8;
+/// [`scan_dir_no_stat`] mark: the manifest entry is a symlink to a file. Git tracks the link
+/// text, not the content uh reads through it, so git never vouches for such an entry.
+const WALK_SEEN_SYMLINK: u8 = 2_u8;
 
 /// Scans one directory without `stat(2)` on regular files and with zero per-file `String`
 /// allocations, checking discovered paths against `manifest_index`.
@@ -3079,7 +3735,7 @@ fn scan_dir_no_stat(
     manifest: &CacheManifest,
     manifest_index: &FxHashMap<&str, usize>,
     skipped_set: &FxHashSet<&str>,
-    seen: &[AtomicBool],
+    seen: &[AtomicU8],
     rel_buf: &mut String,
     out: &mut FastWalkBatch,
     subdirs: &mut Vec<(PathBuf, String)>,
@@ -3098,7 +3754,8 @@ fn scan_dir_no_stat(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if file_type.is_symlink() {
+        let is_symlink = file_type.is_symlink();
+        if is_symlink {
             let path = entry.path();
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
@@ -3107,7 +3764,7 @@ fn scan_dir_no_stat(
                 continue;
             }
         } else if file_type.is_dir() {
-            if !is_change_ignored_dir(&name_str, rel_buf.get(..base_len).unwrap_or("")) {
+            if !discover::is_skipped_dir(&entry.path(), &name_str) {
                 rel_buf.truncate(base_len);
                 rel_buf.push_str(&name_str);
                 rel_buf.push('/');
@@ -3118,14 +3775,15 @@ fn scan_dir_no_stat(
             // Regular file: no `stat(2)` needed.
         }
 
-        if (name_str == "MODULE.bazel" && is_root)
-            || name_str == "Cargo.toml"
-            || name_str == "go.mod"
-        {
+        let root_module = name_str == "MODULE.bazel" && is_root;
+        if root_module || discover::is_workspace_manifest_name(&name_str) {
             rel_buf.truncate(base_len);
             rel_buf.push_str(&name_str);
             out.manifests.push(rel_buf.clone());
-            continue;
+            // The root `MODULE.bazel` is also a Starlark source file.
+            if !root_module {
+                continue;
+            }
         }
 
         rel_buf.truncate(base_len);
@@ -3145,7 +3803,12 @@ fn scan_dir_no_stat(
             && entry_meta.is_test == is_test
         {
             if let Some(flag) = seen.get(idx) {
-                flag.store(true, Ordering::Relaxed);
+                let mark = if is_symlink {
+                    WALK_SEEN_SYMLINK
+                } else {
+                    WALK_SEEN_FILE
+                };
+                flag.store(mark, Ordering::Relaxed);
             }
         } else if !skipped_set.contains(rel_buf.as_str()) {
             out.has_added = true;
@@ -3156,13 +3819,13 @@ fn scan_dir_no_stat(
     Ok(())
 }
 
-/// Checks whether the workspace's manifest files (`MODULE.bazel`, `Cargo.toml`, `go.mod`) match
-/// the cached manifest list and content hashes.
+/// Checks whether the workspace's manifest files (root `MODULE.bazel`, every `Cargo.toml`,
+/// `go.mod` and `go.work`) are the cached list with the cached content: always by content
+/// hash (they are few and small, and a wrong answer changes every import resolution).
 fn manifests_unchanged(
     root: &Path,
     cached_manifests: &[(String, [u8; 32])],
     discovered_manifests: &[String],
-    git_dirty: Option<&FxHashSet<String>>,
     max_code_file_bytes: u64,
 ) -> bool {
     if cached_manifests.len() != discovered_manifests.len() {
@@ -3171,13 +3834,8 @@ fn manifests_unchanged(
     let mut read_buf = Vec::new();
     for ((cached_path, cached_hash), disc_path) in cached_manifests.iter().zip(discovered_manifests)
     {
-        if cached_path != disc_path {
+        if cached_path != disc_path || *cached_hash == UNREADABLE_DIGEST {
             return false;
-        }
-        if let Some(dirty) = git_dirty
-            && !dirty.contains(disc_path.as_str())
-        {
-            continue;
         }
         let abs = root.join(disc_path);
         let Some(raw) = read_file_into(&abs, max_code_file_bytes, &mut read_buf) else {
@@ -3190,11 +3848,75 @@ fn manifests_unchanged(
     true
 }
 
+/// Applies the outcome of a change-detection pass that found the cached file set intact:
+/// records the stat identities of the files re-verified by content (`verified`), moves the
+/// manifest's observation time to `observed_secs` (the start of this pass), and, when that
+/// changed what the manifest says and no file changed, saves it so the next run can trust
+/// those files by stat again. The keys of the cached artefacts are unaffected: they are
+/// digests of content.
+///
+/// Moving the observation time forward is sound only because every file whose recorded stat
+/// identity was racy under the old observation time is re-verified by both detection paths.
+///
+/// `git_view` is git's `(HEAD, dirty tracked paths)` as queried by this pass before it looked
+/// at any file; when present it replaces the manifest's.
+fn finish_same_topology(
+    repo_dir: &Path,
+    mut manifest: CacheManifest,
+    changed: Vec<ChangedFileInput>,
+    verified: Vec<(usize, FileStat)>,
+    git_view: Option<(String, Vec<String>)>,
+    observed_secs: u64,
+) -> ChangeDetection {
+    let mut refreshed = false;
+    if let Some((head, dirty)) = git_view {
+        refreshed = manifest.git_head.as_deref() != Some(head.as_str())
+            || manifest.git_dirty_paths != dirty;
+        manifest.git_head = Some(head);
+        manifest.git_dirty_paths = dirty;
+    }
+    let old_observed = manifest.observed_unix_secs;
+    for (file_idx, stat) in verified {
+        if let Some(entry) = manifest.files.get_mut(file_idx) {
+            refreshed |= entry.stat != stat || entry.stat.is_racy(old_observed);
+            entry.stat = stat;
+        }
+    }
+    manifest.observed_unix_secs = observed_secs;
+    // The git fast path trusts a clean tracked file to hold what the cache recorded for it at
+    // `git_head`. A file whose recorded content is about to be replaced by this run's version
+    // no longer has that guarantee (HEAD may have moved, or the file may be committed later),
+    // so it is always re-checked by content from now on.
+    if manifest.git_head.is_some() && !changed.is_empty() {
+        for item in &changed {
+            if let Some(entry) = manifest.files.get(item.file_idx) {
+                manifest.git_dirty_paths.push(entry.rel_path.clone());
+            }
+        }
+        manifest.git_dirty_paths.sort_unstable();
+        manifest.git_dirty_paths.dedup();
+    }
+    if refreshed && changed.is_empty() {
+        save_manifest(repo_dir, &manifest);
+    }
+    ChangeDetection::SameTopology {
+        manifest: Box::new(manifest),
+        changed,
+    }
+}
+
 /// Detects changes in `root` relative to the cached `manifest.uhdc`.
 ///
 /// Uses a parallel git fast path (`git status -uno -z` overlapped with a zero-stat parallel
-/// directory walk) when `HEAD` matches, falling back to a parallel `(size, mtime)` + racy-mtime
-/// BLAKE3 walk for non-git directories or when `HEAD` changed.
+/// directory walk) when `HEAD` matches, falling back to a parallel stat-identity + racy-window
+/// BLAKE3 walk for non-git directories or when `HEAD` changed. `observed_secs` is the caller's
+/// clock reading from before this call (and before any file of this run was read).
+///
+/// Git vouches only for a tracked regular file it reports clean. Everything else is checked
+/// by stat identity or content: untracked and ignored files, files inside submodules, entries
+/// git was told to assume unchanged, symlinks (git tracks the link text, uh reads the target),
+/// files that were dirty when the cache was written, and files whose recorded timestamps are
+/// too close to the time they were read to prove anything.
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates git fast-path and non-git fallback change detection"
@@ -3206,6 +3928,7 @@ pub(crate) fn detect_changes(
     max_code_file_bytes: u64,
     is_binary_or_ansi: fn(&str) -> bool,
     config: &ParseCacheConfig,
+    observed_secs: u64,
 ) -> io::Result<ChangeDetection> {
     if !root.is_dir() {
         return Err(io::Error::new(
@@ -3213,16 +3936,22 @@ pub(crate) fn detect_changes(
             format!("not a directory: '{}'", root.display()),
         ));
     }
+    // `UHDIFF_CACHE_DEBUG=1`: say on stderr which cache file was refused and why (damaged,
+    // truncated, or built from another state) whenever one is.
+    if env::var_os(CACHE_DEBUG_ENV).is_some_and(|value| !value.is_empty() && value != "0") {
+        uhdiff_mmap::trace_seal_rejections(true);
+    }
     let repo_dir = repo_cache_dir(&config.dir, root);
-    let Some(mut manifest) = load_manifest(&repo_dir) else {
+    let Some(manifest) = load_manifest(&repo_dir) else {
         return Ok(ChangeDetection::FullRebuildNeeded);
     };
     if manifest.include_tests != include_tests {
         return Ok(ChangeDetection::FullRebuildNeeded);
     }
 
+    // `--cache-verify-hash` trusts nothing: not git's index stat data, not a stat identity.
     let current_head = query_git_head(root);
-    if current_head.is_some() && current_head == manifest.git_head {
+    if !config.verify_content_hash && current_head.is_some() && current_head == manifest.git_head {
         let mut manifest_index: FxHashMap<&str, usize> =
             FxHashMap::with_capacity_and_hasher(manifest.files.len(), FxBuildHasher::default());
         for (idx, file) in manifest.files.iter().enumerate() {
@@ -3230,16 +3959,21 @@ pub(crate) fn detect_changes(
         }
         let mut skipped_set: FxHashSet<&str> = FxHashSet::default();
         for skipped in &manifest.skipped_files {
-            let _: bool = skipped_set.insert(skipped.as_str());
+            let _: bool = skipped_set.insert(skipped.rel_path.as_str());
         }
 
-        // Git fast path: run `git status -uno -z` in parallel with zero-stat topology walk.
+        // Git fast path: run `git status -uno -z` and `git ls-files -z` in parallel with the
+        // zero-stat topology walk.
         let (git_dirty_opt, walk_res) = thread::scope(|scope| {
-            let h_git = scope.spawn(|| query_git_dirty_tracked(root));
+            let h_git = scope.spawn(|| {
+                let dirty = query_git_dirty_tracked(root)?;
+                let tracked = query_git_tracked(root)?;
+                Some((dirty, tracked))
+            });
             let walk = walk_check_topology_no_stat(
                 root,
                 registry,
-                include_tests,
+                WALK_TEST_FILES,
                 &manifest,
                 &manifest_index,
                 &skipped_set,
@@ -3250,102 +3984,135 @@ pub(crate) fn detect_changes(
             (dirty, walk)
         });
 
-        if let Some(git_dirty) = git_dirty_opt {
-            let (topology_same, disc_manifests) = walk_res?;
-            // If any previously skipped file was modified in git, trigger full rebuild in case it
-            // is now parseable/UTF-8/under size limit.
-            let skipped_touched = git_dirty
+        if let Some((git_dirty, git_tracked)) = git_dirty_opt {
+            let (topology_same, disc_manifests, symlink_entries) = walk_res?;
+            let recorded_secs = manifest.observed_unix_secs;
+            // A skipped file that is no longer exactly what it was when it was skipped may be
+            // indexable now. Skipped files are few, so each is checked by stat identity
+            // whatever git says about it.
+            let skipped_touched = manifest
+                .skipped_files
                 .iter()
-                .any(|path| skipped_set.contains(path.as_str()));
+                .any(|skipped| !skipped_file_unchanged(root, skipped, recorded_secs));
             if !topology_same
                 || skipped_touched
                 || !manifests_unchanged(
                     root,
                     &manifest.manifest_files,
                     &disc_manifests,
-                    Some(&git_dirty),
                     max_code_file_bytes,
                 )
             {
                 return Ok(ChangeDetection::FullRebuildNeeded);
             }
 
-            // Collect candidate dirty source files: union of currently dirty tracked files and
-            // files that were dirty when the cache was written (so reverts to HEAD are caught!).
-            let mut candidate_indices: Vec<usize> = Vec::new();
+            // Candidate source files: everything git does not vouch for (see the function
+            // documentation). `hash_always` marks those whose stat identity proves nothing
+            // either: a tracked file git reports dirty now, or reported dirty when the cache
+            // was written (so a revert to HEAD is caught).
+            let mut candidates: Vec<(usize, bool)> = Vec::new();
             for dirty_path in git_dirty
                 .iter()
                 .map(String::as_str)
                 .chain(manifest.git_dirty_paths.iter().map(String::as_str))
             {
                 if let Some(&idx) = manifest_index.get(dirty_path) {
-                    candidate_indices.push(idx);
+                    candidates.push((idx, true));
                 }
             }
-            candidate_indices.sort_unstable();
-            candidate_indices.dedup();
+            for (idx, file) in manifest.files.iter().enumerate() {
+                if !git_tracked.contains(file.rel_path.as_str()) || file.stat.is_racy(recorded_secs)
+                {
+                    candidates.push((idx, false));
+                }
+            }
+            candidates.extend(symlink_entries.into_iter().map(|idx| (idx, false)));
+            // Sorted with `hash_always == true` last, so the dedup below keeps it.
+            candidates.sort_unstable();
+            candidates.reverse();
+            candidates.dedup_by_key(|item| item.0);
+            candidates.reverse();
             drop(skipped_set);
             drop(manifest_index);
 
             let mut updated_git_dirty: Vec<String> = git_dirty.into_iter().collect();
             updated_git_dirty.sort_unstable();
-            manifest.git_dirty_paths = updated_git_dirty;
 
             let mut changed = Vec::new();
+            let mut verified = Vec::new();
             let mut read_buf = vec![0_u8; READ_BUF_INITIAL_BYTES];
-            for file_idx in candidate_indices {
+            for (file_idx, hash_always) in candidates {
                 let Some(entry) = manifest.files.get(file_idx) else {
                     return Ok(ChangeDetection::FullRebuildNeeded);
                 };
-                let abs = root.join(&entry.rel_path);
-                let Some((size, mtime_secs, mtime_nanos)) = file_stat_stamp(&abs) else {
-                    return Ok(ChangeDetection::FullRebuildNeeded);
-                };
-                let Some(raw) = read_file_into(&abs, max_code_file_bytes, &mut read_buf) else {
-                    return Ok(ChangeDetection::FullRebuildNeeded);
-                };
-                let digest = blake3_hash(raw);
-                if digest == entry.blake3 {
-                    continue;
-                }
-                let Ok(source) = str::from_utf8(raw) else {
-                    return Ok(ChangeDetection::FullRebuildNeeded);
-                };
-                if is_binary_or_ansi(source) {
-                    return Ok(ChangeDetection::FullRebuildNeeded);
-                }
-                changed.push(ChangedFileInput {
+                match check_manifest_entry(
+                    entry,
                     file_idx,
-                    bytes: raw.to_vec(),
-                    size,
-                    mtime_secs,
-                    mtime_nanos,
-                    blake3: digest,
-                });
+                    &root.join(&entry.rel_path),
+                    recorded_secs,
+                    hash_always,
+                    max_code_file_bytes,
+                    is_binary_or_ansi,
+                    &mut read_buf,
+                ) {
+                    EntryCheck::Same => {}
+                    EntryCheck::Verified(stat) => verified.push((file_idx, stat)),
+                    EntryCheck::Changed(input) => changed.push(input),
+                    EntryCheck::Rebuild => return Ok(ChangeDetection::FullRebuildNeeded),
+                }
             }
-            return Ok(ChangeDetection::SameTopology {
-                manifest: Box::new(manifest),
+            return Ok(finish_same_topology(
+                &repo_dir,
+                manifest,
                 changed,
-            });
+                verified,
+                current_head.map(|head| (head, updated_git_dirty)),
+                observed_secs,
+            ));
         }
     }
 
-    // Non-git or HEAD-changed fallback: parallel stat walk + racy-mtime BLAKE3 verification.
+    // Non-git or HEAD-changed fallback: parallel stat walk + racy-window BLAKE3 verification.
+    // In a git worktree whose HEAD moved, git's view (taken BEFORE the walk looks at any file)
+    // is adopted once the walk has confirmed every file, so later runs can use the fast path
+    // again. That is sound because a file written after git looked at it carries a timestamp
+    // inside this run's racy window, and such a file is never left to git's verdict.
+    let git_view = if config.verify_content_hash {
+        None
+    } else {
+        current_head.and_then(|head| {
+            let mut dirty: Vec<String> = query_git_dirty_tracked(root)?.into_iter().collect();
+            dirty.sort_unstable();
+            Some((head, dirty))
+        })
+    };
     detect_changes_stat_walk(
         root,
         registry,
-        include_tests,
+        WALK_TEST_FILES,
         max_code_file_bytes,
         is_binary_or_ansi,
         manifest,
+        config.verify_content_hash,
+        &repo_dir,
+        git_view,
+        observed_secs,
     )
 }
+
+/// What one worker of [`detect_changes_stat_walk`] found: the files whose content changed,
+/// and the files whose content is the same under a new stat identity (by manifest index).
+type StatWalkOutcome = (Vec<ChangedFileInput>, Vec<(usize, FileStat)>);
 
 /// Non-git / HEAD-changed change detection using parallel `(size, mtime)` comparison with
 /// BLAKE3 verification on any mismatch or within the 2-second racy-mtime window.
 #[expect(
     clippy::too_many_lines,
     reason = "parallel stat + racy-mtime BLAKE3 verification across all workspace files"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inputs of one change-detection pass, passed once by its only caller"
 )]
 fn detect_changes_stat_walk(
     root: &Path,
@@ -3354,9 +4121,35 @@ fn detect_changes_stat_walk(
     max_code_file_bytes: u64,
     is_binary_or_ansi: fn(&str) -> bool,
     manifest: CacheManifest,
+    verify_hash: bool,
+    repo_dir: &Path,
+    git_view: Option<(String, Vec<String>)>,
+    observed_secs: u64,
 ) -> io::Result<ChangeDetection> {
     let discovered = discover::files(root, registry, include_tests)?;
-    if discovered.meta != manifest.meta {
+    let manifests_same = manifest.manifest_files.len() == discovered.manifests.len()
+        && manifest
+            .manifest_files
+            .iter()
+            .zip(&discovered.manifests)
+            .all(|((path, digest), found)| {
+                *path == found.rel_path
+                    && *digest != UNREADABLE_DIGEST
+                    && found
+                        .bytes
+                        .as_deref()
+                        .is_some_and(|raw| blake3_hash(raw) == *digest)
+            });
+    if discovered.meta != manifest.meta || !manifests_same {
+        return Ok(ChangeDetection::FullRebuildNeeded);
+    }
+    // A skipped file that is no longer exactly what it was when it was skipped (too large,
+    // binary, unreadable, parse error) may be indexable now.
+    if manifest
+        .skipped_files
+        .iter()
+        .any(|skipped| !skipped_file_unchanged(root, skipped, manifest.observed_unix_secs))
+    {
         return Ok(ChangeDetection::FullRebuildNeeded);
     }
 
@@ -3367,14 +4160,17 @@ fn detect_changes_stat_walk(
     }
     let mut skipped_set: FxHashSet<&str> = FxHashSet::default();
     for skipped in &manifest.skipped_files {
-        let _: bool = skipped_set.insert(skipped.as_str());
+        let _: bool = skipped_set.insert(skipped.rel_path.as_str());
     }
 
-    // Verify exact file-set topology (ignoring previously skipped files).
+    // Verify exact file-set topology: every discovered file is an indexed or a skipped one,
+    // and every indexed and skipped one was discovered.
     let mut seen = vec![false; manifest.files.len()];
+    let mut skipped_seen = 0_usize;
     let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
     for file in &discovered.files {
-        if file.size > max_code_file_bytes || skipped_set.contains(file.rel_path.as_str()) {
+        if skipped_set.contains(file.rel_path.as_str()) {
+            skipped_seen = skipped_seen.saturating_add(1_usize);
             continue;
         }
         let Some(&idx) = manifest_index.get(file.rel_path.as_str()) else {
@@ -3391,24 +4187,27 @@ fn detect_changes_stat_walk(
         }
         candidates.push((idx, file.abs_path.clone()));
     }
-    if !seen.iter().all(|&flag| flag) {
+    if !seen.iter().all(|&flag| flag) || skipped_seen != manifest.skipped_files.len() {
         return Ok(ChangeDetection::FullRebuildNeeded);
     }
+    drop(skipped_set);
+    drop(manifest_index);
 
-    let written_secs = manifest.written_unix_secs;
+    let recorded_secs = manifest.observed_unix_secs;
     let next = AtomicUsize::new(0_usize);
     let workers = thread::available_parallelism()
         .map_or(1_usize, NonZeroUsize::get)
         .min(candidates.len().max(1_usize));
     let invalid = AtomicBool::new(false);
 
-    let mut changed: Vec<ChangedFileInput> = thread::scope(|scope| {
+    let outcomes: Vec<StatWalkOutcome> = thread::scope(|scope| {
         let cand_ref = &candidates;
         let files_ref = &manifest.files;
         let invalid_ref = &invalid;
         let handles: Vec<_> = iter::repeat_with(|| {
             scope.spawn(|| {
                 let mut local = Vec::new();
+                let mut local_verified = Vec::new();
                 let mut read_buf = vec![0_u8; READ_BUF_INITIAL_BYTES];
                 loop {
                     let pos = next.fetch_add(1_usize, Ordering::Relaxed);
@@ -3419,53 +4218,33 @@ fn detect_changes_stat_walk(
                         invalid_ref.store(true, Ordering::Relaxed);
                         break;
                     };
-                    let Some((size, mtime_secs, mtime_nanos)) = file_stat_stamp(abs_path) else {
-                        invalid_ref.store(true, Ordering::Relaxed);
-                        break;
-                    };
-                    let mtime_u64 = u64::try_from(mtime_secs).unwrap_or(0_u64);
-                    let is_racy = mtime_u64.saturating_add(RACY_MTIME_WINDOW_SECS) >= written_secs;
-                    if !is_racy
-                        && size == entry.size
-                        && mtime_secs == entry.mtime_secs
-                        && mtime_nanos == entry.mtime_nanos
-                    {
-                        continue;
+                    match check_manifest_entry(
+                        entry,
+                        *file_idx,
+                        abs_path,
+                        recorded_secs,
+                        verify_hash,
+                        max_code_file_bytes,
+                        is_binary_or_ansi,
+                        &mut read_buf,
+                    ) {
+                        EntryCheck::Same => {}
+                        EntryCheck::Verified(stat) => local_verified.push((*file_idx, stat)),
+                        EntryCheck::Changed(input) => local.push(input),
+                        EntryCheck::Rebuild => {
+                            invalid_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
                     }
-                    let Some(raw) = read_file_into(abs_path, max_code_file_bytes, &mut read_buf)
-                    else {
-                        invalid_ref.store(true, Ordering::Relaxed);
-                        break;
-                    };
-                    let digest = blake3_hash(raw);
-                    if digest == entry.blake3 {
-                        continue;
-                    }
-                    let Ok(source) = str::from_utf8(raw) else {
-                        invalid_ref.store(true, Ordering::Relaxed);
-                        break;
-                    };
-                    if is_binary_or_ansi(source) {
-                        invalid_ref.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    local.push(ChangedFileInput {
-                        file_idx: *file_idx,
-                        bytes: raw.to_vec(),
-                        size,
-                        mtime_secs,
-                        mtime_nanos,
-                        blake3: digest,
-                    });
                 }
-                local
+                (local, local_verified)
             })
         })
         .take(workers)
         .collect();
         handles
             .into_iter()
-            .flat_map(|handle| {
+            .map(|handle| {
                 handle
                     .join()
                     .unwrap_or_else(|payload| panic::resume_unwind(payload))
@@ -3476,28 +4255,85 @@ fn detect_changes_stat_walk(
     if invalid.load(Ordering::Relaxed) {
         return Ok(ChangeDetection::FullRebuildNeeded);
     }
+    let mut changed = Vec::new();
+    let mut verified = Vec::new();
+    for (worker_changed, worker_verified) in outcomes {
+        changed.extend(worker_changed);
+        verified.extend(worker_verified);
+    }
     changed.sort_unstable_by_key(|item| item.file_idx);
-    Ok(ChangeDetection::SameTopology {
-        manifest: Box::new(manifest),
+    Ok(finish_same_topology(
+        repo_dir,
+        manifest,
         changed,
-    })
+        verified,
+        git_view,
+        observed_secs,
+    ))
 }
 
 // ---------------------------------------------------------------------------
 // Export-surface and type-span fingerprinting
 // ---------------------------------------------------------------------------
 
-/// Computes `(export_hash, type_span_hash)` for an [`ExtractedFile`].
+/// For each type of `hir`, the index of the innermost callable whose span strictly encloses the
+/// type's (a type local to a function is visible only inside it), or `u32::MAX` for a type no
+/// callable encloses.
+fn enclosing_callable_of_types(hir: &HirFile) -> Vec<u32> {
+    // Callables by start byte, each with the largest end byte seen so far: walking back from
+    // a type's position can stop as soon as no earlier callable reaches the type's end.
+    let mut by_start: Vec<(u32, u32, u32)> = hir
+        .callables
+        .iter()
+        .enumerate()
+        .map(|(idx, callable)| {
+            (
+                callable.span.start_byte,
+                callable.span.end_byte,
+                u32::try_from(idx).unwrap_or(u32::MAX),
+            )
+        })
+        .collect();
+    by_start.sort_unstable();
+    let mut reach = Vec::with_capacity(by_start.len());
+    let mut max_end = 0_u32;
+    for &(_, end, _) in &by_start {
+        max_end = max_end.max(end);
+        reach.push(max_end);
+    }
+    hir.types
+        .iter()
+        .map(|decl| {
+            let span = decl.span;
+            let upto = by_start.partition_point(|&(start, _, _)| start <= span.start_byte);
+            for pos in (0_usize..upto).rev() {
+                if reach.get(pos).is_none_or(|&end| end < span.end_byte) {
+                    break;
+                }
+                if let Some(&(start, end, idx)) = by_start.get(pos)
+                    && end >= span.end_byte
+                    && (start, end) != (span.start_byte, span.end_byte)
+                {
+                    return idx;
+                }
+            }
+            u32::MAX
+        })
+        .collect()
+}
+
+/// Computes the export-surface fingerprint of an [`ExtractedFile`].
 ///
-/// `export_hash` covers every non-body declaration, import, type, callable signature, global
-/// binding, trait impl, and file flag (excluding local bindings, call sites, and declaration
-/// spans). `type_span_hash` covers type & field line spans used by `companion_types_dag`.
+/// It covers every non-body declaration, import, type, callable signature, global binding,
+/// trait impl, and file flag, and which callable (if any) each type is local to; it excludes
+/// local bindings, call sites, and declaration spans. Two versions of a file with the same
+/// fingerprint differ only in ways that cannot change how any OTHER file resolves, nor any id.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "hashes every non-body field of ExtractedFile and HirFile for exact change detection"
 )]
-pub(crate) fn compute_file_fingerprints(file: &ExtractedFile) -> (u64, u64) {
+pub(crate) fn compute_export_hash(file: &ExtractedFile) -> u64 {
     let mut buf = Vec::with_capacity(512_usize);
     write_str(&mut buf, &file.rel_path);
     write_str(&mut buf, file.language_id);
@@ -3508,6 +4344,7 @@ pub(crate) fn compute_file_fingerprints(file: &ExtractedFile) -> (u64, u64) {
     write_vec_vec_string(&mut buf, &file.member_candidates);
     write_vec_vec_string(&mut buf, &file.mod_candidates);
     write_opt_string(&mut buf, file.module.as_deref());
+    write_vec_string(&mut buf, &file.stub_for);
     write_subtyping(&mut buf, file.subtyping);
     write_file_flags(&mut buf, file.flags);
 
@@ -3515,12 +4352,14 @@ pub(crate) fn compute_file_fingerprints(file: &ExtractedFile) -> (u64, u64) {
     write_opt_string(&mut buf, hir.package.as_deref());
     write_bool(&mut buf, hir.is_module);
     write_vec(&mut buf, &hir.default_export_members, encode_export_member);
+    write_opt_vec_string(&mut buf, hir.glob_exports.as_deref());
     write_vec(&mut buf, &hir.imports, |out, imp| {
         write_str(out, &imp.path);
         write_opt_string(out, imp.symbol.as_deref());
         write_opt_string(out, imp.alias.as_deref());
         write_bool(out, imp.is_glob);
         write_bool(out, imp.is_private);
+        write_bool(out, imp.yields_to_package);
     });
     write_vec(&mut buf, &hir.types, |out, decl| {
         write_str(out, &decl.name);
@@ -3579,6 +4418,10 @@ pub(crate) fn compute_file_fingerprints(file: &ExtractedFile) -> (u64, u64) {
             | (u8::from(callable.has_body) << 6_u32)
             | (u8::from(callable.is_overload_signature) << 7_u32);
         out.push(flags);
+        let ext_flags =
+            u8::from(callable.owner_is_ref) | (u8::from(callable.is_c_exported) << 1_u32);
+        out.push(ext_flags);
+        write_opt_string(out, callable.c_abi_export.as_deref());
         write_opt_string(out, callable.owner_type.as_deref());
         write_vec_string(out, &callable.type_params);
         write_vec(out, &callable.params, encode_param);
@@ -3593,6 +4436,7 @@ pub(crate) fn compute_file_fingerprints(file: &ExtractedFile) -> (u64, u64) {
         }
         write_opt_string(out, callable.implements.as_deref());
         write_vec(out, &callable.returned_values, encode_returned_value);
+        write_opt_u32(out, callable.superseded_at);
     });
     // Include only global bindings (`enclosing_callable.is_none()`), excluding spans.
     let global_count = hir
@@ -3625,23 +4469,12 @@ pub(crate) fn compute_file_fingerprints(file: &ExtractedFile) -> (u64, u64) {
         write_str(out, &decl.name);
         write_bool(out, decl.inline);
         write_bool(out, decl.macro_use);
+        write_bool(out, decl.cfg_test);
     });
-    let export_hash = shard_checksum(&buf);
-
-    buf.clear();
-    write_var_usize(&mut buf, hir.types.len());
-    for decl in &hir.types {
-        write_var_u32(&mut buf, decl.span.start_line);
-        write_var_u32(&mut buf, decl.span.end_line);
-        write_var_usize(&mut buf, decl.fields.len());
-        for field in &decl.fields {
-            if field.value.is_none() {
-                write_var_u32(&mut buf, field.span.start_line);
-            }
-        }
+    for owner in enclosing_callable_of_types(hir) {
+        write_u32_le(&mut buf, owner);
     }
-    let type_span_hash = shard_checksum(&buf);
-    (export_hash, type_span_hash)
+    shard_checksum(&buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -3653,82 +4486,20 @@ fn manifest_file_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("manifest.uhdc")
 }
 
-/// Fast 64-bit word-at-a-time integrity checksum for internal resolved-graph cache blobs
-/// (detects truncation or corruption at memory-bandwidth speed; source file content hashing still
-/// uses spec-exact BLAKE3-256).
-#[must_use]
-#[expect(
-    clippy::little_endian_bytes,
-    reason = "binary cache integrity checksum reads little-endian 64-bit words"
-)]
-fn fast_blob_checksum(bytes: &[u8]) -> u64 {
-    const K1: u64 = 0x517c_c1b7_2722_0a95_u64;
-    const K2: u64 = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut acc1 = u64::try_from(bytes.len()).unwrap_or(0_u64).wrapping_mul(K1);
-    let mut acc2 = K2;
-    let (chunks, rem) = bytes.as_chunks::<8_usize>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        acc1 = (acc1 ^ word).rotate_left(27_u32).wrapping_mul(K1);
-        acc2 = acc2.wrapping_add(word).rotate_left(31_u32).wrapping_mul(K2);
-    }
-    if !rem.is_empty() {
-        let mut tail = [0_u8; 8];
-        if let Some(dst) = tail.get_mut(..rem.len()) {
-            dst.copy_from_slice(rem);
-        }
-        let word = u64::from_le_bytes(tail);
-        acc1 = (acc1 ^ word).rotate_left(27_u32).wrapping_mul(K1);
-        acc2 = acc2.wrapping_add(word).rotate_left(31_u32).wrapping_mul(K2);
-    }
-    let mixed = acc1 ^ acc2.rotate_left(17_u32);
-    mixed ^ (mixed >> 33_u32)
+/// Writes the non-archive cache file `file_name` (`payload` followed by `seal`) atomically.
+/// Failures are ignored: a cache that cannot be written only costs the next run a rebuild.
+fn save_sealed_blob(repo_dir: &Path, file_name: &str, payload: &[u8], seal: Seal) {
+    drop(write_sealed_atomic(
+        &repo_dir.join(file_name),
+        payload,
+        seal,
+    ));
 }
 
-/// Writes a versioned, checksummed blob atomically to `target_path`.
-fn save_checked_blob(repo_dir: &Path, file_name: &str, magic: [u8; 4], body: &[u8]) {
-    if fs::create_dir_all(repo_dir).is_err() {
-        return;
-    }
-    let mut out = Vec::with_capacity(body.len().saturating_add(16_usize));
-    out.extend_from_slice(&magic);
-    write_u32_le(&mut out, GRAPH_CACHE_VERSION);
-    out.extend_from_slice(body);
-    let checksum = fast_blob_checksum(&out);
-    write_u64_le(&mut out, checksum);
-    let pid = process::id();
-    let target = repo_dir.join(file_name);
-    let tmp = repo_dir.join(format!("{file_name}.tmp.{pid}"));
-    if write_atomic(&tmp, &target, &out).is_err() {
-        drop(fs::remove_file(&tmp));
-    }
-}
-
-/// Reads and verifies a versioned, checksummed blob, returning its raw payload slice.
-#[expect(
-    clippy::little_endian_bytes,
-    reason = "binary cache header and checksum are explicitly little-endian"
-)]
-fn load_checked_blob(path: &Path, expected_magic: [u8; 4]) -> Option<Vec<u8>> {
-    let bytes = fs::read(path).ok()?;
-    let min_len = 16_usize;
-    if bytes.len() < min_len {
-        return None;
-    }
-    let body_end = bytes.len().checked_sub(8_usize)?;
-    let full_body = bytes.get(..body_end)?;
-    let trailer: [u8; 8] = bytes.get(body_end..)?.try_into().ok()?;
-    if fast_blob_checksum(full_body) != u64::from_le_bytes(trailer) {
-        return None;
-    }
-    if full_body.get(..4_usize) != Some(&expected_magic) {
-        return None;
-    }
-    let ver_bytes: [u8; 4] = full_body.get(4_usize..8_usize)?.try_into().ok()?;
-    if u32::from_le_bytes(ver_bytes) != GRAPH_CACHE_VERSION {
-        return None;
-    }
-    Some(full_body.get(8_usize..)?.to_vec())
+/// Opens a file written by [`save_sealed_blob`], returning its payload only when it carries
+/// exactly `seal` and its checksum matches (see the module documentation).
+fn load_sealed_blob(path: &Path, seal: Seal) -> Option<MappedFile> {
+    open_sealed_payload(path, seal).ok()
 }
 
 /// Encodes [`WorkspaceMeta`] into `buf`.
@@ -3750,6 +4521,13 @@ fn encode_workspace_meta(buf: &mut Vec<u8>, meta: &WorkspaceMeta) {
         write_str(buf, dir);
         write_str(buf, alias);
         write_str(buf, target);
+    }
+    // The TS/JS mapping manifests as read: decoding records them again.
+    let js_sources: Vec<(&str, &str)> = meta.js_modules.sources().collect();
+    write_var_usize(buf, js_sources.len());
+    for (path, text) in js_sources {
+        write_str(buf, path);
+        write_str(buf, text);
     }
 }
 
@@ -3779,12 +4557,24 @@ fn decode_workspace_meta(reader: &mut Reader<'_>) -> Option<WorkspaceMeta> {
         let target = reader.read_string()?;
         drop(package_aliases.insert((dir, alias), target));
     }
+    let js_len = reader.read_var_usize()?;
+    let mut js_modules = JsModules::default();
+    for _ in 0_usize..js_len {
+        let path = reader.read_string()?;
+        let text = reader.read_string()?;
+        js_modules.record(&path, &text);
+    }
     Some(WorkspaceMeta {
         go_modules,
         bazel_module_name,
         packages,
         package_lib_paths,
         package_aliases,
+        js_modules,
+        // The manifest keeps the skipped files itself ([`CacheManifest::skipped_files`]), and
+        // the run that builds a workspace says whether tests are excluded.
+        skipped_files: Vec::new(),
+        tests_excluded: false,
     })
 }
 
@@ -3792,7 +4582,7 @@ fn decode_workspace_meta(reader: &mut Reader<'_>) -> Option<WorkspaceMeta> {
 pub(crate) fn save_manifest(repo_dir: &Path, manifest: &CacheManifest) {
     let mut buf = Vec::with_capacity(manifest.files.len().saturating_mul(96_usize));
     write_bool(&mut buf, manifest.include_tests);
-    write_u64_le(&mut buf, manifest.written_unix_secs);
+    write_u64_le(&mut buf, manifest.observed_unix_secs);
     write_opt_string(&mut buf, manifest.git_head.as_deref());
     write_vec_string(&mut buf, &manifest.git_dirty_paths);
     encode_workspace_meta(&mut buf, &manifest.meta);
@@ -3801,28 +4591,30 @@ pub(crate) fn save_manifest(repo_dir: &Path, manifest: &CacheManifest) {
         write_str(&mut buf, path);
         buf.extend_from_slice(digest);
     }
-    write_vec_string(&mut buf, &manifest.skipped_files);
+    write_var_usize(&mut buf, manifest.skipped_files.len());
+    for skipped in &manifest.skipped_files {
+        write_str(&mut buf, &skipped.rel_path);
+        buf.push(skipped.reason.tag());
+        skipped.stat.encode(&mut buf);
+    }
     write_var_usize(&mut buf, manifest.files.len());
     for file in &manifest.files {
         write_str(&mut buf, &file.rel_path);
         write_str(&mut buf, &file.language_id);
         write_bool(&mut buf, file.is_test);
-        write_var_u64(&mut buf, file.size);
-        write_u64_le(&mut buf, file.mtime_secs.cast_unsigned());
-        write_var_u32(&mut buf, file.mtime_nanos);
+        file.stat.encode(&mut buf);
         buf.extend_from_slice(&file.blake3);
         write_u64_le(&mut buf, file.export_hash);
-        write_u64_le(&mut buf, file.type_span_hash);
     }
-    save_checked_blob(repo_dir, "manifest.uhdc", MANIFEST_MAGIC, &buf);
+    save_sealed_blob(repo_dir, "manifest.uhdc", &buf, manifest_seal());
 }
 
 /// Loads and verifies `<repo_dir>/manifest.uhdc`.
 fn load_manifest(repo_dir: &Path) -> Option<CacheManifest> {
-    let body = load_checked_blob(&manifest_file_path(repo_dir), MANIFEST_MAGIC)?;
-    let mut reader = Reader::new(&body);
+    let mapped = load_sealed_blob(&manifest_file_path(repo_dir), manifest_seal())?;
+    let mut reader = Reader::new(mapped.as_bytes());
     let include_tests = reader.read_bool()?;
-    let written_unix_secs = reader.read_u64_le()?;
+    let observed_unix_secs = reader.read_u64_le()?;
     let git_head = read_opt_string(&mut reader)?;
     let git_dirty_paths = read_vec_string(&mut reader)?;
     let meta = decode_workspace_meta(&mut reader)?;
@@ -3833,29 +4625,34 @@ fn load_manifest(repo_dir: &Path) -> Option<CacheManifest> {
         let digest: [u8; 32] = reader.take(32_usize)?.try_into().ok()?;
         manifest_files.push((path, digest));
     }
-    let skipped_files = read_vec_string(&mut reader)?;
+    let skipped_len = reader.read_var_usize()?;
+    let mut skipped_files = Vec::with_capacity(skipped_len.min(MAX_PREALLOC_ITEMS));
+    for _ in 0_usize..skipped_len {
+        let rel_path = reader.read_string()?;
+        let reason = SkipReason::from_tag(reader.read_u8()?)?;
+        let stat = FileStat::decode(&mut reader)?;
+        skipped_files.push(SkippedFile {
+            rel_path,
+            reason,
+            stat,
+        });
+    }
     let file_len = reader.read_var_usize()?;
     let mut files = Vec::with_capacity(file_len.min(0x0001_0000_usize));
     for _ in 0_usize..file_len {
         let rel_path = reader.read_string()?;
         let language_id = reader.read_string()?;
         let is_test = reader.read_bool()?;
-        let size = reader.read_var_u64()?;
-        let mtime_secs = reader.read_u64_le()?.cast_signed();
-        let mtime_nanos = reader.read_var_u32()?;
+        let stat = FileStat::decode(&mut reader)?;
         let blake3: [u8; 32] = reader.take(32_usize)?.try_into().ok()?;
         let export_hash = reader.read_u64_le()?;
-        let type_span_hash = reader.read_u64_le()?;
         files.push(ManifestFile {
             rel_path,
             language_id,
             is_test,
-            size,
-            mtime_secs,
-            mtime_nanos,
+            stat,
             blake3,
             export_hash,
-            type_span_hash,
         });
     }
     if reader.remaining() != 0_usize {
@@ -3863,7 +4660,7 @@ fn load_manifest(repo_dir: &Path) -> Option<CacheManifest> {
     }
     Some(CacheManifest {
         include_tests,
-        written_unix_secs,
+        observed_unix_secs,
         git_head,
         git_dirty_paths,
         meta,
@@ -3876,73 +4673,52 @@ fn load_manifest(repo_dir: &Path) -> Option<CacheManifest> {
 /// Builds a fresh [`CacheManifest`] from freshly extracted files, reusing `precomputed_stamps`
 /// (from parse-cache extraction) when provided to avoid re-statting and re-hashing every file.
 #[expect(
-    clippy::too_many_lines,
-    reason = "collects manifest paths, hashes them, and computes per-file fingerprints in parallel"
+    clippy::too_many_arguments,
+    reason = "everything a manifest records about one workspace state, gathered by its callers"
 )]
 pub(crate) fn build_cache_manifest(
     root: &Path,
     extracted: &[ExtractedFile],
     precomputed_stamps: Option<&[ExtractedFileStamp]>,
-    skipped_files: Vec<String>,
+    skipped_files: Vec<SkippedFile>,
     meta: &WorkspaceMeta,
+    manifests: &[DiscoveredManifest],
     include_tests: bool,
     max_code_file_bytes: u64,
+    observed_unix_secs: u64,
 ) -> CacheManifest {
+    // Git's view is taken BEFORE the per-file loop below re-stats each file: a file git calls
+    // clean here either held its HEAD content when it was read, or was modified since, which
+    // the re-stat sees.
     let git_head = query_git_head(root);
     let mut git_dirty_paths: Vec<String> = if git_head.is_some() {
         query_git_dirty_tracked(root).map_or_else(Vec::new, |set| set.into_iter().collect())
     } else {
         Vec::new()
     };
-    git_dirty_paths.sort_unstable();
-    let written_unix_secs = now_unix_secs();
 
-    // Collect manifest files (`MODULE.bazel`, `Cargo.toml`, `go.mod`) with BLAKE3 hashes.
-    let mut manifest_paths: Vec<String> = Vec::new();
-    if root.join("MODULE.bazel").is_file() {
-        manifest_paths.push("MODULE.bazel".to_owned());
-    }
-    for dir in meta.packages.values() {
-        let path = if dir.is_empty() {
-            "Cargo.toml".to_owned()
-        } else {
-            format!("{dir}/Cargo.toml")
-        };
-        if root.join(&path).is_file() {
-            manifest_paths.push(path);
-        }
-    }
-    for (dir, _) in meta.package_aliases.keys() {
-        let path = if dir.is_empty() {
-            "Cargo.toml".to_owned()
-        } else {
-            format!("{dir}/Cargo.toml")
-        };
-        if root.join(&path).is_file() {
-            manifest_paths.push(path);
-        }
-    }
-    if root.join("go.mod").is_file() {
-        manifest_paths.push("go.mod".to_owned());
-    }
-    manifest_paths.sort_unstable();
-    manifest_paths.dedup();
-    let mut manifest_files = Vec::with_capacity(manifest_paths.len());
-    let mut read_buf = Vec::new();
-    for rel in manifest_paths {
-        let abs = root.join(&rel);
-        if let Some(raw) = read_file_into(&abs, max_code_file_bytes, &mut read_buf) {
-            manifest_files.push((rel, blake3_hash(raw)));
-        }
-    }
+    // The workspace manifests (`MODULE.bazel`, `Cargo.toml`, `go.mod`, `go.work`), with the
+    // BLAKE3 digest of the very bytes the walk derived `meta` from. One that could not be read
+    // keeps an all-zero digest, which change detection never accepts, so the next run rebuilds.
+    let manifest_files: Vec<(String, [u8; 32])> = manifests
+        .iter()
+        .map(|found| {
+            let digest = found
+                .bytes
+                .as_deref()
+                .map_or(UNREADABLE_DIGEST, blake3_hash);
+            (found.rel_path.clone(), digest)
+        })
+        .collect();
 
-    // Compute per-file `(size, mtime, blake3, export_hash, type_span_hash)` in parallel.
+    // Compute per-file `(stat, blake3, export_hash)` in parallel.
     let stamps_slice = precomputed_stamps.filter(|stamps| stamps.len() == extracted.len());
     let workers = thread::available_parallelism()
         .map_or(1_usize, NonZeroUsize::get)
         .min(extracted.len().max(1_usize));
     let chunk_size = extracted.len().div_ceil(workers).max(1_usize);
-    let files: Vec<ManifestFile> = thread::scope(|scope| {
+    let track_git = git_head.is_some();
+    let per_chunk: Vec<(Vec<ManifestFile>, Vec<String>)> = thread::scope(|scope| {
         #[expect(
             clippy::needless_collect,
             reason = "spawn all manifest worker threads before joining any"
@@ -3951,68 +4727,70 @@ pub(crate) fn build_cache_manifest(
             .chunks(chunk_size)
             .enumerate()
             .map(|(chunk_idx, chunk)| {
-                let start = chunk_idx.saturating_mul(chunk_size);
+                let first = chunk_idx.saturating_mul(chunk_size);
                 let stamp_chunk =
-                    stamps_slice.and_then(|all| all.get(start..start.saturating_add(chunk.len())));
+                    stamps_slice.and_then(|all| all.get(first..first.saturating_add(chunk.len())));
                 scope.spawn(move || {
                     let mut out = Vec::with_capacity(chunk.len());
+                    let mut moved = Vec::new();
                     let mut local_buf = if stamp_chunk.is_some() {
                         Vec::new()
                     } else {
                         vec![0_u8; READ_BUF_INITIAL_BYTES]
                     };
                     for (offset, file) in chunk.iter().enumerate() {
-                        let (size, mtime_secs, mtime_nanos, blake3) = stamp_chunk
+                        let abs = root.join(&file.rel_path);
+                        let (stat, blake3) = stamp_chunk
                             .and_then(|stamps| stamps.get(offset))
                             .map_or_else(
                                 || {
-                                    let abs = root.join(&file.rel_path);
-                                    let (sz, ms, mn) =
-                                        file_stat_stamp(&abs).unwrap_or((0_u64, 0_i64, 0_u32));
+                                    // Stat first, then read: see `check_manifest_entry`.
+                                    let stat = FileStat::at(&abs).unwrap_or_default();
                                     let digest =
                                         read_file_into(&abs, max_code_file_bytes, &mut local_buf)
                                             .map_or([0_u8; 32], blake3_hash);
-                                    (sz, ms, mn, digest)
+                                    (stat, digest)
                                 },
-                                |stamp| {
-                                    (
-                                        stamp.size,
-                                        stamp.mtime_secs,
-                                        stamp.mtime_nanos,
-                                        stamp.blake3,
-                                    )
-                                },
+                                |stamp| (stamp.stat, stamp.blake3),
                             );
-                        let (export_hash, type_span_hash) = compute_file_fingerprints(file);
+                        // A file touched between its read and now is never left to git's
+                        // verdict (taken above): it goes on the always-re-check list.
+                        if track_git && FileStat::at(&abs) != Some(stat) {
+                            moved.push(file.rel_path.clone());
+                        }
                         out.push(ManifestFile {
                             rel_path: file.rel_path.clone(),
                             language_id: file.language_id.to_owned(),
                             is_test: file.is_test,
-                            size,
-                            mtime_secs,
-                            mtime_nanos,
+                            stat,
                             blake3,
-                            export_hash,
-                            type_span_hash,
+                            export_hash: compute_export_hash(file),
                         });
                     }
-                    out
+                    (out, moved)
                 })
             })
             .collect();
         handles
             .into_iter()
-            .flat_map(|handle| {
+            .map(|handle| {
                 handle
                     .join()
                     .unwrap_or_else(|payload| panic::resume_unwind(payload))
             })
             .collect()
     });
+    let mut files = Vec::with_capacity(extracted.len());
+    for (chunk_files, moved) in per_chunk {
+        files.extend(chunk_files);
+        git_dirty_paths.extend(moved);
+    }
+    git_dirty_paths.sort_unstable();
+    git_dirty_paths.dedup();
 
     CacheManifest {
         include_tests,
-        written_unix_secs,
+        observed_unix_secs,
         git_head,
         git_dirty_paths,
         meta: meta.clone(),
@@ -4142,6 +4920,7 @@ const fn possible_to_tag(reason: Option<PossibleReason>) -> u8 {
         Some(PossibleReason::DecoratorWrapped) => 7_u8,
         Some(PossibleReason::ExternalShadowing) => 8_u8,
         Some(PossibleReason::UnionMember) => 9_u8,
+        Some(PossibleReason::ExternalPassthrough) => 10_u8,
     }
 }
 
@@ -4162,6 +4941,7 @@ const fn tag_to_possible(tag: u8) -> Option<Option<PossibleReason>> {
         7_u8 => Some(Some(PossibleReason::DecoratorWrapped)),
         8_u8 => Some(Some(PossibleReason::ExternalShadowing)),
         9_u8 => Some(Some(PossibleReason::UnionMember)),
+        10_u8 => Some(Some(PossibleReason::ExternalPassthrough)),
         _ => None,
     }
 }
@@ -4172,7 +4952,7 @@ const fn tag_to_possible(tag: u8) -> Option<Option<PossibleReason>> {
 
 /// Saves minimal `Workspace` data needed by `scc::with_condensed_dag` to `scc_core.uhdg`,
 /// stripping the repeated `<rel_path>::` prefix from callable qualified names.
-fn save_scc_core(repo_dir: &Path, index: &Workspace) {
+fn save_scc_core(repo_dir: &Path, index: &Workspace, keys: &StateKeys) {
     let mut buf = Vec::with_capacity(
         index
             .files
@@ -4183,6 +4963,7 @@ fn save_scc_core(repo_dir: &Path, index: &Workspace) {
     write_var_usize(&mut buf, index.files.len());
     for file in &index.files {
         write_str(&mut buf, &file.rel_path);
+        write_bool(&mut buf, file.is_test);
     }
     write_var_usize(&mut buf, index.callables.len());
     for callable in &index.callables {
@@ -4205,7 +4986,8 @@ fn save_scc_core(repo_dir: &Path, index: &Workspace) {
         let flags = u8::from(callable.is_test)
             | (u8::from(callable.has_body) << 1_u32)
             | (u8::from(callable.is_declaration) << 2_u32)
-            | (u8::from(has_prefix) << 3_u32);
+            | (u8::from(has_prefix) << 3_u32)
+            | (u8::from(callable.is_initializer) << 4_u32);
         buf.push(flags);
     }
     let display_types: Vec<&IndexedType> = index
@@ -4219,7 +5001,7 @@ fn save_scc_core(repo_dir: &Path, index: &Workspace) {
         write_str(&mut buf, &decl.name);
         write_opt_string(&mut buf, decl.display_name.as_deref());
     }
-    save_checked_blob(repo_dir, "scc_core.uhdg", SCC_CORE_MAGIC, &buf);
+    save_sealed_blob(repo_dir, "scc_core.uhdg", &buf, keys.scc_core());
 }
 
 /// Loads minimal `Workspace` for `scc::with_condensed_dag` from `scc_core.uhdg`.
@@ -4227,19 +5009,20 @@ fn save_scc_core(repo_dir: &Path, index: &Workspace) {
     clippy::too_many_lines,
     reason = "decodes files, callables, and display-name types for minimal SCC Workspace"
 )]
-fn load_scc_core(repo_dir: &Path) -> Option<Workspace> {
-    let body = load_checked_blob(&repo_dir.join("scc_core.uhdg"), SCC_CORE_MAGIC)?;
-    let mut reader = Reader::new(&body);
+fn load_scc_core(repo_dir: &Path, keys: &StateKeys) -> Option<Workspace> {
+    let mapped = load_sealed_blob(&repo_dir.join("scc_core.uhdg"), keys.scc_core())?;
+    let mut reader = Reader::new(mapped.as_bytes());
     let file_len = reader.read_var_usize()?;
     let mut files = Vec::with_capacity(file_len.min(0x0001_0000_usize));
     for idx in 0_usize..file_len {
         let rel_path = reader.read_string()?;
+        let is_test = reader.read_bool()?;
         files.push(IndexedFile {
             id: FileId(u32::try_from(idx).unwrap_or(u32::MAX)),
             rel_path,
             dir_path: String::new(),
             language_id: "",
-            is_test: false,
+            is_test,
             package: None,
             imports: Vec::new(),
             os_tags: Vec::new(),
@@ -4258,6 +5041,9 @@ fn load_scc_core(repo_dir: &Path) -> Option<Workspace> {
             mod_candidates: Vec::new(),
             import_by_name: FxHashMap::default(),
             default_export_members: Vec::new(),
+            glob_exports: None,
+            stub_for: Vec::new(),
+            shadowed_stub: false,
         });
     }
 
@@ -4271,7 +5057,7 @@ fn load_scc_core(repo_dir: &Path) -> Option<Workspace> {
         let start_line = reader.read_var_u32()?;
         let end_line = reader.read_var_u32()?;
         let flags = reader.read_u8()?;
-        if (flags & !0x0f_u8) != 0_u8 {
+        if (flags & !0x1f_u8) != 0_u8 {
             return None;
         }
         let qualified_name = if (flags & 0x08_u8) != 0_u8 {
@@ -4305,6 +5091,9 @@ fn load_scc_core(repo_dir: &Path) -> Option<Workspace> {
             is_property: false,
             is_static: false,
             consumes_self: false,
+            owner_is_ref: false,
+            is_c_exported: false,
+            c_abi_export: None,
             visibility: Visibility::Unknown,
             is_variadic: false,
             optional_params: 0_u32,
@@ -4315,6 +5104,8 @@ fn load_scc_core(repo_dir: &Path) -> Option<Workspace> {
             is_declaration: (flags & 0x04_u8) != 0_u8,
             implements: None,
             returned_values: Vec::new(),
+            is_initializer: (flags & 0x10_u8) != 0_u8,
+            superseded_at: None,
             span: Span::new(start_line, end_line, 0_u32, 0_u32),
             owner_short_range: (0_u32, 0_u32),
         });
@@ -4363,6 +5154,8 @@ pub(crate) struct ResolutionShard {
     pub externals: Vec<ExternalHit>,
     /// Unresolved calls whose file belongs to this shard's `FileId` range.
     pub unresolved: Vec<UnresolvedCall>,
+    /// Opaque external chain steps whose file belongs to this shard's `FileId` range.
+    pub opaque: Vec<OpaqueChain>,
 }
 
 /// Returns `true` when `edge` is a global proto-generated service edge (stored alongside
@@ -4370,6 +5163,15 @@ pub(crate) struct ResolutionShard {
 fn is_proto_generated_service_edge(index: &Workspace, edge: &ResolvedEdge) -> bool {
     if edge.dispatch != DispatchKind::Generated || index.generated_rpcs.is_empty() {
         return false;
+    }
+    // A checked-in generated stub method's edge to its rpc comes from the same global pass.
+    if index
+        .generated_extras
+        .stub_methods
+        .get(&edge.from)
+        .is_some_and(|rpcs| rpcs.contains(&edge.to))
+    {
+        return true;
     }
     index
         .callables
@@ -4429,12 +5231,26 @@ fn partition_resolution(
             shard.unresolved.push(call.clone());
         }
     }
+    for chain in &resolution.opaque {
+        let file_idx = index
+            .files_by_path
+            .get(chain.file.as_str())
+            .map_or(0_usize, |fid| fid.idx());
+        let s_idx = mmap_cache::shard_for_file(file_idx, file_count, shard_count);
+        if let Some(shard) = shards.get_mut(s_idx) {
+            shard.opaque.push(chain.clone());
+        }
+    }
     (shards, overrides, proto_generated)
 }
 
 /// Splices fresh `partial_res` (from `calls::resolve_calls_only` on a body-patched workspace)
 /// into `mmap`-ed `shards`, decoding ONLY dirty shards and leaving all clean shards zero-copy
 /// `mmap`-backed. Returns `(slots, dirty_shards)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over the shards: decode the dirty ones, splice, and re-encode in place"
+)]
 pub(crate) fn splice_resolution_into_shards(
     index: &Workspace,
     shards: Vec<MmapResShard>,
@@ -4495,6 +5311,16 @@ pub(crate) fn splice_resolution_into_shards(
             bucket.unresolved.push(call);
         }
     }
+    for chain in partial_res.opaque {
+        let file_idx = index
+            .files_by_path
+            .get(chain.file.as_str())
+            .map_or(0_usize, |fid| fid.idx());
+        let s_idx = mmap_cache::shard_for_file(file_idx, file_count, num_shards);
+        if let Some(bucket) = fresh_shards.get_mut(s_idx) {
+            bucket.opaque.push(chain);
+        }
+    }
 
     // Splice ONLY dirty shards in exact `FileId` order; keep all clean shards zero-copy `mmap`-ed!
     let mut slots = Vec::with_capacity(num_shards);
@@ -4530,6 +5356,10 @@ pub(crate) fn splice_resolution_into_shards(
             .unresolved
             .retain(|call| !dirty_paths.contains(call.file.as_str()));
         shard.unresolved.extend(fresh.unresolved);
+        shard
+            .opaque
+            .retain(|chain| !dirty_paths.contains(chain.file.as_str()));
+        shard.opaque.extend(fresh.opaque);
         slots.push(ResShardSlot::Owned(shard));
     }
 
@@ -4605,8 +5435,11 @@ fn encode_dag(dag: &Dag) -> Vec<u8> {
             DagNodeKind::RecursiveGroup => 1_u8,
             DagNodeKind::Declaration => 2_u8,
         };
-        let flags =
-            kind_tag | (u8::from(node.is_test) << 2_u32) | (u8::from(node.changed) << 3_u32);
+        let flags = kind_tag
+            | (u8::from(node.is_test) << 2_u32)
+            | (u8::from(node.changed) << 3_u32)
+            | (u8::from(node.is_initializer) << 4_u32)
+            | (u8::from(!node.member_spans.is_empty()) << 5_u32);
         body.push(flags);
         write_var_u32(&mut body, name);
         write_var_u32(&mut body, qname);
@@ -4618,6 +5451,23 @@ fn encode_dag(dag: &Dag) -> Vec<u8> {
         for member in &node.members {
             let m_sym = st.intern(member);
             write_var_u32(&mut body, m_sym);
+        }
+        if !node.member_spans.is_empty() {
+            write_var_usize(&mut body, node.member_spans.len());
+            for member in &node.member_spans {
+                let m_id = st.intern(&member.id);
+                let m_file = st.intern(&member.file);
+                write_var_u32(&mut body, m_id);
+                write_var_u32(&mut body, m_file);
+                write_var_u32(&mut body, member.start_line);
+                write_var_u32(&mut body, member.end_line);
+                let m_kind = match member.kind {
+                    DagNodeKind::Callable => 0_u8,
+                    DagNodeKind::RecursiveGroup => 1_u8,
+                    DagNodeKind::Declaration => 2_u8,
+                };
+                body.push(m_kind | (u8::from(member.is_initializer) << 2_u32));
+            }
         }
     }
     encode_dag_edge_list(&mut body, &mut st, &dag.edges);
@@ -4647,6 +5497,18 @@ fn encode_dag(dag: &Dag) -> Vec<u8> {
     write_var_usize(&mut body, dag.stats.callables);
     write_var_usize(&mut body, dag.stats.edges);
     write_var_usize(&mut body, dag.stats.unresolved);
+    write_var_usize(&mut body, dag.opaque_external_chains.len());
+    for chain in &dag.opaque_external_chains {
+        let file = st.intern(&chain.file);
+        let expr = st.intern(&chain.expression);
+        let head = st.intern(&chain.head);
+        write_var_u32(&mut body, file);
+        write_var_u32(&mut body, chain.line);
+        write_var_u32(&mut body, expr);
+        write_var_u32(&mut body, head);
+        body.push(external_kind_to_tag(chain.kind));
+        write_var_u32(&mut body, chain.calls);
+    }
 
     let mut out = Vec::with_capacity(
         body.len()
@@ -4788,6 +5650,36 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
                     .clone(),
             );
         }
+        let mut member_spans = Vec::new();
+        if (flags & 0x20_u8) != 0_u8 {
+            let s_len = reader.read_var_usize()?;
+            member_spans.reserve(s_len.min(64_usize));
+            for _ in 0_usize..s_len {
+                let m_id = strings
+                    .get(usize::try_from(reader.read_var_u32()?).ok()?)?
+                    .clone();
+                let m_file = strings
+                    .get(usize::try_from(reader.read_var_u32()?).ok()?)?
+                    .clone();
+                let m_start = reader.read_var_u32()?;
+                let m_end = reader.read_var_u32()?;
+                let m_flags = reader.read_u8()?;
+                let m_kind = match m_flags & 0x03_u8 {
+                    0_u8 => DagNodeKind::Callable,
+                    1_u8 => DagNodeKind::RecursiveGroup,
+                    2_u8 => DagNodeKind::Declaration,
+                    _ => return None,
+                };
+                member_spans.push(DagMember {
+                    id: m_id,
+                    kind: m_kind,
+                    file: m_file,
+                    start_line: m_start,
+                    end_line: m_end,
+                    is_initializer: (m_flags & 0x04_u8) != 0_u8,
+                });
+            }
+        }
         nodes.push(DagNode {
             id,
             kind,
@@ -4800,6 +5692,8 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
             is_test,
             changed,
             members,
+            is_initializer: (flags & 0x10_u8) != 0_u8,
+            member_spans,
         });
     }
     let edges = decode_dag_edge_list(&mut reader, &strings)?;
@@ -4846,12 +5740,42 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
             reason,
         });
     }
-    let stats = DagStats {
+    let stored_stats = DagStats {
         files_indexed: reader.read_var_usize()?,
         callables: reader.read_var_usize()?,
         edges: reader.read_var_usize()?,
         unresolved: reader.read_var_usize()?,
+        opaque_external: 0,
+        untyped_stdlib: 0,
+        // The skipped files are the manifest's to tell (`CacheManifest::skipped_sources`):
+        // whoever loads a cached DAG attaches them.
+        skipped_files: 0,
     };
+    let opaque_len = reader.read_var_usize()?;
+    let mut opaque_external_chains = Vec::with_capacity(opaque_len.min(0x0001_0000_usize));
+    for _ in 0_usize..opaque_len {
+        let file = strings
+            .get(usize::try_from(reader.read_var_u32()?).ok()?)?
+            .clone();
+        let line = reader.read_var_u32()?;
+        let expression = strings
+            .get(usize::try_from(reader.read_var_u32()?).ok()?)?
+            .clone();
+        let head = strings
+            .get(usize::try_from(reader.read_var_u32()?).ok()?)?
+            .clone();
+        let kind = tag_to_external_kind(reader.read_u8()?)?;
+        let calls = reader.read_var_u32()?;
+        opaque_external_chains.push(OpaqueChain {
+            file,
+            line,
+            expression,
+            head,
+            kind,
+            calls,
+        });
+    }
+    let stats = stored_stats.with_opaque_chains(&opaque_external_chains);
     if reader.remaining() != 0_usize {
         return None;
     }
@@ -4861,44 +5785,40 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
         external_boundaries,
         intra_scc_edges,
         unresolved_internal,
+        opaque_external_chains,
+        skipped_files: Vec::new(),
         stats,
         companion_types_dag: None,
     })
 }
 
-/// Saves `types_dag` to `<repo_dir>/types_dag.uhdg`.
-pub(crate) fn save_types_dag(repo_dir: &Path, types_dag: &Dag) {
+/// Saves `types_dag` to `<repo_dir>/types_dag.uhdg`, sealed for the state `keys` describes.
+fn save_types_dag(repo_dir: &Path, types_dag: &Dag, keys: &StateKeys) {
     let encoded = encode_dag(types_dag);
-    save_checked_blob(repo_dir, "types_dag.uhdg", TYPES_DAG_MAGIC, &encoded);
+    save_sealed_blob(repo_dir, "types_dag.uhdg", &encoded, keys.types_dag());
 }
 
-/// Saves `types_dag` and updated `manifest` for a `--layer types` incremental run.
-pub(crate) fn save_types_only_incremental(
-    config: &ParseCacheConfig,
-    root: &Path,
-    manifest: &CacheManifest,
-    types_dag: &Dag,
-) {
-    let repo_dir = repo_cache_dir(&config.dir, root);
-    if fs::create_dir_all(&repo_dir).is_err() {
-        return;
-    }
-    thread::scope(|scope| {
-        let repo_ref = &repo_dir;
-        let _h_m = scope.spawn(move || save_manifest(repo_ref, manifest));
-        let _h_t = scope.spawn(move || save_types_dag(repo_ref, types_dag));
-    });
-}
-
-/// Returns the current Unix timestamp in seconds for updating `CacheManifest::written_unix_secs`.
+/// Returns the current Unix timestamp in seconds: what a run records as its observation time
+/// BEFORE it looks at any file (see [`CacheManifest::observed_unix_secs`]).
 pub(crate) fn current_unix_secs() -> u64 {
-    now_unix_secs()
+    now_unix_secs().saturating_add(TEST_CLOCK_SKEW_SECS.with(Cell::get))
 }
 
-/// Loads `types_dag` from `<repo_dir>/types_dag.uhdg`.
-pub(crate) fn load_types_dag(repo_dir: &Path) -> Option<Dag> {
-    let body = load_checked_blob(&repo_dir.join("types_dag.uhdg"), TYPES_DAG_MAGIC)?;
-    decode_dag(&body)
+thread_local! {
+    /// Seconds a test has moved this thread's cache clock forward; `0` in every other
+    /// build, where nothing sets it.
+    ///
+    /// A run then sees the files the test wrote a moment ago as older than the racy window,
+    /// the way a run made later would, so the stat tier of change detection is exercised
+    /// without sleeping.
+    static TEST_CLOCK_SKEW_SECS: Cell<u64> = const { Cell::new(0_u64) };
+}
+
+/// Loads `types_dag` from `<repo_dir>/types_dag.uhdg` if it was built from the state `keys`
+/// describes.
+fn load_types_dag(repo_dir: &Path, keys: &StateKeys) -> Option<Dag> {
+    let mapped = load_sealed_blob(&repo_dir.join("types_dag.uhdg"), keys.types_dag())?;
+    decode_dag(mapped.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -4920,6 +5840,7 @@ fn encode_indexed_binding(buf: &mut Vec<u8>, binding: &IndexedBinding) {
             write_vec(buf, &extra.exclusive_with, |out, span| {
                 encode_span(out, *span);
             });
+            encode_opt_span(buf, extra.arm);
             write_vec_string(buf, &extra.bounds);
         }
     }
@@ -4937,9 +5858,11 @@ fn decode_indexed_binding(reader: &mut Reader<'_>, idx: usize) -> Option<Indexed
         0_u8 => None,
         1_u8 => {
             let exclusive_with = read_vec(reader, decode_span)?;
+            let arm = decode_opt_span(reader)?;
             let bounds = read_vec_string(reader)?;
             Some(Box::new(IndexedBindingExtra {
                 exclusive_with,
+                arm,
                 bounds,
             }))
         }
@@ -4967,8 +5890,16 @@ fn encode_indexed_call(buf: &mut Vec<u8>, call: &IndexedCall) {
         | (u8::from(call.qualifier_is_path) << 1_u32)
         | (u8::from(call.non_virtual) << 2_u32)
         | (u8::from(call.constructs_this_class) << 3_u32)
-        | (u8::from(call.function_reference) << 4_u32);
+        | (u8::from(call.function_reference) << 4_u32)
+        | (u8::from(call.runs_initializer) << 5_u32)
+        | (u8::from(call.is_field_call) << 6_u32);
     buf.push(flags);
+    let recv_ref_tag = match call.receiver_is_ref {
+        None => 0_u8,
+        Some(false) => 1_u8,
+        Some(true) => 2_u8,
+    };
+    buf.push(recv_ref_tag);
     write_opt_u32(buf, call.arg_count);
     encode_span(buf, call.span);
     match call.extra.as_deref() {
@@ -4995,6 +5926,7 @@ fn encode_indexed_call(buf: &mut Vec<u8>, call: &IndexedCall) {
                     write_bool(buf, ctx.unwrap_element);
                 }
             }
+            write_opt_string(buf, extra.via_trait.as_deref());
         }
     }
 }
@@ -5005,6 +5937,12 @@ fn decode_indexed_call(reader: &mut Reader<'_>) -> Option<IndexedCall> {
     let qualifier = read_opt_string(reader)?;
     let callee = reader.read_string()?;
     let flags = reader.read_u8()?;
+    let receiver_is_ref = match reader.read_u8()? {
+        0_u8 => None,
+        1_u8 => Some(false),
+        2_u8 => Some(true),
+        _ => return None,
+    };
     let arg_count = read_opt_u32(reader)?;
     let span = decode_span(reader)?;
     let extra = match reader.read_u8()? {
@@ -5033,6 +5971,7 @@ fn decode_indexed_call(reader: &mut Reader<'_>) -> Option<IndexedCall> {
                 }
                 _ => return None,
             };
+            let via_trait = read_opt_string(reader)?;
             Some(Box::new(IndexedCallExtra {
                 type_args,
                 callback_args,
@@ -5040,6 +5979,7 @@ fn decode_indexed_call(reader: &mut Reader<'_>) -> Option<IndexedCall> {
                 arg_types,
                 outer_receivers,
                 contextual_arg,
+                via_trait,
             }))
         }
         _ => return None,
@@ -5055,9 +5995,154 @@ fn decode_indexed_call(reader: &mut Reader<'_>) -> Option<IndexedCall> {
         non_virtual: (flags & 0x04_u8) != 0_u8,
         constructs_this_class: (flags & 0x08_u8) != 0_u8,
         function_reference: (flags & 0x10_u8) != 0_u8,
+        runs_initializer: (flags & 0x20_u8) != 0_u8,
+        receiver_is_ref,
+        is_field_call: (flags & 0x40_u8) != 0_u8,
         span,
         extra,
     })
+}
+
+/// Encodes [`GeneratedExtras`] (each map in iteration order; decoding rebuilds the maps).
+#[expect(
+    clippy::iter_over_hash_type,
+    reason = "decoding rebuilds each map, so the order of the entries in the file is immaterial"
+)]
+fn encode_generated_extras(buf: &mut Vec<u8>, extras: &GeneratedExtras) {
+    write_var_usize(buf, extras.returns.len());
+    for ((tid, lang, face, member), shape) in &extras.returns {
+        write_var_u32(buf, tid.0);
+        write_str(buf, lang);
+        write_str(buf, face);
+        write_str(buf, member);
+        write_str(buf, shape);
+    }
+    write_var_usize(buf, extras.impl_args.len());
+    for ((tid, lang, face), arg) in &extras.impl_args {
+        write_var_u32(buf, tid.0);
+        write_str(buf, lang);
+        write_str(buf, face);
+        write_var_u32(buf, *arg);
+    }
+    write_var_usize(buf, extras.registrar_names.len());
+    for name in &extras.registrar_names {
+        write_str(buf, name);
+    }
+    write_var_usize(buf, extras.module_aliases.len());
+    for (path, modules) in &extras.module_aliases {
+        write_str(buf, path);
+        write_vec_string(buf, modules);
+    }
+    write_var_usize(buf, extras.counterparts.len());
+    for (tid, declared) in &extras.counterparts {
+        write_var_u32(buf, tid.0);
+        write_var_usize(buf, declared.len());
+        for other in declared {
+            write_var_u32(buf, other.0);
+        }
+    }
+    write_var_usize(buf, extras.stub_methods.len());
+    for (cid, rpcs) in &extras.stub_methods {
+        write_var_u32(buf, cid.0);
+        write_var_usize(buf, rpcs.len());
+        for rpc in rpcs {
+            write_var_u32(buf, rpc.0);
+        }
+    }
+    write_var_usize(buf, extras.server_evidence.len());
+    for (service, implementor) in &extras.server_evidence {
+        write_var_u32(buf, service.0);
+        write_var_u32(buf, implementor.0);
+    }
+    write_var_usize(buf, extras.repo_dirs.len());
+    for ((root, name), dir) in &extras.repo_dirs {
+        write_str(buf, root);
+        write_str(buf, name);
+        write_str(buf, dir);
+    }
+    write_var_usize(buf, extras.roles.len());
+    for ((tid, lang, face), role) in &extras.roles {
+        write_var_u32(buf, tid.0);
+        write_str(buf, lang);
+        write_str(buf, face);
+        buf.push(encode_generated_role(*role));
+    }
+    write_var_usize(buf, extras.generated_go_modules.len());
+    for module in &extras.generated_go_modules {
+        write_str(buf, module);
+    }
+}
+
+/// Decodes [`GeneratedExtras`] written by [`encode_generated_extras`].
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one flat loop per map of the struct, in the order the encoder wrote them"
+)]
+fn decode_generated_extras(reader: &mut Reader<'_>) -> Option<GeneratedExtras> {
+    let mut extras = GeneratedExtras::default();
+    for _ in 0_usize..reader.read_var_usize()? {
+        let tid = TypeId(reader.read_var_u32()?);
+        let lang = reader.read_string()?;
+        let face = reader.read_string()?;
+        let member = reader.read_string()?;
+        let shape = reader.read_string()?;
+        drop(extras.returns.insert((tid, lang, face, member), shape));
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let tid = TypeId(reader.read_var_u32()?);
+        let lang = reader.read_string()?;
+        let face = reader.read_string()?;
+        let arg = reader.read_var_u32()?;
+        let _: Option<u32> = extras.impl_args.insert((tid, lang, face), arg);
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let _: bool = extras.registrar_names.insert(reader.read_string()?);
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let path = reader.read_string()?;
+        let modules = read_vec_string(reader)?;
+        drop(extras.module_aliases.insert(path, modules));
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let tid = TypeId(reader.read_var_u32()?);
+        let count = reader.read_var_usize()?;
+        let mut declared = Vec::with_capacity(count.min(16_usize));
+        for _ in 0_usize..count {
+            declared.push(TypeId(reader.read_var_u32()?));
+        }
+        drop(extras.counterparts.insert(tid, declared));
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let cid = CallableId(reader.read_var_u32()?);
+        let count = reader.read_var_usize()?;
+        let mut rpcs = Vec::with_capacity(count.min(16_usize));
+        for _ in 0_usize..count {
+            rpcs.push(CallableId(reader.read_var_u32()?));
+        }
+        drop(extras.stub_methods.insert(cid, rpcs));
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let service = TypeId(reader.read_var_u32()?);
+        let implementor = TypeId(reader.read_var_u32()?);
+        extras.server_evidence.push((service, implementor));
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let root = reader.read_string()?;
+        let name = reader.read_string()?;
+        let dir = reader.read_string()?;
+        drop(extras.repo_dirs.insert((root, name), dir));
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let tid = TypeId(reader.read_var_u32()?);
+        let lang = reader.read_string()?;
+        let face = reader.read_string()?;
+        let role = decode_generated_role(reader.read_u8()?)?;
+        let _: Option<GeneratedRole> = extras.roles.insert((tid, lang, face), role);
+    }
+    for _ in 0_usize..reader.read_var_usize()? {
+        let _: bool = extras.generated_go_modules.insert(reader.read_string()?);
+    }
+    Some(extras)
 }
 
 /// Encodes the global tables payload for `symtab_tables.uhdm` (global bindings/calls and
@@ -5224,6 +6309,7 @@ fn encode_symtab_tables(index: &Workspace) -> Vec<u8> {
             write_var_u32(&mut buf, cid.0);
         }
     }
+    encode_generated_extras(&mut buf, &index.generated_extras);
 
     write_var_usize(&mut buf, index.dispatch_evidence.len());
     for &(iface, impl_id) in &index.dispatch_evidence {
@@ -5482,6 +6568,7 @@ fn decode_symtab_tables(
         }
         drop(generated_rpcs.insert((tid, lang, method), cids));
     }
+    let generated_extras = decode_generated_extras(&mut reader)?;
 
     let de_len = reader.read_var_usize()?;
     let mut dispatch_evidence = FxHashSet::default();
@@ -5562,6 +6649,7 @@ fn decode_symtab_tables(
         generated_types,
         generated_languages,
         generated_rpcs,
+        generated_extras,
         dispatch_evidence,
         mod_parents,
         workspace_trait_methods,
@@ -5594,6 +6682,112 @@ fn cleanup_stale_graph_shards(repo_dir: &Path, num_shards: usize) {
     }
     drop(fs::remove_file(repo_dir.join("symtab_tables.uhdg")));
     drop(fs::remove_file(repo_dir.join("res_overrides.uhdg")));
+    // Generation sidecars of the call DAG archives, superseded by the seal inside each file.
+    for suffix in ["all", "tp", "none"] {
+        drop(fs::remove_file(
+            repo_dir.join(format!("dag_calls_{suffix}.gen")),
+        ));
+    }
+}
+
+/// Saves the derived artefacts of the workspace state `manifest` describes: THE one function
+/// that writes them, used after a full build (`rewrite_shard` true for every shard) and after
+/// a body-only incremental run (true for the shards holding an edited file).
+///
+/// Every file is sealed with its key under the [`StateKeys`] of `manifest`, so what this call
+/// does not write stays exactly as valid as its own seal says (see the module documentation):
+///
+/// * `manifest.uhdc`, `scc_core.uhdg` and `symtab_tables.uhdm` are always written;
+/// * symbol-table shard `i` is written when `rewrite_shard[i]` (the others hold no edited file,
+///   so the seal they carry is still the one this state gives them);
+/// * `resolution`, when the run resolved calls, carries the resolution shards to write (again
+///   every one whose files changed) and the override and generated-service edges; a run that
+///   resolved nothing passes `None` and leaves those files to their seals;
+/// * `types_dag.uhdg` is written when the run built the type graph.
+fn save_derived_state(
+    repo_dir: &Path,
+    manifest: &CacheManifest,
+    index: &Workspace,
+    num_shards: usize,
+    rewrite_shard: &[bool],
+    resolution: Option<ResolutionToSave<'_>>,
+    types_dag: Option<&Dag>,
+) {
+    if fs::create_dir_all(repo_dir).is_err() {
+        return;
+    }
+    let keys = StateKeys::of(manifest);
+    let file_count = index.files.len();
+    thread::scope(|scope| {
+        let keys_ref = &keys;
+        let _h_manifest = scope.spawn(move || save_manifest(repo_dir, manifest));
+        let _h_scc = scope.spawn(move || save_scc_core(repo_dir, index, keys_ref));
+        let _h_tables = scope.spawn(move || {
+            let encoded = encode_symtab_tables(index);
+            drop(mmap_cache::save_symtab_tables_mmap(
+                &mmap_cache::symtab_tables_path(repo_dir),
+                num_shards,
+                file_count,
+                &index.interner,
+                &encoded,
+                keys_ref.symtab_tables(),
+            ));
+        });
+        if let Some(td) = types_dag {
+            let _h_td = scope.spawn(move || save_types_dag(repo_dir, td, keys_ref));
+        }
+        for s_idx in 0_usize..num_shards {
+            if !rewrite_shard.get(s_idx).copied().unwrap_or(true) {
+                continue;
+            }
+            let range = mmap_cache::shard_file_range(s_idx, file_count, num_shards);
+            let _h_sym = scope.spawn(move || {
+                drop(mmap_cache::save_symtab_shard_mmap(
+                    &mmap_cache::symtab_shard_path(repo_dir, s_idx),
+                    index,
+                    s_idx,
+                    num_shards,
+                    range,
+                    keys_ref.symtab_shard(s_idx, num_shards),
+                ));
+            });
+        }
+        if let Some(res) = resolution {
+            let _h_over = scope.spawn(move || {
+                drop(mmap_cache::save_res_overrides_mmap(
+                    &mmap_cache::res_overrides_path(repo_dir),
+                    num_shards,
+                    file_count,
+                    res.overrides,
+                    res.generated,
+                    keys_ref.res_overrides(),
+                ));
+            });
+            for (s_idx, shard) in res.shards {
+                let range = mmap_cache::shard_file_range(s_idx, file_count, num_shards);
+                let _h_res = scope.spawn(move || {
+                    drop(mmap_cache::save_res_shard_mmap(
+                        &mmap_cache::res_shard_path(repo_dir, s_idx),
+                        s_idx,
+                        num_shards,
+                        range,
+                        shard,
+                        keys_ref.res_shard(s_idx, num_shards),
+                    ));
+                });
+            }
+        }
+    });
+}
+
+/// The call-resolution part of one [`save_derived_state`] call.
+struct ResolutionToSave<'run> {
+    /// `(shard index, shard)` for every resolution shard to write.
+    shards: Vec<(usize, &'run ResolutionShard)>,
+    /// Override edges (`res_overrides.uhdm`).
+    overrides: &'run [ResolvedEdge],
+    /// Generated-service edges (`res_overrides.uhdm`).
+    generated: &'run [ResolvedEdge],
 }
 
 /// Saves the complete sharded `.uhdm` resolved-graph and symbol-table cache in parallel after a
@@ -5607,73 +6801,40 @@ pub(crate) fn save_full_resolved_cache(
     types_dag: Option<&Dag>,
 ) {
     let repo_dir = repo_cache_dir(&config.dir, root);
-    if fs::create_dir_all(&repo_dir).is_err() {
-        return;
-    }
-    let file_count = index.files.len();
     let num_shards = mmap_cache::compute_num_shards(index);
     let res_parts = resolution.map(|res| partition_resolution(index, res, num_shards));
-
-    thread::scope(|scope| {
-        let repo_ref = &repo_dir;
-        let _h_manifest = scope.spawn(move || save_manifest(repo_ref, manifest));
-        let _h_scc = scope.spawn(move || save_scc_core(repo_ref, index));
-        let _h_cleanup = scope.spawn(move || cleanup_stale_graph_shards(repo_ref, num_shards));
-        let _h_tables = scope.spawn(move || {
-            let encoded = encode_symtab_tables(index);
-            drop(mmap_cache::save_symtab_tables_mmap(
-                &mmap_cache::symtab_tables_path(repo_ref),
-                num_shards,
-                file_count,
-                &index.interner,
-                &encoded,
-            ));
-        });
-        if let Some(td) = types_dag {
-            let _h_td = scope.spawn(move || save_types_dag(repo_ref, td));
-        }
-        for s_idx in 0_usize..num_shards {
-            let range = mmap_cache::shard_file_range(s_idx, file_count, num_shards);
-            let _h_sym = scope.spawn(move || {
-                drop(mmap_cache::save_symtab_shard_mmap(
-                    &mmap_cache::symtab_shard_path(repo_ref, s_idx),
-                    index,
-                    s_idx,
-                    num_shards,
-                    range,
-                ));
-            });
-        }
-        if let Some((res_shards, overrides, proto_generated)) = &res_parts {
-            let _h_over = scope.spawn(move || {
-                drop(mmap_cache::save_res_overrides_mmap(
-                    &mmap_cache::res_overrides_path(repo_ref),
-                    num_shards,
-                    file_count,
-                    overrides,
-                    proto_generated,
-                ));
-            });
-            for (s_idx, shard) in res_shards.iter().enumerate() {
-                let range = mmap_cache::shard_file_range(s_idx, file_count, num_shards);
-                let _h_res = scope.spawn(move || {
-                    drop(mmap_cache::save_res_shard_mmap(
-                        &mmap_cache::res_shard_path(repo_ref, s_idx),
-                        s_idx,
-                        num_shards,
-                        range,
-                        shard,
-                    ));
-                });
-            }
-        }
-    });
+    cleanup_stale_graph_shards(&repo_dir, num_shards);
+    save_derived_state(
+        &repo_dir,
+        manifest,
+        index,
+        num_shards,
+        &[],
+        res_parts
+            .as_ref()
+            .map(|(shards, overrides, generated)| ResolutionToSave {
+                shards: shards.iter().enumerate().collect(),
+                overrides,
+                generated,
+            }),
+        types_dag,
+    );
 }
 
-/// Saves ONLY the dirty `.uhdm` shards and updated metadata after a body-only incremental run.
+/// Saves the state after a body-only incremental run: everything that holds a line number or a
+/// span of an edited file, and only that (see [`save_derived_state`]).
+///
+/// `resolution` is `(dirty resolution shards, override edges, generated-service edges)` when
+/// the run resolved calls. A `--layer types` run passes `None`: the resolution shards of the
+/// edited files then keep the seal of the content they were resolved from, which the next
+/// calls run cannot open, so it rebuilds.
 #[expect(
     clippy::too_many_arguments,
     reason = "incremental dirty-shard saver receives manifest, workspace, dirty shards, and optional types_dag"
+)]
+#[expect(
+    clippy::type_complexity,
+    reason = "one optional triple naming the three resolution parts written together"
 )]
 pub(crate) fn save_incremental_resolved_cache(
     config: &ParseCacheConfig,
@@ -5681,63 +6842,32 @@ pub(crate) fn save_incremental_resolved_cache(
     manifest: &CacheManifest,
     index: &Workspace,
     num_shards: usize,
-    dirty_res_shards: &[(usize, ResolutionShard)],
-    updated_overrides: Option<(&[ResolvedEdge], &[ResolvedEdge])>,
     dirty_shards: &[bool],
+    resolution: Option<(
+        &[(usize, ResolutionShard)],
+        &[ResolvedEdge],
+        &[ResolvedEdge],
+    )>,
     types_dag: Option<&Dag>,
 ) {
-    let repo_dir = repo_cache_dir(&config.dir, root);
-    if fs::create_dir_all(&repo_dir).is_err() {
-        return;
+    // A missing flag would read as "rewrite", which is right for a full save only.
+    let mut rewrite_shard = vec![false; num_shards];
+    for (flag, dirty) in rewrite_shard.iter_mut().zip(dirty_shards) {
+        *flag = *dirty;
     }
-    let file_count = index.files.len();
-    thread::scope(|scope| {
-        let repo_ref = &repo_dir;
-        let _h_manifest = scope.spawn(move || save_manifest(repo_ref, manifest));
-        let _h_scc = scope.spawn(move || save_scc_core(repo_ref, index));
-        if let Some((overrides, proto_generated)) = updated_overrides {
-            let _h_over = scope.spawn(move || {
-                drop(mmap_cache::save_res_overrides_mmap(
-                    &mmap_cache::res_overrides_path(repo_ref),
-                    num_shards,
-                    file_count,
-                    overrides,
-                    proto_generated,
-                ));
-            });
-        }
-        if let Some(td) = types_dag {
-            let _h_td = scope.spawn(move || save_types_dag(repo_ref, td));
-        }
-        for s_idx in 0_usize..num_shards {
-            if !dirty_shards.get(s_idx).copied().unwrap_or(false) {
-                continue;
-            }
-            let range = mmap_cache::shard_file_range(s_idx, file_count, num_shards);
-            let _h_sym = scope.spawn(move || {
-                drop(mmap_cache::save_symtab_shard_mmap(
-                    &mmap_cache::symtab_shard_path(repo_ref, s_idx),
-                    index,
-                    s_idx,
-                    num_shards,
-                    range,
-                ));
-            });
-        }
-        for (s_idx, shard) in dirty_res_shards {
-            let idx = *s_idx;
-            let range = mmap_cache::shard_file_range(idx, file_count, num_shards);
-            let _h_res = scope.spawn(move || {
-                drop(mmap_cache::save_res_shard_mmap(
-                    &mmap_cache::res_shard_path(repo_ref, idx),
-                    idx,
-                    num_shards,
-                    range,
-                    shard,
-                ));
-            });
-        }
-    });
+    save_derived_state(
+        &repo_cache_dir(&config.dir, root),
+        manifest,
+        index,
+        num_shards,
+        &rewrite_shard,
+        resolution.map(|(shards, overrides, generated)| ResolutionToSave {
+            shards: shards.iter().map(|(idx, shard)| (*idx, shard)).collect(),
+            overrides,
+            generated,
+        }),
+        types_dag,
+    );
 }
 
 /// Loaded state for a 0-changed cached run.
@@ -5751,20 +6881,25 @@ pub(crate) struct ZeroChangedCache {
 }
 
 /// Loads `scc_core`, `res_00..NN.uhdm` + `res_overrides.uhdm`, and optionally `types_dag` in
-/// parallel for a 0-changed run.
+/// parallel for a 0-changed run. Each must carry its seal under `keys` (the keys of the
+/// manifest that change detection just confirmed); `None` if any does not.
 pub(crate) fn load_zero_changed_cache(
     config: &ParseCacheConfig,
     root: &Path,
+    keys: &StateKeys,
     need_calls: bool,
     need_types: bool,
 ) -> Option<ZeroChangedCache> {
     let repo_dir = repo_cache_dir(&config.dir, root);
     let (ws_opt, res_opt, types_opt) = thread::scope(|scope| {
         let repo_ref = &repo_dir;
-        let h_ws = need_calls.then(|| scope.spawn(move || load_scc_core(repo_ref)));
-        let h_td = need_types.then(|| scope.spawn(move || load_types_dag(repo_ref)));
+        let h_ws = need_calls.then(|| scope.spawn(move || load_scc_core(repo_ref, keys)));
+        let h_td = need_types.then(|| scope.spawn(move || load_types_dag(repo_ref, keys)));
         let res = if need_calls {
-            mmap_cache::open_res_shards_mmap(repo_ref).map(|(shards, ovr)| {
+            mmap_cache::open_res_shards_mmap(repo_ref, keys.res_overrides(), |idx, count| {
+                keys.res_shard(idx, count)
+            })
+            .map(|(shards, ovr)| {
                 let (overrides, generated, _) = ovr.decode_and_refresh(None, None);
                 let slots: Vec<ResShardSlot> =
                     shards.into_iter().map(ResShardSlot::Mapped).collect();
@@ -5813,14 +6948,17 @@ pub(crate) struct IncrementalCache {
     pub res_shards: Vec<MmapResShard>,
     /// Zero-copy `mmap`-backed overrides & proto-generated service archive (`res_overrides.uhdm`).
     pub res_overrides: Option<MmapResOverrides>,
-    /// Cached `companion_types_dag` when `all_type_spans_unchanged` and `need_types`.
-    pub types_dag: Option<Dag>,
 }
 
-/// Opens `symtab_tables.uhdm`, `symtab_00..NN.uhdm`, `res_00..NN.uhdm`, `res_overrides.uhdm`, and
-/// optionally `types_dag` via zero-copy `mmap`, decodes `symtab` shards in parallel (with flat
-/// zero-rehash `StringInterner`), and keeps all `res` shards zero-copy `mmap`-ed so only dirty
-/// resolution shards are decoded during splice.
+/// Opens `symtab_tables.uhdm`, `symtab_00..NN.uhdm`, `res_00..NN.uhdm` and `res_overrides.uhdm`
+/// via zero-copy `mmap`, decodes `symtab` shards in parallel (with flat zero-rehash
+/// `StringInterner`), and keeps all `res` shards zero-copy `mmap`-ed so only dirty resolution
+/// shards are decoded during splice.
+///
+/// `keys` are those of the manifest on disk, that is of the state BEFORE the edits this run is
+/// about to patch in; every file must carry its seal under them, or the result is `None`. The
+/// type graph is never taken from the cache here: it holds line numbers of every file, so a
+/// run that patches files rebuilds it from the patched workspace.
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates parallel mmap shard loading, interner restore, and table assembly"
@@ -5829,14 +6967,17 @@ pub(crate) fn load_incremental_cache(
     config: &ParseCacheConfig,
     root: &Path,
     registry: &Registry,
+    keys: &StateKeys,
     need_calls: bool,
-    load_cached_types_dag: bool,
 ) -> Option<IncrementalCache> {
     let repo_dir = repo_cache_dir(&config.dir, root);
-    let tables_archive = MmapSymtabTables::open(&mmap_cache::symtab_tables_path(&repo_dir))?;
+    let tables_archive = MmapSymtabTables::open(
+        &mmap_cache::symtab_tables_path(&repo_dir),
+        keys.symtab_tables(),
+    )?;
     let num_shards = tables_archive.num_shards();
 
-    let (symtab_shards, parts_opt, res_opt, types_opt) = thread::scope(|scope| {
+    let (symtab_shards, parts_opt, res_opt) = thread::scope(|scope| {
         let repo_ref = &repo_dir;
         let tables_ref = &tables_archive;
         let h_tables = scope.spawn(move || {
@@ -5849,10 +6990,13 @@ pub(crate) fn load_incremental_cache(
                 Vec::new(),
             )
         });
-        let h_td = load_cached_types_dag.then(|| scope.spawn(move || load_types_dag(repo_ref)));
         let h_res = need_calls.then(|| {
             scope.spawn(move || {
-                let (shards, ovr) = mmap_cache::open_res_shards_mmap(repo_ref)?;
+                let (shards, ovr) = mmap_cache::open_res_shards_mmap(
+                    repo_ref,
+                    keys.res_overrides(),
+                    |idx, count| keys.res_shard(idx, count),
+                )?;
                 if shards.len() != num_shards {
                     return None;
                 }
@@ -5867,7 +7011,12 @@ pub(crate) fn load_incremental_cache(
             .map(|s_idx| {
                 scope.spawn(move || {
                     let path = mmap_cache::symtab_shard_path(repo_ref, s_idx);
-                    let mapped = MmapSymtabShard::open(&path, s_idx, num_shards)?;
+                    let mapped = MmapSymtabShard::open(
+                        &path,
+                        s_idx,
+                        num_shards,
+                        keys.symtab_shard(s_idx, num_shards),
+                    )?;
                     mapped.decode(registry)
                 })
             })
@@ -5892,17 +7041,9 @@ pub(crate) fn load_incremental_cache(
                     .map(|(shards, ovr)| (shards, Some(ovr)))
             },
         );
-        let td = h_td.and_then(|handle| {
-            handle
-                .join()
-                .unwrap_or_else(|payload| panic::resume_unwind(payload))
-        });
-        (sym_parts, tables_parts, res, td)
+        (sym_parts, tables_parts, res)
     });
 
-    if load_cached_types_dag && types_opt.is_none() {
-        return None;
-    }
     let mut parts = parts_opt?;
     let (res_shards, res_overrides) = res_opt?;
 
@@ -5935,12 +7076,12 @@ pub(crate) fn load_incremental_cache(
         num_shards,
         res_shards,
         res_overrides,
-        types_dag: types_opt,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::iter;
     use core::sync::atomic::{AtomicU64, Ordering};
     use core::time::Duration;
     use std::env;
@@ -5949,12 +7090,13 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process;
     use std::thread;
+    use std::time::UNIX_EPOCH;
 
     use super::{
         CacheStats, MAX_DELTA_FILES, ParseCacheConfig, blake3_hash, decode_extracted_file,
         encode_extracted_file, parse_base_path, parse_delta_path, parse_delta_seq, repo_cache_dir,
     };
-    use crate::pipeline::extract_from_disk_with_cache;
+    use crate::pipeline::{BoundaryMode, DagLayer, extract_from_disk_with_cache};
     use uhdiff_hir::edge::PossibleReason;
     use uhdiff_hir::hir::{
         Binding, BindingSource, CallSite, Callable, CallableKind, ContextualArg, ExportMember,
@@ -5967,6 +7109,40 @@ mod tests {
 
     /// Monotonic counter for unique temporary test directories.
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0_u64);
+
+    /// The TS/JS manifests a run read survive the manifest cache: the decoded meta maps a
+    /// specifier as the one encoded does, and another manifest text encodes differently.
+    #[test]
+    fn workspace_meta_round_trips_js_manifests() {
+        use uhdiff_hir::parse::discover::WorkspaceMeta;
+        use uhdiff_hir::parse::js_modules::JsResolution;
+        let mut meta = WorkspaceMeta::default();
+        meta.record_manifest(
+            "tsconfig.json",
+            "{ \"compilerOptions\": { \"paths\": { \"@a/*\": [\"./src/*\"] } } }",
+        );
+        meta.record_manifest("packages/c/package.json", "{ \"name\": \"@x/c\" }");
+        let mut buf = Vec::new();
+        super::encode_workspace_meta(&mut buf, &meta);
+        let mut reader = super::Reader::new(&buf);
+        let decoded = super::decode_workspace_meta(&mut reader).expect("decodes");
+        assert_eq!(decoded, meta);
+        assert!(matches!(
+            decoded.js_modules.resolve("src/b.ts", "@a/x"),
+            JsResolution::Mapped {
+                candidates: _,
+                mapping: Some(_),
+            }
+        ));
+        let mut other = meta.clone();
+        other.record_manifest(
+            "tsconfig.json",
+            "{ \"compilerOptions\": { \"paths\": { \"@b/*\": [\"./src/*\"] } } }",
+        );
+        let mut other_buf = Vec::new();
+        super::encode_workspace_meta(&mut other_buf, &other);
+        assert_ne!(buf, other_buf);
+    }
 
     /// RAII guard for a temporary directory cleaned up on drop.
     struct TempDir {
@@ -6062,6 +7238,7 @@ mod tests {
         assert_eq!(left.import_candidates, right.import_candidates);
         assert_eq!(left.member_candidates, right.member_candidates);
         assert_eq!(left.mod_candidates, right.mod_candidates);
+        assert_eq!(left.stub_for, right.stub_for);
         assert_eq!(left.module, right.module);
         assert_eq!(left.subtyping, right.subtyping);
         assert_eq!(left.flags, right.flags);
@@ -6148,6 +7325,9 @@ mod tests {
         .with_property(true)
         .with_static(false)
         .with_consumes_self(true)
+        .with_owner_is_ref(true)
+        .with_c_exported(true)
+        .with_c_abi_export(Some("c_serve".to_owned()))
         .with_visibility(Visibility::Module)
         .with_arity(true, 2_u32)
         .with_param_labels(vec![Some("request".to_owned()), None])
@@ -6211,6 +7391,8 @@ mod tests {
         .with_macro_invocation(true)
         .with_constructs_this_class(true)
         .with_function_reference(true)
+        .with_receiver_is_ref(Some(true))
+        .with_field_call(true)
         .with_contextual_arg(ContextualArg::new(span_b, 2_u32, true));
         call_site.outer_receivers = vec!["OuterServer".to_owned()];
         hir.calls = vec![call_site];
@@ -6253,6 +7435,7 @@ mod tests {
             member_candidates: vec![Vec::new(), vec!["src/util/mod.toy".to_owned()]],
             mod_candidates: vec![vec!["src/submod.toy".to_owned()]],
             module: Some("acme/server".to_owned()),
+            stub_for: vec!["src/server.toy".to_owned()],
             subtyping: Subtyping::StructuralIdentical,
             flags: FileFlags {
                 nested_simple_names: true,
@@ -6788,6 +7971,106 @@ mod tests {
         Ok(())
     }
 
+    /// Runs `git -C <root> <args>` with a fixed identity, failing on a non-zero exit.
+    fn run_git(root: &Path, args: &[&str]) -> io::Result<()> {
+        let out = process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.test")
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ))
+        }
+    }
+
+    /// PIPE-1: in a git repository whose `HEAD` matches the cache, edits to files git does not
+    /// track (untracked or ignored) are detected; the cached graph equals the uncached one.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "integration test verifies JSON parity across cache modes"
+    )]
+    fn cached_graph_sees_edits_to_untracked_and_ignored_files() -> io::Result<()> {
+        let repo = TempDir::new("untracked_repo");
+        let cache = TempDir::new("untracked_cache");
+        let root = repo.path();
+        fs::create_dir_all(root.join("gen"))?;
+        fs::write(root.join("a.rtoy"), "fn main\ncall helper\n")?;
+        fs::write(root.join(".gitignore"), "gen/\n")?;
+        run_git(root, &["init", "-q", "-b", "main"])?;
+        run_git(root, &["add", "a.rtoy", ".gitignore"])?;
+        run_git(root, &["commit", "-q", "-m", "init"])?;
+        // `b.rtoy` stays untracked; `gen/g.rtoy` is ignored.
+        fs::write(root.join("b.rtoy"), "fn helper\nfn other\n")?;
+        fs::write(root.join("gen/g.rtoy"), "fn generated\n")?;
+
+        let mut registry = Registry::new();
+        registry.register(RichToyAdapter);
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        let (warm, _) = run_dag_json(root, &registry, Some(&cfg))?;
+        let (cold, _) = run_dag_json(root, &registry, None)?;
+        assert_eq!(warm, cold);
+
+        fs::write(root.join("b.rtoy"), "fn helper\n")?;
+        fs::write(root.join("gen/g.rtoy"), "fn generated_v2\n")?;
+        let (cached, _) = run_dag_json(root, &registry, Some(&cfg))?;
+        let (fresh, _) = run_dag_json(root, &registry, None)?;
+        let cached_text = String::from_utf8_lossy(&cached).into_owned();
+        assert!(!cached_text.contains("b.rtoy::other"), "{cached_text}");
+        assert!(
+            cached_text.contains("gen/g.rtoy::generated_v2"),
+            "{cached_text}"
+        );
+        assert_eq!(cached, fresh);
+        Ok(())
+    }
+
+    /// PIPE-9: with `verify_content_hash`, a same-size edit that keeps the file's old mtime is
+    /// detected; the cached graph equals the uncached one.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "integration test verifies JSON parity across cache modes"
+    )]
+    fn verify_content_hash_detects_same_size_edits_with_preserved_mtime() -> io::Result<()> {
+        let repo = TempDir::new("verify_hash_repo");
+        let cache = TempDir::new("verify_hash_cache");
+        let root = repo.path();
+        let path = root.join("a.rtoy");
+        let old_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::write(&path, "fn main\ncall aaaaaa\nfn aaaaaa\nfn bbbbbb\n")?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(old_mtime)?;
+
+        let mut registry = Registry::new();
+        registry.register(RichToyAdapter);
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf()).with_verify_content_hash(true);
+        let (warm, _) = run_dag_json(root, &registry, Some(&cfg))?;
+        let (cold, _) = run_dag_json(root, &registry, None)?;
+        assert_eq!(warm, cold);
+
+        fs::write(&path, "fn main\ncall bbbbbb\nfn aaaaaa\nfn bbbbbb\n")?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(old_mtime)?;
+        let (cached, _) = run_dag_json(root, &registry, Some(&cfg))?;
+        let (fresh, _) = run_dag_json(root, &registry, None)?;
+        assert_ne!(fresh, cold);
+        assert_eq!(cached, fresh);
+        Ok(())
+    }
+
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
@@ -6860,6 +8143,10 @@ mod tests {
         let dir = TempDir::new("mmap_dirty_only");
         let num_shards = 4_usize;
         let file_count = 40_usize;
+        let shard_seal = |idx: usize, _count: usize| {
+            super::Seal::new(super::KIND_RES_SHARD, u64::try_from(idx).unwrap_or(0))
+        };
+        let overrides_seal = super::Seal::new(super::KIND_RES_OVERRIDES, 7);
 
         for s_idx in 0_usize..num_shards {
             let range = mmap_cache::shard_file_range(s_idx, file_count, num_shards);
@@ -6873,6 +8160,7 @@ mod tests {
                 }],
                 externals: Vec::new(),
                 unresolved: Vec::new(),
+                opaque: Vec::new(),
             };
             mmap_cache::save_res_shard_mmap(
                 &mmap_cache::res_shard_path(dir.path(), s_idx),
@@ -6880,6 +8168,7 @@ mod tests {
                 num_shards,
                 range,
                 &shard,
+                shard_seal(s_idx, num_shards),
             )?;
         }
         mmap_cache::save_res_overrides_mmap(
@@ -6888,6 +8177,7 @@ mod tests {
             file_count,
             &[],
             &[],
+            overrides_seal,
         )?;
 
         let clean_before: Vec<Vec<u8>> = [0_usize, 2_usize, 3_usize]
@@ -6906,6 +8196,14 @@ mod tests {
             }],
             externals: Vec::new(),
             unresolved: Vec::new(),
+            opaque: vec![super::OpaqueChain {
+                file: "a.go".to_owned(),
+                line: 7,
+                expression: "client.Get().Do()".to_owned(),
+                head: "ext::example.com/sdk.Client.Get".to_owned(),
+                kind: super::ExternalKind::Dependency,
+                calls: 1,
+            }],
         };
         mmap_cache::save_res_shard_mmap(
             &mmap_cache::res_shard_path(dir.path(), 1),
@@ -6913,14 +8211,37 @@ mod tests {
             num_shards,
             mmap_cache::shard_file_range(1, file_count, num_shards),
             &updated_shard,
+            shard_seal(1, num_shards),
         )?;
 
+        // A shard is opened only under the seal it was written with: another key (the state
+        // moved on), another kind (a different artefact renamed over it) and another shard's
+        // seal are all misses.
+        let other_key = |idx: usize, _count: usize| {
+            super::Seal::new(super::KIND_RES_SHARD, u64::try_from(idx).unwrap_or(0) ^ 1)
+        };
+        assert!(mmap_cache::open_res_shards_mmap(dir.path(), overrides_seal, other_key).is_none());
+        assert!(
+            mmap_cache::open_res_shards_mmap(
+                dir.path(),
+                super::Seal::new(super::KIND_SYMTAB_TABLES, 7),
+                shard_seal
+            )
+            .is_none()
+        );
+
         let (opened, _ovr) =
-            mmap_cache::open_res_shards_mmap(dir.path()).expect("open 4 mmap res shards");
+            mmap_cache::open_res_shards_mmap(dir.path(), overrides_seal, shard_seal)
+                .expect("open 4 mmap res shards");
         assert_eq!(opened.len(), 4);
         assert_eq!(opened[1].edges().len(), 1);
         assert_eq!(opened[1].edges()[0].to_callable, 99);
         assert_eq!(opened[1].edges()[0].line, 42);
+        // The opaque chain steps round-trip through the shard's flat section, and
+        // `--boundaries none` drops them with the boundaries.
+        assert_eq!(opened[1].decode_to_shard().opaque, updated_shard.opaque);
+        assert_eq!(opened[1].decode_filtered(BoundaryMode::None).opaque, []);
+        assert_eq!(opened[0].decode_to_shard().opaque, []);
 
         for (pos, idx) in [0_usize, 2_usize, 3_usize].into_iter().enumerate() {
             let after = fs::read(mmap_cache::res_shard_path(dir.path(), idx))?;
@@ -6966,9 +8287,17 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let keys = super::StateKeys::of(
+                &super::load_manifest(&repo_cache).expect("manifest of the cached state"),
+            );
+            assert!(
+                super::load_incremental_cache(&cfg, repo.path(), &registry, &keys, true).is_some(),
+                "the cache is whole before {} is damaged",
+                corrupt_path.display()
+            );
             fs::write(&corrupt_path, b"TRUNCATED_OR_CORRUPT_UHDM")?;
             assert!(
-                super::load_incremental_cache(&cfg, repo.path(), &registry, true, false).is_none()
+                super::load_incremental_cache(&cfg, repo.path(), &registry, &keys, true).is_none()
             );
             // Trigger a body edit so the incremental path runs and gracefully rebuilds.
             fs::write(
@@ -6979,6 +8308,1005 @@ mod tests {
             let (recovered, _) = run_dag_json(repo.path(), &registry, Some(&cfg))?;
             assert_eq!(recovered, expected_after);
         }
+        Ok(())
+    }
+
+    /// One way of asking for a graph: every flag that reaches the cache.
+    #[derive(Debug, Clone, Copy)]
+    struct Mode {
+        /// `--layer`.
+        layer: DagLayer,
+        /// `--boundaries`.
+        boundaries: BoundaryMode,
+        /// Not `--exclude-tests`.
+        include_tests: bool,
+        /// `--binary` rather than `--json`.
+        binary: bool,
+    }
+
+    impl Mode {
+        /// The plain call graph as JSON.
+        const CALLS: Self = Self {
+            layer: DagLayer::Calls,
+            boundaries: BoundaryMode::All,
+            include_tests: true,
+            binary: false,
+        };
+        /// The type graph as JSON.
+        const TYPES: Self = Self {
+            layer: DagLayer::Types,
+            ..Self::CALLS
+        };
+        /// Both layers as JSON.
+        const BOTH: Self = Self {
+            layer: DagLayer::Both,
+            ..Self::CALLS
+        };
+        /// The call graph without boundaries.
+        const NO_BOUNDARIES: Self = Self {
+            boundaries: BoundaryMode::None,
+            ..Self::CALLS
+        };
+        /// The call graph in the binary format (streamed straight from the cache when warm).
+        const BINARY: Self = Self {
+            binary: true,
+            ..Self::CALLS
+        };
+
+        /// The `pick`-th of all 36 flag combinations.
+        fn nth(pick: u64) -> Self {
+            // Digit `nth` of `pick` written in the mixed radix 3, 3, 2, 2.
+            let digit = |divisor: u64, radix: u64| {
+                let shifted = pick.checked_div(divisor).unwrap_or(0);
+                usize::try_from(shifted.checked_rem(radix).unwrap_or(0)).unwrap_or(0)
+            };
+            let layer = [DagLayer::Calls, DagLayer::Types, DagLayer::Both][digit(1, 3)];
+            let boundaries = [
+                BoundaryMode::All,
+                BoundaryMode::ThirdParty,
+                BoundaryMode::None,
+            ][digit(3, 3)];
+            Self {
+                layer,
+                boundaries,
+                include_tests: digit(9, 2) == 0,
+                binary: digit(18, 2) == 1,
+            }
+        }
+    }
+
+    /// The output of one graph run over `root` in `mode`, through `cache` if given.
+    fn run_mode(
+        root: &Path,
+        registry: &Registry,
+        cache: Option<&ParseCacheConfig>,
+        mode: Mode,
+    ) -> io::Result<Vec<u8>> {
+        use crate::pipeline::{
+            DagOptions, build_and_visit_borrowed_dag_with_cache, build_and_write_binary_dag,
+        };
+
+        let mut opts = DagOptions::new(mode.include_tests);
+        opts.layer = mode.layer;
+        opts.boundaries = mode.boundaries;
+        opts.cache = cache.cloned();
+        if mode.binary {
+            let mut out = Vec::new();
+            // What the binary form leaves to the caller is part of the run's answer too.
+            let summary = build_and_write_binary_dag(root, registry, &opts, &mut out)?;
+            out.extend_from_slice(format!("{summary:?}").as_bytes());
+            return Ok(out);
+        }
+        let (json_res, _stats) =
+            build_and_visit_borrowed_dag_with_cache(root, registry, &opts, None, |dag| {
+                let mut buf = Vec::new();
+                let res = dag.write_compact_json(&mut buf);
+                res.map(|()| buf)
+            })?;
+        json_res
+    }
+
+    /// THE property of the cache: a cached run prints exactly what an uncached run prints.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "a test helper: I/O errors propagate, a divergence is the test's failure"
+    )]
+    fn assert_cached_is_fresh(
+        root: &Path,
+        registry: &Registry,
+        cfg: &ParseCacheConfig,
+        mode: Mode,
+        context: &str,
+    ) -> io::Result<()> {
+        let cached = run_mode(root, registry, Some(cfg), mode)?;
+        let fresh = run_mode(root, registry, None, mode)?;
+        if cached != fresh {
+            // Show where they part, not two whole graphs.
+            let at = cached
+                .iter()
+                .zip(&fresh)
+                .position(|(left, right)| left != right)
+                .unwrap_or_else(|| cached.len().min(fresh.len()));
+            let around = |bytes: &[u8]| {
+                let from = at.saturating_sub(120);
+                let to = bytes.len().min(at.saturating_add(120));
+                String::from_utf8_lossy(&bytes[from..to]).into_owned()
+            };
+            panic!(
+                "cached output differs from uncached output {context} ({mode:?}) at byte {at}\n\
+                 cached: ..{}..\nfresh:  ..{}..",
+                around(&cached),
+                around(&fresh),
+            );
+        }
+        Ok(())
+    }
+
+    /// A registry holding the [`RichToyAdapter`].
+    fn toy_registry() -> Registry {
+        let mut registry = Registry::new();
+        registry.register(RichToyAdapter);
+        registry
+    }
+
+    /// Moves this thread's cache clock `secs` forward for the life of the guard, so files a
+    /// test has just written are outside the racy window (see `test_clock_skew_secs`).
+    struct ClockSkew;
+
+    impl ClockSkew {
+        /// Sets the skew.
+        fn set(secs: u64) -> Self {
+            super::TEST_CLOCK_SKEW_SECS.with(|skew| skew.set(secs));
+            Self
+        }
+    }
+
+    impl Drop for ClockSkew {
+        fn drop(&mut self) {
+            super::TEST_CLOCK_SKEW_SECS.with(|skew| skew.set(0_u64));
+        }
+    }
+
+    /// Lets the filesystem clock tick, so two writes around this call never share a change
+    /// time (some kernels stamp files at 4-10 ms granularity).
+    fn let_fs_clock_tick() {
+        thread::sleep(Duration::from_millis(25_u64));
+    }
+
+    /// PIPE3-1: a cached `--layer types` run after an edit resolves no call. The resolution an
+    /// earlier calls run left in the cache was computed for other callable ids, and the next
+    /// cached calls run must not apply it to the new workspace.
+    #[test]
+    fn a_types_run_leaves_no_resolution_of_an_older_state_behind() -> io::Result<()> {
+        let repo = TempDir::new("types_then_calls_repo");
+        let cache = TempDir::new("types_then_calls_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+
+        // Full rebuild on the types run: a new file that sorts first renumbers every callable.
+        fs::write(root.join("a.rtoy"), "fn main\ncall helper\n")?;
+        fs::write(root.join("b.rtoy"), "fn helper\n")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "cold")?;
+        fs::write(root.join("0.rtoy"), "fn first\n")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::TYPES, "types run after add")?;
+        assert_cached_is_fresh(
+            root,
+            &registry,
+            &cfg,
+            Mode::CALLS,
+            "calls run after types run",
+        )?;
+        assert_cached_is_fresh(
+            root,
+            &registry,
+            &cfg,
+            Mode::BINARY,
+            "binary after types run",
+        )?;
+
+        // Body-only incremental types run: the call moves a line and changes its target.
+        fs::write(root.join("a.rtoy"), "fn main\n// note\ncall first\n")?;
+        assert_cached_is_fresh(
+            root,
+            &registry,
+            &cfg,
+            Mode::TYPES,
+            "types run after body edit",
+        )?;
+        assert_cached_is_fresh(
+            root,
+            &registry,
+            &cfg,
+            Mode::CALLS,
+            "calls run after body edit",
+        )?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::BOTH, "both after body edit")?;
+        Ok(())
+    }
+
+    /// PIPE3-2: a cached calls run after an edit builds no type graph. The one an earlier types
+    /// run left in the cache describes the previous revision, and the next cached types run
+    /// must not print it: on the full-rebuild path (a type deleted) or the body-only
+    /// incremental path (a type moved down a line).
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn a_calls_run_leaves_no_type_graph_of_an_older_state_behind() -> io::Result<()> {
+        let repo = TempDir::new("calls_then_types_repo");
+        let cache = TempDir::new("calls_then_types_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+
+        fs::write(
+            root.join("m.rtoy"),
+            "type Repo\nfn save\ntype Cache\nfn get\n",
+        )?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::TYPES, "cold")?;
+        fs::write(root.join("m.rtoy"), "type Cache\nfn get\n")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "calls run after delete")?;
+        assert_cached_is_fresh(
+            root,
+            &registry,
+            &cfg,
+            Mode::TYPES,
+            "types run after calls run",
+        )?;
+
+        fs::write(root.join("m.rtoy"), "// c\ntype Cache\nfn get\n")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "calls run after shift")?;
+        let shifted = run_mode(root, &registry, Some(&cfg), Mode::TYPES)?;
+        assert_eq!(shifted, run_mode(root, &registry, None, Mode::TYPES)?);
+        assert!(
+            String::from_utf8_lossy(&shifted).contains(r#""start_line":2"#),
+            "the type graph names the type's new line: {}",
+            String::from_utf8_lossy(&shifted)
+        );
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::BOTH, "both after shift")?;
+        Ok(())
+    }
+
+    /// PIPE3-4: the key of a cached graph covers the path of every file, not just the content:
+    /// after a pure rename, the archive of a `--boundaries` mode that has not run since is
+    /// not served with the old file name.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn a_rename_invalidates_the_graph_of_every_boundary_mode() -> io::Result<()> {
+        let repo = TempDir::new("rename_repo");
+        let cache = TempDir::new("rename_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+
+        fs::write(root.join("a.rtoy"), "fn run\ncall helper\n")?;
+        fs::write(root.join("util.rtoy"), "fn helper\n")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::NO_BOUNDARIES, "cold")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "cold")?;
+        fs::rename(root.join("util.rtoy"), root.join("util2.rtoy"))?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "after rename")?;
+        let renamed = run_mode(root, &registry, Some(&cfg), Mode::NO_BOUNDARIES)?;
+        assert!(
+            String::from_utf8_lossy(&renamed).contains("util2.rtoy::helper"),
+            "{}",
+            String::from_utf8_lossy(&renamed)
+        );
+        assert_eq!(
+            renamed,
+            run_mode(root, &registry, None, Mode::NO_BOUNDARIES)?
+        );
+        // Two files swapping names keep the path set and both contents.
+        fs::rename(root.join("a.rtoy"), root.join("tmp.rtoy"))?;
+        fs::rename(root.join("util2.rtoy"), root.join("a.rtoy"))?;
+        fs::rename(root.join("tmp.rtoy"), root.join("util2.rtoy"))?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::BINARY, "after swap")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::NO_BOUNDARIES, "after swap")?;
+        Ok(())
+    }
+
+    /// PIPE3-4: without `--cache-verify-hash`, an edit that keeps a file's size and restores
+    /// its modification time (`touch -r`, `cp -p`) is seen, through the change time; and so is
+    /// an edit made in the same second as the run that cached the file (the racy case), on a
+    /// file whose timestamps have whole-second granularity.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn same_size_edits_with_a_restored_mtime_are_seen_by_the_stat_tier() -> io::Result<()> {
+        let repo = TempDir::new("stat_tier_repo");
+        let cache = TempDir::new("stat_tier_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        let path = root.join("a.rtoy");
+        let old_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let write = |target: &str| -> io::Result<()> {
+            fs::write(
+                &path,
+                format!("fn main\ncall {target}\nfn aaaaaa\nfn bbbbbb\n"),
+            )?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(old_mtime)
+        };
+
+        // Racy: everything happens inside one second; the cache trusts no timestamp.
+        write("aaaaaa")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "cold")?;
+        write("bbbbbb")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "racy same-size edit")?;
+
+        // Not racy: the run believes it happens ten seconds later, so the file is trusted by
+        // its stat identity, which the edit changes even though size and mtime are the same.
+        let _skew = ClockSkew::set(10_u64);
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "settle")?;
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::CALLS, "warm")?;
+        let_fs_clock_tick();
+        write("aaaaaa")?;
+        let edited = run_mode(root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert_eq!(edited, run_mode(root, &registry, None, Mode::CALLS)?);
+        assert_cached_is_fresh(root, &registry, &cfg, Mode::BINARY, "after stat-tier edit")?;
+        // An inode swap (`mv new old`) with the same size and mtime.
+        let_fs_clock_tick();
+        let staged = root.join("staged.tmp");
+        fs::write(&staged, "fn main\ncall bbbbbb\nfn aaaaaa\nfn bbbbbb\n")?;
+        fs::File::options()
+            .write(true)
+            .open(&staged)?
+            .set_modified(old_mtime)?;
+        fs::rename(&staged, &path)?;
+        let swapped = run_mode(root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert_ne!(swapped, edited);
+        assert_eq!(swapped, run_mode(root, &registry, None, Mode::CALLS)?);
+        Ok(())
+    }
+
+    /// PIPE3-6: git vouches for a tracked file it reports clean, and for nothing else. A
+    /// committed symlink is clean whatever its target holds, and a file flagged
+    /// assume-unchanged is clean whatever it holds itself; the cache checks both itself.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn the_git_fast_path_checks_what_git_cannot_vouch_for() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let work = TempDir::new("git_symlink_work");
+        let cache = TempDir::new("git_symlink_cache");
+        let root = work.path().join("root");
+        let outside = work.path().join("outside");
+        fs::create_dir_all(root.join("real"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("lib.rtoy"), "fn helper\nfn other\n")?;
+        symlink("../outside/lib.rtoy", root.join("lib.rtoy"))?;
+        fs::write(root.join("real/m.rtoy"), "fn inner\n")?;
+        symlink("real/m.rtoy", root.join("link.rtoy"))?;
+        fs::write(root.join("a.rtoy"), "fn main\ncall helper\n")?;
+        fs::write(root.join("quiet.rtoy"), "fn quiet\n")?;
+        // A directory symlink (here a cycle) is never followed, cached or not.
+        symlink("..", root.join("real/up"))?;
+        run_git(&root, &["init", "-q", "-b", "main"])?;
+        run_git(&root, &["add", "-A"])?;
+        run_git(&root, &["commit", "-q", "-m", "init"])?;
+
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        // Ten seconds "later": nothing below is saved by the racy window.
+        let _skew = ClockSkew::set(10_u64);
+        assert_cached_is_fresh(&root, &registry, &cfg, Mode::CALLS, "cold")?;
+        assert_cached_is_fresh(&root, &registry, &cfg, Mode::CALLS, "warm")?;
+        let cold = run_mode(&root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert!(
+            !String::from_utf8_lossy(&cold).contains("real/up"),
+            "a directory symlink is not followed"
+        );
+
+        // The target of a link, outside the repository.
+        let_fs_clock_tick();
+        fs::write(outside.join("lib.rtoy"), "fn helper2\n")?;
+        let after_outside = run_mode(&root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert_ne!(after_outside, cold);
+        assert_eq!(
+            after_outside,
+            run_mode(&root, &registry, None, Mode::CALLS)?
+        );
+
+        // The target of a link, inside the repository: git reports the target, not the link.
+        let_fs_clock_tick();
+        fs::write(root.join("real/m.rtoy"), "fn inner2\n")?;
+        let after_inside = run_mode(&root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert!(
+            String::from_utf8_lossy(&after_inside).contains("link.rtoy::inner2"),
+            "{}",
+            String::from_utf8_lossy(&after_inside)
+        );
+        assert_eq!(after_inside, run_mode(&root, &registry, None, Mode::CALLS)?);
+
+        // A file git was told to assume unchanged.
+        run_git(&root, &["update-index", "--assume-unchanged", "quiet.rtoy"])?;
+        assert_cached_is_fresh(&root, &registry, &cfg, Mode::CALLS, "flagged")?;
+        let_fs_clock_tick();
+        fs::write(root.join("quiet.rtoy"), "fn loud\n")?;
+        let after_flagged = run_mode(&root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert!(
+            String::from_utf8_lossy(&after_flagged).contains("quiet.rtoy::loud"),
+            "{}",
+            String::from_utf8_lossy(&after_flagged)
+        );
+        assert_eq!(
+            after_flagged,
+            run_mode(&root, &registry, None, Mode::CALLS)?
+        );
+
+        // A commit moves HEAD: the next run walks, adopts the new HEAD, and the one after is
+        // back on the fast path with the same answers.
+        run_git(&root, &["add", "-A"])?;
+        run_git(&root, &["commit", "-q", "-m", "second"])?;
+        assert_cached_is_fresh(&root, &registry, &cfg, Mode::CALLS, "after commit")?;
+        let_fs_clock_tick();
+        fs::write(root.join("a.rtoy"), "fn main\ncall helper2\ncall inner2\n")?;
+        assert_cached_is_fresh(&root, &registry, &cfg, Mode::CALLS, "edit after commit")?;
+        run_git(&root, &["checkout", "-q", "--", "a.rtoy"])?;
+        assert_cached_is_fresh(&root, &registry, &cfg, Mode::CALLS, "revert to HEAD")?;
+        Ok(())
+    }
+
+    /// Every file of the cache directory as `(path, bytes)`, sorted.
+    fn snapshot_dir(dir: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                let bytes = fs::read(&path)?;
+                out.push((path, bytes));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Puts `dir` back to exactly `snapshot`.
+    fn restore_dir(dir: &Path, snapshot: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
+        fs::remove_dir_all(dir)?;
+        fs::create_dir_all(dir)?;
+        for (path, bytes) in snapshot {
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// A small deterministic generator (`SplitMix64`) for the pseudo-random tests.
+    struct Rng(u64);
+
+    impl Rng {
+        /// The next 64 pseudo-random bits.
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^ (mixed >> 31)
+        }
+
+        /// A pseudo-random index below `bound` (`0` for a `bound` of zero).
+        fn below(&mut self, bound: usize) -> usize {
+            let drawn = self
+                .next()
+                .checked_rem(u64::try_from(bound).unwrap_or(1))
+                .unwrap_or(0);
+            usize::try_from(drawn).unwrap_or(0)
+        }
+    }
+
+    /// PIPE3-9: every cache file is sealed with a checksum of all of it, so a flipped, zeroed
+    /// or missing byte anywhere in any file is a miss and a rebuild: never a different graph,
+    /// never an error. Covers the archive a warm `--binary` run streams out without decoding.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn a_damaged_cache_file_is_rebuilt_never_trusted() -> io::Result<()> {
+        let repo = TempDir::new("damage_repo");
+        let cache = TempDir::new("damage_cache");
+        let root = repo.path();
+        for idx in 0_usize..6_usize {
+            let next = if idx == 5 { 0 } else { idx.saturating_add(1) };
+            fs::write(
+                root.join(format!("f_{idx}.rtoy")),
+                format!("type T{idx}\nfn g_{idx}\ncall g_{next}\n"),
+            )?;
+        }
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        let modes = [Mode::CALLS, Mode::BINARY, Mode::TYPES, Mode::NO_BOUNDARIES];
+        let mut fresh = Vec::new();
+        for mode in modes {
+            fresh.push(run_mode(root, &registry, None, mode)?);
+            assert_cached_is_fresh(root, &registry, &cfg, mode, "cold")?;
+            assert_cached_is_fresh(root, &registry, &cfg, mode, "warm")?;
+        }
+        let repo_cache = repo_cache_dir(cache.path(), root);
+        let whole = snapshot_dir(&repo_cache)?;
+        assert!(
+            whole.len() >= 8,
+            "manifest, parse pack, scc core, types DAG, symtab, resolution and two call DAGs: {:?}",
+            whole.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+
+        let mut rng = Rng(7);
+        for (path, bytes) in &whole {
+            let middle = bytes.len().checked_div(2).unwrap_or(0);
+            let mut damages: Vec<Vec<u8>> = vec![
+                Vec::new(),
+                bytes[..middle].to_vec(),
+                vec![0_u8; bytes.len()],
+            ];
+            let mut positions = vec![0_usize, middle, bytes.len().saturating_sub(1)];
+            // Every byte of the seal, and a few anywhere.
+            positions.extend(bytes.len().saturating_sub(32)..bytes.len());
+            positions.extend(iter::repeat_with(|| rng.below(bytes.len())).take(6));
+            for pos in positions {
+                let mut flipped = bytes.clone();
+                flipped[pos] ^= 0x5a;
+                damages.push(flipped);
+            }
+            for (damage_idx, damaged) in damages.into_iter().enumerate() {
+                restore_dir(&repo_cache, &whole)?;
+                fs::write(path, &damaged)?;
+                // One mode per damage, in rotation: each reads a different set of files.
+                let pick = damage_idx.checked_rem(modes.len()).unwrap_or(0);
+                let got = run_mode(root, &registry, Some(&cfg), modes[pick])?;
+                assert!(
+                    got == fresh[pick],
+                    "damage #{damage_idx} to {} changed the {:?} output",
+                    path.display(),
+                    modes[pick]
+                );
+                // And the run repaired what it needed: the next one agrees too.
+                assert_eq!(
+                    run_mode(root, &registry, Some(&cfg), modes[pick])?,
+                    fresh[pick]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// PIPE3-3: a source file the graph cannot hold is listed with the reason, in the cached
+    /// and the uncached run alike, on every path of the cache (cold, warm, incremental); a
+    /// file that is merely not UTF-8 is indexed; and once the file is fixed the list is gone.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn a_file_the_graph_cannot_hold_is_listed_and_a_non_utf8_file_is_indexed() -> io::Result<()> {
+        let repo = TempDir::new("skipped_repo");
+        let cache = TempDir::new("skipped_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        fs::write(root.join("a.rtoy"), "fn main\ncall helper\n")?;
+        fs::write(root.join("latin.rtoy"), b"// caf\xe9 \xff\nfn helper\n")?;
+        fs::write(root.join("bin.rtoy"), b"fn hidden\n\x00\n")?;
+
+        let modes = [Mode::CALLS, Mode::TYPES, Mode::BOTH, Mode::BINARY];
+        for mode in modes {
+            assert_cached_is_fresh(root, &registry, &cfg, mode, "cold")?;
+            assert_cached_is_fresh(root, &registry, &cfg, mode, "warm")?;
+        }
+        let listed = r#""skipped_files":[{"file":"bin.rtoy","reason":"binary content"}]"#;
+        for mode in [Mode::CALLS, Mode::TYPES] {
+            let out = run_mode(root, &registry, Some(&cfg), mode)?;
+            let json = String::from_utf8_lossy(&out);
+            assert!(json.contains(listed), "{mode:?}: {json}");
+            assert!(json.contains(r#""skipped_files":1}"#), "{mode:?}: {json}");
+            assert!(!json.contains("hidden"), "{mode:?}: {json}");
+        }
+        let calls = run_mode(root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert!(
+            String::from_utf8_lossy(&calls).contains("latin.rtoy::helper"),
+            "a file that is not UTF-8 is decoded, not dropped: {}",
+            String::from_utf8_lossy(&calls)
+        );
+        let binary = run_mode(root, &registry, Some(&cfg), Mode::BINARY)?;
+        assert!(
+            String::from_utf8_lossy(&binary).contains(r#"reason: "binary content""#),
+            "the binary form's summary names the skipped file"
+        );
+
+        // A body edit next to the skipped file: the incremental path lists it too.
+        fs::write(root.join("a.rtoy"), "fn main\n// note\ncall helper\n")?;
+        for mode in modes {
+            assert_cached_is_fresh(root, &registry, &cfg, mode, "after a body edit")?;
+        }
+        let incremental = run_mode(root, &registry, Some(&cfg), Mode::CALLS)?;
+        assert!(String::from_utf8_lossy(&incremental).contains(listed));
+
+        // The file is fixed: it is indexed and nothing is listed.
+        fs::write(root.join("bin.rtoy"), "fn hidden\n")?;
+        for mode in modes {
+            assert_cached_is_fresh(root, &registry, &cfg, mode, "after the fix")?;
+        }
+        let fixed = run_mode(root, &registry, Some(&cfg), Mode::CALLS)?;
+        let fixed_json = String::from_utf8_lossy(&fixed);
+        assert!(!fixed_json.contains("skipped_files"), "{fixed_json}");
+        assert!(fixed_json.contains("bin.rtoy::hidden"), "{fixed_json}");
+        Ok(())
+    }
+
+    /// A cached incremental run once kept `interface` and `generated` boundaries under
+    /// `--boundaries third-party` while an uncached run kept `dependency` ones only. Both
+    /// now ask one function, which follows the documented meaning.
+    #[test]
+    fn third_party_boundaries_are_dependencies_only() {
+        use crate::mmap_cache::keep_ext_kind;
+        use uhdiff_hir::edge::ExternalKind;
+
+        for kind in [
+            ExternalKind::Stdlib,
+            ExternalKind::Dependency,
+            ExternalKind::Interface,
+            ExternalKind::Generated,
+        ] {
+            assert!(keep_ext_kind(kind, BoundaryMode::All), "{kind:?}");
+            assert!(!keep_ext_kind(kind, BoundaryMode::None), "{kind:?}");
+            assert_eq!(
+                keep_ext_kind(kind, BoundaryMode::ThirdParty),
+                kind == ExternalKind::Dependency,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// PIPE3-5. `--exclude-tests` leaves the declarations of a test file out of the graph but
+    /// knows the file is there: a production call into it is not a call out of the
+    /// workspace, `files_indexed` does not count it, and switching the flag back and forth
+    /// on one cache gives what an uncached run gives.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assertions alongside `?` I/O setup"
+    )]
+    fn excluded_test_code_is_left_out_not_mistaken_for_a_dependency() -> io::Result<()> {
+        let repo = TempDir::new("exclude_tests_repo");
+        let cache = TempDir::new("exclude_tests_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        fs::write(root.join("a.rtoy"), "fn main\ncall helper\ncall other\n")?;
+        fs::write(root.join("b.rtoy"), "fn other\n")?;
+        fs::write(root.join("h_test.rtoy"), "fn helper\ncall other\n")?;
+
+        let with_tests = Mode::CALLS;
+        let without_tests = Mode {
+            include_tests: false,
+            ..Mode::CALLS
+        };
+        for round in ["cold", "warm"] {
+            for mode in [without_tests, with_tests, Mode::TYPES, without_tests] {
+                assert_cached_is_fresh(root, &registry, &cfg, mode, round)?;
+            }
+        }
+        let excluded = run_mode(root, &registry, Some(&cfg), without_tests)?;
+        let excluded_json = String::from_utf8_lossy(&excluded);
+        assert!(
+            !excluded_json.contains("h_test.rtoy"),
+            "no node, edge or boundary names the excluded file: {excluded_json}"
+        );
+        assert!(!excluded_json.contains("ext::"), "{excluded_json}");
+        assert!(
+            excluded_json.contains(r#""files_indexed":2,"#),
+            "{excluded_json}"
+        );
+        let included = run_mode(root, &registry, Some(&cfg), with_tests)?;
+        let included_json = String::from_utf8_lossy(&included);
+        assert!(
+            included_json.contains(r#""to":"h_test.rtoy::helper""#),
+            "{included_json}"
+        );
+        assert!(
+            included_json.contains(r#""files_indexed":3,"#),
+            "{included_json}"
+        );
+
+        // An edit to the test file is seen by a run that includes tests, and changes
+        // nothing in one that does not.
+        fs::write(root.join("h_test.rtoy"), "fn helper\n// note\ncall other\n")?;
+        assert_cached_is_fresh(root, &registry, &cfg, without_tests, "after a test edit")?;
+        assert_eq!(
+            run_mode(root, &registry, Some(&cfg), without_tests)?,
+            excluded
+        );
+        assert_cached_is_fresh(root, &registry, &cfg, with_tests, "after a test edit")?;
+        Ok(())
+    }
+
+    /// One file of the pseudo-random workspace: its content is a function of these.
+    #[derive(Debug, Clone)]
+    struct ToyFile {
+        /// File name.
+        name: String,
+        /// Number that names its type and function.
+        ident: usize,
+        /// The single digit its function calls (`work_<digit>`): changing it keeps the size.
+        target: usize,
+        /// Comment lines before the declarations (a body-only edit that moves every line).
+        shift: usize,
+        /// Extra functions (a signature edit).
+        extra: usize,
+        /// `1`: a comment that is not UTF-8 (the file is still indexed); `2`: a NUL byte (the
+        /// file is skipped as binary); otherwise plain.
+        taint: usize,
+    }
+
+    impl ToyFile {
+        /// The file's bytes.
+        fn render(&self) -> Vec<u8> {
+            let mut parts = vec![
+                "// c\n".repeat(self.shift),
+                format!(
+                    "type N{}\nfn work_{}\ncall work_{}\n",
+                    self.ident, self.ident, self.target
+                ),
+            ];
+            parts.extend((0..self.extra).map(|extra| {
+                format!(
+                    "fn extra_{}_{extra}\ncall work_{}\n",
+                    self.ident, self.target
+                )
+            }));
+            let mut bytes = parts.concat().into_bytes();
+            match self.taint {
+                1 => bytes.extend_from_slice(b"// caf\xe9 \xff\n"),
+                2 => bytes.extend_from_slice(b"// \x00\n"),
+                _ => {}
+            }
+            bytes
+        }
+    }
+
+    /// The property, over a deterministic pseudo-random walk: after every step (body edits,
+    /// signature edits, files added, deleted and renamed, same-size edits with the mtime
+    /// restored, touches, a damaged cache file, the clock inside and outside the racy window)
+    /// runs with pseudo-random flags print what uncached runs print.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk: the operations are the arms of one match over one workspace"
+    )]
+    fn a_pseudo_random_walk_of_edits_and_flags_never_diverges_from_uncached() -> io::Result<()> {
+        let repo = TempDir::new("walk_repo");
+        let cache = TempDir::new("walk_cache");
+        let root = repo.path();
+        let registry = toy_registry();
+        let cfg = ParseCacheConfig::new(cache.path().to_path_buf());
+        let old_mtime = UNIX_EPOCH + Duration::from_hours(416_666);
+        let mut rng = Rng(0x00C0_FFEE);
+        let mut files: Vec<ToyFile> = (0_usize..10_usize)
+            .map(|ident| ToyFile {
+                name: format!("m_{ident}.rtoy"),
+                ident,
+                target: ident.saturating_add(1).checked_rem(10).unwrap_or(0),
+                shift: 0,
+                extra: 0,
+                taint: 0,
+            })
+            .collect();
+        for file in &files {
+            fs::write(root.join(&file.name), file.render())?;
+        }
+        let mut next_ident = files.len();
+        let mut skew = ClockSkew::set(0_u64);
+        let repo_cache = repo_cache_dir(cache.path(), root);
+
+        for step in 0_usize..120_usize {
+            let pick = rng.below(files.len());
+            let op = rng.below(13);
+            let label = match op {
+                0 => {
+                    files[pick].shift = rng.below(3);
+                    files[pick].target = rng.below(10);
+                    fs::write(root.join(&files[pick].name), files[pick].render())?;
+                    "body edit"
+                }
+                1 => {
+                    files[pick].extra = rng.below(3);
+                    fs::write(root.join(&files[pick].name), files[pick].render())?;
+                    "signature edit"
+                }
+                2 => {
+                    let suffix = if rng.below(3) == 0 { "_test" } else { "" };
+                    let added = ToyFile {
+                        name: format!("n_{next_ident}{suffix}.rtoy"),
+                        ident: next_ident,
+                        target: rng.below(10),
+                        shift: 0,
+                        extra: 0,
+                        taint: 0,
+                    };
+                    next_ident += 1;
+                    fs::write(root.join(&added.name), added.render())?;
+                    files.push(added);
+                    "add"
+                }
+                3 if files.len() > 3 => {
+                    let gone = files.swap_remove(pick);
+                    fs::remove_file(root.join(&gone.name))?;
+                    "delete"
+                }
+                4 => {
+                    let renamed = format!("r_{step}.rtoy");
+                    fs::rename(root.join(&files[pick].name), root.join(&renamed))?;
+                    files[pick].name = renamed;
+                    "rename"
+                }
+                5 | 6 => {
+                    // Same size, same mtime, other content.
+                    let_fs_clock_tick();
+                    files[pick].target = files[pick]
+                        .target
+                        .saturating_add(1)
+                        .saturating_add(rng.below(9))
+                        .checked_rem(10)
+                        .unwrap_or(0);
+                    let path = root.join(&files[pick].name);
+                    fs::write(&path, files[pick].render())?;
+                    fs::File::options()
+                        .write(true)
+                        .open(&path)?
+                        .set_modified(old_mtime)?;
+                    "same-size edit, mtime restored"
+                }
+                7 => {
+                    let path = root.join(&files[pick].name);
+                    fs::File::options().write(true).open(&path)?.set_modified(
+                        old_mtime + Duration::from_secs(u64::try_from(step).unwrap_or(0)),
+                    )?;
+                    "touch"
+                }
+                8 => {
+                    let cached = snapshot_dir(&repo_cache).unwrap_or_default();
+                    if !cached.is_empty() {
+                        let (path, mut bytes) = cached[rng.below(cached.len())].clone();
+                        if !bytes.is_empty() {
+                            let pos = rng.below(bytes.len());
+                            bytes[pos] ^= 1 << rng.below(8);
+                            fs::write(path, bytes)?;
+                        }
+                    }
+                    "cache byte flipped"
+                }
+                9 => {
+                    drop(skew);
+                    skew = ClockSkew::set(if rng.below(2) == 0 { 0 } else { 10 });
+                    "clock moved"
+                }
+                10 => {
+                    files[pick].taint = rng.below(3);
+                    fs::write(root.join(&files[pick].name), files[pick].render())?;
+                    "not UTF-8 / binary / plain again"
+                }
+                11 => {
+                    // A TS/JS manifest written, edited or removed: workspace meta only.
+                    let name = ["tsconfig.json", "package.json", "sub/package.json"][rng.below(3)];
+                    let path = root.join(name);
+                    if rng.below(3) == 0 {
+                        drop(fs::remove_file(&path));
+                    } else {
+                        if let Some(parent) = path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(
+                            &path,
+                            format!(
+                                "{{ \"name\": \"p{step}\", \"compilerOptions\": {{ \"paths\": {{ \"@a/*\": [\"./s{}/*\"] }} }} }}\n",
+                                rng.below(3)
+                            ),
+                        )?;
+                    }
+                    "manifest edit"
+                }
+                _ => "nothing",
+            };
+            for _ in 0..=rng.below(2) {
+                let mode = Mode::nth(rng.next());
+                assert_cached_is_fresh(
+                    root,
+                    &registry,
+                    &cfg,
+                    mode,
+                    &format!("at step {step} ({label})"),
+                )?;
+            }
+        }
+        drop(skew);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test verifies mmap skeleton, symtab, and indexed call round-trip"
+    )]
+    fn mmap_and_indexed_call_round_trip_preserves_new_flags() -> io::Result<()> {
+        use super::{Reader, decode_indexed_call, encode_indexed_call};
+        use crate::mmap_cache;
+        use core::slice;
+        use uhdiff_hir::language::Registry;
+        use uhdiff_hir::parse::discover::WorkspaceMeta;
+        use uhdiff_index::Workspace;
+        use uhdiff_mmap::Seal;
+
+        let dir = TempDir::new("mmap_flags_roundtrip");
+        let rich = build_rich_extracted_file();
+        let mut global_call = rich.hir.calls.first().cloned().expect("call site");
+        global_call.enclosing_callable = None;
+        global_call.receiver_is_ref = Some(false);
+        global_call.is_field_call = true;
+        let mut skel_file = rich;
+        skel_file.hir.calls.push(global_call);
+
+        // 1. SkeletonArchive round-trip preserves Callable flags & c_abi_export.
+        let skel_path = dir.path().join("skeleton.uhdm");
+        mmap_cache::save_skeleton_archive(&skel_path, slice::from_ref(&skel_file))?;
+        let archive = mmap_cache::MmapSkeletonArchive::open(&skel_path)?;
+        let materialized = archive.materialize_skeleton_files();
+        assert_eq!(materialized.len(), 1_usize);
+        let mat_c = materialized
+            .first()
+            .and_then(|file| file.hir.callables.first())
+            .expect("materialized callable");
+        assert!(mat_c.owner_is_ref);
+        assert!(mat_c.is_c_exported);
+        assert_eq!(mat_c.c_abi_export.as_deref(), Some("c_serve"));
+
+        // 2. Symtab shard round-trip preserves IndexedCallable flags & c_abi_export.
+        let index = Workspace::build(vec![skel_file], WorkspaceMeta::default(), true);
+        let shard_path = dir.path().join("symtab_0.uhdm");
+        let seal = Seal::new(0_u32, 0_u64);
+        mmap_cache::save_symtab_shard_mmap(
+            &shard_path,
+            &index,
+            0_usize,
+            1_usize,
+            0_usize..index.files.len(),
+            seal,
+        )?;
+        let mut registry = Registry::new();
+        registry.register(ToyAdapter);
+        let symtab_shard = mmap_cache::MmapSymtabShard::open(&shard_path, 0_usize, 1_usize, seal)
+            .expect("open symtab shard");
+        let (_files, callables, _types) =
+            symtab_shard.decode(&registry).expect("decode symtab shard");
+        let sym_c = callables.first().expect("symtab callable");
+        assert!(sym_c.owner_is_ref);
+        assert!(sym_c.is_c_exported);
+        assert_eq!(sym_c.c_abi_export.as_deref(), Some("c_serve"));
+
+        // 3. IndexedCall round-trip preserves receiver_is_ref & is_field_call.
+        let idx_call = index
+            .calls
+            .iter()
+            .find(|call| call.enclosing_callable.is_none())
+            .expect("global indexed call");
+        let mut buf = Vec::new();
+        encode_indexed_call(&mut buf, idx_call);
+        let mut reader = Reader::new(&buf);
+        let decoded_call = decode_indexed_call(&mut reader).expect("decode indexed call");
+        assert_eq!(decoded_call.receiver_is_ref, Some(false));
+        assert!(decoded_call.is_field_call);
         Ok(())
     }
 }

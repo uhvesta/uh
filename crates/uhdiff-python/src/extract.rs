@@ -28,14 +28,14 @@ use crate::ast::{
     collect_non_comment_children, conditional_branches, def_parts, fields, for_each_named_child,
     for_each_named_child_cursor, kinds, parse_with, three_fields, two_fields,
 };
+use crate::builtins::is_object_method;
 use crate::fx::{FxHashMap, FxHashSet};
-use crate::{is_builtin_name, is_stdlib_module};
+use crate::{FIXTURE_MARKER, is_builtin_name, is_stdlib_module, redef};
 
 /// Decorator names that only mark a callable and never call project code.
 const MARKER_DECORATORS: &[&str] = &[
     "abstractmethod",
     "asynccontextmanager",
-    "cache",
     "cached_property",
     "classmethod",
     "contextmanager",
@@ -43,14 +43,11 @@ const MARKER_DECORATORS: &[&str] = &[
     "deleter",
     "final",
     "getter",
-    "lru_cache",
     "overload",
     "override",
     "property",
     "setter",
     "staticmethod",
-    "total_ordering",
-    "wraps",
 ];
 
 /// Decorator qualifier roots whose decorators are markers (`@pytest.fixture`, `@typing.final`).
@@ -58,30 +55,21 @@ const MARKER_DECORATOR_ROOTS: &[&str] = &[
     "abc",
     "contextlib",
     "dataclasses",
-    "functools",
     "pytest",
+    "pytest_asyncio",
     "typing",
     "typing_extensions",
     "unittest",
 ];
 
-/// Keyword-argument names whose identifier values are callbacks (`key=sort_key`).
-const CALLBACK_KWARGS: &[&str] = &[
-    "action",
-    "callback",
-    "cb",
-    "default_factory",
-    "fn",
-    "func",
-    "handler",
-    "key",
-    "on_complete",
-    "on_error",
-    "on_success",
-    "predicate",
-    "target",
-    "validator",
-];
+/// Name prefix of module-level [`Binding`]s recording exported function dispatch tables.
+const FN_TABLE_PREFIX: &str = "#fn_table:";
+
+/// Marker prefix on [`BindingSource::FieldAccess`] for reading an imported function table.
+const FN_TABLE_READ_PREFIX: &str = "#fn_table_read:";
+
+/// Name prefix of module-level [`Binding`]s recording `@singledispatch` implementations.
+const DISPATCH_IMPL_PREFIX: &str = "#dispatch:";
 
 /// Generic wrappers that annotate but do not change the receiver type.
 const TRANSPARENT_WRAPPERS: &[&str] = &[
@@ -92,6 +80,7 @@ const TRANSPARENT_WRAPPERS: &[&str] = &[
     "ReadOnly",
     "Required",
     "Type",
+    "Unpack",
     "type",
 ];
 
@@ -133,6 +122,20 @@ const MAPPING_CONTAINERS: &[&str] = &[
 
 /// Type text for `Callable[...]` annotations, recognized by the core as a function type.
 const CALLABLE_TYPE: &str = "func(...)";
+
+/// The special methods iterating a value runs, as [`Lowerer::emit_operator`] records them:
+/// `__iter__` on the value, then `__next__` on what that returned (`a>b` in the core's
+/// operator encoding), or the old sequence protocol (`__getitem__`).
+const ITERATION: &str = "__iter__>__next__,__getitem__";
+
+/// [`ITERATION`] for `async for`.
+const ASYNC_ITERATION: &str = "__aiter__>__anext__";
+
+/// The special methods `k in a` runs on `a`: `__contains__`, or else an iteration.
+const MEMBERSHIP: &str = "__contains__,__iter__>__next__,__getitem__";
+
+/// Most functions of one dispatch table a `table[key]()` call is linked to.
+const MAX_TABLE_TARGETS: usize = 32;
 
 /// Builtin type names that anchor a PEP 604 union alias (`HeaderValue = str | list[str]`).
 const BUILTIN_TYPES: &[&str] = &[
@@ -201,6 +204,7 @@ const TYPING_NAMES: &[&str] = &[
     "TypeGuard",
     "TypeVar",
     "Union",
+    "Unpack",
 ];
 
 /// Base classes that never contribute methods reachable through `super()`.
@@ -226,43 +230,49 @@ pub fn tree(_parsed: &ParsedTree, source: &str) -> hir::File {
 /// and reusable cursor traversals.
 fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
     let root = AstNode::new(parsed.root_node());
-    let mut lowerer = Lowerer {
-        src: source,
-        hir: hir::File::default(),
-        module_defs: FxHashSet::default(),
-        implemented_module_fns: FxHashSet::default(),
-        wrapped_defs: FxHashSet::default(),
-        module_classes: FxHashSet::default(),
-        classes_with_new: FxHashSet::default(),
-        typed_dict_classes: FxHashSet::default(),
-        typed_dict_returning_methods: FxHashMap::default(),
-        type_guards: FxHashMap::default(),
-        typing_tuple_aliases: FxHashSet::default(),
-        callable_protocols: FxHashSet::default(),
-        protocol_callable_fields: FxHashSet::default(),
-        nested_class_names: FxHashSet::default(),
-        imported_classes: FxHashSet::default(),
-        imported_names: FxHashSet::default(),
-        project_imported_names: FxHashSet::default(),
-        imported_module_paths: FxHashMap::default(),
-        synthetic_module_imports: FxHashMap::default(),
-        scopes: Vec::new(),
-        file_span: root.span(),
-        instance_attrs: FxHashMap::default(),
-        class_object_fields: FxHashSet::default(),
-        class_values: FxHashMap::default(),
-        type_aliases: FxHashMap::default(),
-        method_typed_attrs: Vec::new(),
-        value_attrs: BTreeMap::new(),
-        type_vars: FxHashMap::default(),
-        module_types: FxHashMap::default(),
-        deferred_comp_bindings: Vec::new(),
-        comprehension_start: None,
-        stub_signatures: FxHashMap::default(),
-    };
+    let mut lowerer = Lowerer::new(source, root.span());
     lowerer.prescan_module(root);
     lowerer.block(root, None);
+    lowerer.module_init_block(root, true);
+    if let Some(idx) = lowerer.module_init {
+        let owns_calls = lowerer
+            .hir
+            .calls
+            .iter()
+            .any(|call| call.enclosing_callable == Some(idx));
+        if owns_calls {
+            for (stmt, mut call) in mem::take(&mut lowerer.module_operators) {
+                call.enclosing_callable = Some(idx);
+                lowerer.hir.calls.push(call);
+                lowerer.init_span = Some(lowerer.init_span.map_or(stmt, |span| {
+                    Span::new(
+                        span.start_line.min(stmt.start_line),
+                        span.end_line.max(stmt.end_line),
+                        span.start_byte.min(stmt.start_byte),
+                        span.end_byte.max(stmt.end_byte),
+                    )
+                }));
+            }
+            if let (Some(span), Some(init)) =
+                (lowerer.init_span, lowerer.hir.callables.get_mut(idx))
+            {
+                init.span = span;
+            }
+        } else if idx.saturating_add(1) == lowerer.hir.callables.len() {
+            // Every module-level call it was made for turned out to be no call site.
+            drop(lowerer.hir.callables.pop());
+            lowerer
+                .hir
+                .bindings
+                .retain(|binding| binding.enclosing_callable != Some(idx));
+        } else {
+            // A callable lowered after it keeps its index; the empty initializer stays.
+        }
+    }
     lowerer.type_method_attrs();
+    lowerer.drop_rebound_imports(root);
+    redef::mark_superseded(root, source, &mut lowerer.hir.callables);
+    lowerer.hir.glob_exports = redef::glob_exports(root, source);
     // Returns that name no function tell the core nothing a missing record does not.
     for callable in &mut lowerer.hir.callables {
         if callable
@@ -285,6 +295,141 @@ enum AttrCallableTarget {
     ModuleFunction(String),
     /// An opaque value (parameter, lambda, call result) keeping known targets possible.
     Opaque,
+}
+
+/// What a function scope recorded for one name before a nested comprehension scope bound it.
+struct SavedScopeName {
+    /// The name.
+    name: String,
+    /// [`FnScope::locals`] entry.
+    local: Option<bool>,
+    /// [`FnScope::member_values`] entry.
+    member_value: Option<bool>,
+    /// [`FnScope::member_targets`] entry.
+    member_targets: Option<Vec<String>>,
+    /// [`FnScope::imported_fn_aliases`] entry (whose values are themselves optional).
+    #[expect(
+        clippy::option_option,
+        reason = "absent entry vs. entry holding `None`, restored as they were"
+    )]
+    imported_fn_alias: Option<Option<String>>,
+    /// [`FnScope::local_module_aliases`] entry.
+    local_module_alias: Option<String>,
+    /// [`FnScope::local_symbol_aliases`] entry.
+    local_symbol_alias: Option<(String, String)>,
+}
+
+/// Puts `saved` back as `map`'s entry for `name` (removing the entry when there was none).
+fn restore_entry<V>(map: &mut FxHashMap<String, V>, name: &str, saved: Option<V>) {
+    if let Some(value) = saved {
+        drop(map.insert(name.to_owned(), value));
+    } else {
+        drop(map.remove(name));
+    }
+}
+
+/// The binding of a literal of the builtin type `name` (`"a"` is a `str`, `{}` a `dict`).
+fn literal_type(name: &str) -> BindingSource {
+    BindingSource::ExplicitType {
+        type_name: name.to_owned(),
+    }
+}
+
+/// Whether `body` has at least one `return <value>` and `returns` holds for every value
+/// returned (nested functions, classes and lambdas excluded). When `allow_none` is `true`,
+/// bare `return` and `return None` are ignored as long as at least one matching `return` runs.
+fn body_returns_only(
+    body: AstNode<'_>,
+    src: &str,
+    allow_none: bool,
+    returns: &dyn Fn(AstNode<'_>) -> bool,
+) -> bool {
+    let mut found_return = false;
+    let mut all_match = true;
+    let mut cursor = body.walk();
+    scan_returns(
+        &mut cursor,
+        src,
+        allow_none,
+        returns,
+        &mut found_return,
+        &mut all_match,
+    );
+    found_return && all_match
+}
+
+/// Recursive worker for [`body_returns_only`], skipping nested defs/classes.
+fn scan_returns(
+    cursor: &mut TreeCursor<'_>,
+    src: &str,
+    allow_none: bool,
+    returns: &dyn Fn(AstNode<'_>) -> bool,
+    found_return: &mut bool,
+    all_construct: &mut bool,
+) {
+    if !*all_construct {
+        return;
+    }
+    let node = AstNode::new(cursor.node());
+    let ks = kinds();
+    let kind_id = node.kind_id();
+    if kind_id == ks.function_definition || kind_id == ks.class_definition || kind_id == ks.lambda {
+        return;
+    }
+    if kind_id == ks.return_statement {
+        let value = node.named_child(0);
+        if allow_none && value.is_none_or(|ret| ret.text(src).trim() == "None") {
+            return;
+        }
+        *found_return = true;
+        if !value.is_some_and(returns) {
+            *all_construct = false;
+        }
+        return;
+    }
+    for_each_named_child_cursor(cursor, |child_cursor| {
+        let child = AstNode::new(child_cursor.node());
+        if child.kind_id() == ks.return_statement || ks.is_nested_def_container(child) {
+            scan_returns(
+                child_cursor,
+                src,
+                allow_none,
+                returns,
+                found_return,
+                all_construct,
+            );
+        }
+    });
+}
+
+/// The names the `for` clauses of the comprehension `node` bind (`x` and `k, v` in
+/// `[.. for x in xs for k, v in d.items()]`).
+fn comprehension_targets(node: AstNode<'_>, src: &str) -> Vec<String> {
+    let ks = kinds();
+    let mut names = Vec::new();
+    for_each_named_child(node, |clause| {
+        if clause.kind_id() == ks.for_in_clause
+            && let Some(left) = clause.child_by_field_id(fields().left)
+        {
+            collect_target_names(left, src, &mut names);
+        }
+    });
+    names
+}
+
+/// Collects the identifiers a `for` target binds (through tuple and list patterns).
+fn collect_target_names(target: AstNode<'_>, src: &str, out: &mut Vec<String>) {
+    let ks = kinds();
+    if target.kind_id() == ks.identifier {
+        let name = target.text(src).to_owned();
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    } else if target.kind_id() != ks.attribute && target.kind_id() != ks.subscript {
+        for_each_named_child(target, |child| collect_target_names(child, src, out));
+    } else {
+        // `for self.x in ..` / `for d[k] in ..` assign into an object, binding no name.
+    }
 }
 
 /// Direct members collected in a single prescan of a class body.
@@ -316,6 +461,9 @@ struct ClassCtx {
     super_base: Option<String>,
     /// Ordered non-builtin, non-stdlib base classes reachable through `super()`.
     super_bases: Vec<String>,
+    /// The first builtin class the class lists as a base (`Exception`, `dict`), which
+    /// `super()` reaches when no base before it declares the method.
+    builtin_base: Option<String>,
     /// Names of the methods defined directly in the class body.
     methods: FxHashSet<String>,
     /// Names of methods with a non-`@overload` implementation in the class body.
@@ -342,6 +490,23 @@ struct ClassCtx {
     /// Instance attributes assigned known callables (`self.fn = self.m1` / `self.m2`),
     /// each retaining all assigned targets whenever at least one is a known callable.
     callable_attrs: FxHashMap<String, BTreeSet<AttrCallableTarget>>,
+    /// Scope span covering this class body (used to scope class-method pytest fixtures).
+    scope_span: Span,
+    /// Exposed names of `@pytest.fixture` methods declared directly on this class.
+    class_fixture_names: FxHashSet<String>,
+    /// `@pytest.mark.parametrize` and `@pytest.mark.usefixtures` inherited from class decorators
+    /// and class-level `pytestmark`.
+    pytest_marks: PytestMarks,
+}
+
+/// Pytest `@pytest.mark.parametrize` and `@pytest.mark.usefixtures` metadata collected
+/// from module/class `pytestmark`, class decorators, or function decorators.
+#[derive(Clone, Default)]
+struct PytestMarks {
+    /// Parameter names supplied by `@pytest.mark.parametrize` without `indirect`.
+    parametrized: FxHashSet<String>,
+    /// Fixture names and mark spans requested by `@pytest.mark.usefixtures`.
+    usefixtures: Vec<(String, Span)>,
 }
 
 /// Signature facts used to seed a callable's scope bindings.
@@ -400,6 +565,8 @@ struct FnScope {
     comp_tuple_elem_sources: FxHashMap<String, Vec<Option<BindingSource>>>,
     /// Parameters annotated as class objects (`type[T]`), whose call constructs `T`.
     class_objects: FxHashSet<String>,
+    /// `**kw: Unpack[TD]` parameters whose string-key subscripts read fields of `TD`.
+    unpacked_params: FxHashSet<String>,
     /// Dotted attribute paths narrowed by `isinstance(self.attr, Cls)` within a block span.
     narrowed_attrs: Vec<(String, String, Span)>,
     /// Receiver attributes tested for truthiness or `is not None` in this scope
@@ -436,6 +603,7 @@ impl FnScope {
         receiver: Option<String>,
         class_receiver: Option<String>,
         class_objects: FxHashSet<String>,
+        unpacked_params: FxHashSet<String>,
         span: Span,
         body_start: u32,
     ) -> Self {
@@ -455,6 +623,7 @@ impl FnScope {
             comp_elem_sources: FxHashMap::default(),
             comp_tuple_elem_sources: FxHashMap::default(),
             class_objects,
+            unpacked_params,
             narrowed_attrs: Vec::new(),
             nullable_attrs: FxHashSet::default(),
             isinstance_flags: FxHashMap::default(),
@@ -513,6 +682,58 @@ struct Lowerer<'src> {
     synthetic_module_imports: FxHashMap<(String, Option<String>), String>,
     /// Stack of enclosing callable scopes, innermost last.
     scopes: Vec<FnScope>,
+    /// Dispatch tables (`HANDLERS = {"a": on_a}`) by `(enclosing callable, name)` (`None`
+    /// for module level): the functions each holds ([`Self::record_function_table`]).
+    function_tables: FxHashMap<(Option<usize>, String), Vec<BindingSource>>,
+    /// Every module-level class with the bases it lists, in source order.
+    class_base_lists: Vec<(String, Vec<String>)>,
+    /// Whether the `with` statement whose items are being lowered is an `async with`.
+    async_with: bool,
+    /// Targets of the module-level comprehensions being lowered: names no global reaches.
+    module_comprehension_names: Vec<String>,
+    /// Index of the `module_init` callable that owns module-level and class-body call sites
+    /// ([`Callable::is_initializer`]), once one was needed.
+    module_init: Option<usize>,
+    /// The module-level statement whose calls are being lowered into `module_init`.
+    init_stmt: Option<Span>,
+    /// First through last module-level statement holding a call `module_init` owns.
+    init_span: Option<Span>,
+    /// Whether the walk is inside an annotation, whose subscripts and `|` build types.
+    in_annotation: bool,
+    /// Depth counter of type-use positions (annotations, `isinstance`/`issubclass`, `cast` arg 0,
+    /// `except`, `TypeVar`/`ParamSpec`/`NewType`, `type X = ...`, type aliases) where class and
+    /// function names must not emit `function_ref` edges.
+    in_type_use: u32,
+    /// Whether `block` is currently inside an `if TYPE_CHECKING:` branch.
+    in_type_checking: bool,
+    /// The special method a subscript store target runs: `__setitem__`, or `__delitem__`
+    /// inside a `del` statement.
+    store_method: &'static str,
+    /// The operators of module-level statements, each with its statement: `module_init`'s
+    /// when the module has one (an operator alone makes no initializer).
+    module_operators: Vec<(Span, CallSite)>,
+    /// Generic functions (`@functools.singledispatch def show(x)` /
+    /// `@functools.singledispatchmethod def fmt(self, x)`), keyed by `(owner_type, short_name)`
+    /// -> decorator type name (`"functools.singledispatch"` / `"functools.singledispatchmethod"`).
+    dispatch_fns: FxHashMap<(Option<String>, String), String>,
+    /// Local aliases of `pytest` / `pytest_asyncio` modules (`import pytest as pt`).
+    pytest_module_aliases: FxHashSet<String>,
+    /// Local aliases of `pytest.fixture` / `pytest_asyncio.fixture` (`from pytest import fixture as fx`).
+    pytest_fixture_aliases: FxHashSet<String>,
+    /// Local aliases of `pytest.mark` (`from pytest import mark as m`).
+    pytest_mark_aliases: FxHashSet<String>,
+    /// Local aliases of `pytest.mark.{parametrize,usefixtures}`.
+    pytest_direct_marks: FxHashMap<String, &'static str>,
+    /// Local aliases of `functools.{singledispatch,singledispatchmethod}` and `functools` module.
+    singledispatch_aliases: FxHashMap<String, &'static str>,
+    /// Local aliases of the `functools` module (`import functools as ft`).
+    functools_module_aliases: FxHashSet<String>,
+    /// Module-level `pytestmark = ...` metadata applied to tests in this module.
+    module_pytest_marks: PytestMarks,
+    /// Module-level pytest fixtures of this file (`@pytest.fixture def db()`).
+    fixture_fns: FxHashSet<String>,
+    /// The callables pytest calls with fixtures: tests (named `test..`) and fixtures.
+    fixture_requesters: FxHashSet<usize>,
     /// Span of the whole file (scope of module-level bindings).
     file_span: Span,
     /// Module-level type aliases (`SessionDep = Annotated[Session, ...]`) to their cleaned target.
@@ -528,6 +749,10 @@ struct Lowerer<'src> {
     /// `self.attr = self.method(...)` assignments, typed by the method's declared return
     /// type once the whole file is lowered: `(type index, attr, method, span)`.
     method_typed_attrs: Vec<(usize, String, String, Span)>,
+    /// `(type index, attr)` of the fields typed only by the values `self.attr = ..`
+    /// assignments give (no annotation declares them), which each further such assignment of
+    /// another type widens into a union ([`Lowerer::add_or_widen_field`]).
+    inferred_fields: FxHashSet<(usize, String)>,
     /// `self.attr = make()` assignments whose call the core types (`Field::value`), keyed by
     /// `(type index, attr)`: the one call text and its span, or `None` once the attribute is
     /// also assigned something else.
@@ -573,7 +798,82 @@ struct DeferredCompBinding {
     callee: String,
 }
 
-impl Lowerer<'_> {
+impl<'src_text> Lowerer<'src_text> {
+    /// Initializes an empty lowering state for `source` spanning `file_span`.
+    fn new(src: &'src_text str, file_span: Span) -> Self {
+        Self {
+            src,
+            hir: hir::File::default(),
+            module_defs: FxHashSet::default(),
+            implemented_module_fns: FxHashSet::default(),
+            wrapped_defs: FxHashSet::default(),
+            module_classes: FxHashSet::default(),
+            classes_with_new: FxHashSet::default(),
+            typed_dict_classes: FxHashSet::default(),
+            typed_dict_returning_methods: FxHashMap::default(),
+            type_guards: FxHashMap::default(),
+            typing_tuple_aliases: FxHashSet::default(),
+            callable_protocols: FxHashSet::default(),
+            protocol_callable_fields: FxHashSet::default(),
+            nested_class_names: FxHashSet::default(),
+            imported_classes: FxHashSet::default(),
+            imported_names: FxHashSet::default(),
+            project_imported_names: FxHashSet::default(),
+            imported_module_paths: FxHashMap::default(),
+            synthetic_module_imports: FxHashMap::default(),
+            scopes: Vec::new(),
+            function_tables: FxHashMap::default(),
+            class_base_lists: Vec::new(),
+            async_with: false,
+            module_comprehension_names: Vec::new(),
+            module_init: None,
+            init_stmt: None,
+            init_span: None,
+            in_annotation: false,
+            in_type_use: 0,
+            in_type_checking: false,
+            store_method: "__setitem__",
+            module_operators: Vec::new(),
+            dispatch_fns: FxHashMap::default(),
+            pytest_module_aliases: FxHashSet::from_iter([
+                "pytest".to_owned(),
+                "pytest_asyncio".to_owned(),
+            ]),
+            pytest_fixture_aliases: FxHashSet::default(),
+            pytest_mark_aliases: FxHashSet::default(),
+            pytest_direct_marks: FxHashMap::default(),
+            singledispatch_aliases: FxHashMap::default(),
+            functools_module_aliases: FxHashSet::from_iter(["functools".to_owned()]),
+            module_pytest_marks: PytestMarks::default(),
+            fixture_fns: FxHashSet::default(),
+            fixture_requesters: FxHashSet::default(),
+            file_span,
+            instance_attrs: FxHashMap::default(),
+            class_object_fields: FxHashSet::default(),
+            class_values: FxHashMap::default(),
+            type_aliases: FxHashMap::default(),
+            method_typed_attrs: Vec::new(),
+            inferred_fields: FxHashSet::default(),
+            value_attrs: BTreeMap::new(),
+            type_vars: FxHashMap::default(),
+            module_types: FxHashMap::default(),
+            deferred_comp_bindings: Vec::new(),
+            comprehension_start: None,
+            stub_signatures: FxHashMap::default(),
+        }
+    }
+
+    /// Runs `visit` with `in_type_use` incremented when `active` is `true`.
+    fn with_type_use<R>(&mut self, active: bool, visit: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.in_type_use;
+        if active {
+            self.in_type_use = outer.saturating_add(1);
+        }
+        let out = visit(self);
+        self.in_type_use = outer;
+        out
+    }
+
     /// Returns the source text of `node`.
     fn text(&self, node: AstNode<'_>) -> &str {
         node.text(self.src)
@@ -585,6 +885,49 @@ impl Lowerer<'_> {
             .map(|child| self.text(child).to_owned())
     }
 
+    /// The bases a `class` statement lists, as written (`Base`, `mod.Base`), keyword
+    /// arguments (`metaclass=..`) left out.
+    fn class_base_names(&self, def: AstNode<'_>) -> Vec<String> {
+        let ks = kinds();
+        let mut bases = Vec::new();
+        if let Some(list) = def.child_by_field_id(fields().superclasses) {
+            for_each_named_child(list, |base| {
+                if base.kind_id() == ks.identifier || base.kind_id() == ks.attribute {
+                    bases.push(self.text(base).to_owned());
+                } else if base.kind_id() == ks.subscript
+                    && let Some(head) = base.child_by_field_id(fields().value)
+                {
+                    // `Generic[T]`, `Base[int]`.
+                    bases.push(self.text(head).to_owned());
+                } else {
+                    // `metaclass=..` and other keyword arguments.
+                }
+            });
+        }
+        bases
+    }
+
+    /// The classes that may follow `mixin` in the method resolution order of the classes
+    /// of this file that list it as a base: the base each lists after it (`Model` for
+    /// `class Post(AuditMixin, Model)`), `object` and typing markers skipped.
+    fn mixin_next_bases(&self, mixin: &str) -> Vec<String> {
+        let mut next: Vec<String> = Vec::new();
+        for (_, bases) in &self.class_base_lists {
+            let Some(pos) = bases.iter().position(|base| last_segment(base) == mixin) else {
+                continue;
+            };
+            if let Some(base) = bases
+                .iter()
+                .skip(pos.saturating_add(1))
+                .find(|base| !NON_SUPER_BASES.contains(&last_segment(base)))
+                && !next.contains(base)
+            {
+                next.push(base.clone());
+            }
+        }
+        next
+    }
+
     /// Records the name of the module-level function or class definition `def`.
     fn prescan_def(&mut self, def: AstNode<'_>) {
         let Some(name) = self.field_text(def, fields().name) else {
@@ -592,6 +935,8 @@ impl Lowerer<'_> {
         };
         if def.kind_id() == kinds().class_definition {
             let _: bool = self.module_classes.insert(name.clone());
+            let bases = self.class_base_names(def);
+            self.class_base_lists.push((name.clone(), bases));
             if let Some(body) = def.child_by_field_id(fields().body) {
                 if self.class_body_defines_method(body, "__new__") {
                     let _: bool = self.classes_with_new.insert(name.clone());
@@ -609,6 +954,16 @@ impl Lowerer<'_> {
                 self.prescan_protocol_fields(body);
                 self.prescan_typed_dict_methods(body);
                 self.prescan_nested_classes(&name, body);
+                let ks = kinds();
+                let fs = fields();
+                for_each_named_child(body, |member| {
+                    if member.kind_id() == ks.decorated_definition
+                        && let Some(mdef) = member.child_by_field_id(fs.definition)
+                        && mdef.kind_id() == ks.function_definition
+                    {
+                        self.prescan_dispatch_fn(member, mdef, Some(&name));
+                    }
+                });
             }
         } else if def.kind_id() == kinds().function_definition
             && let Some(ret_node) = def.child_by_field_id(fields().return_type)
@@ -838,7 +1193,9 @@ impl Lowerer<'_> {
         let fs = fields();
         for_each_named_child(block, |child| {
             let kind_id = child.kind_id();
-            if kind_id == ks.function_definition || kind_id == ks.class_definition {
+            if kind_id == ks.import_statement || kind_id == ks.import_from_statement {
+                self.prescan_import_aliases(child);
+            } else if kind_id == ks.function_definition || kind_id == ks.class_definition {
                 self.prescan_def(child);
                 if kind_id == ks.function_definition
                     && !child
@@ -851,6 +1208,15 @@ impl Lowerer<'_> {
             } else if kind_id == ks.decorated_definition {
                 if let Some(def) = child.child_by_field_id(fs.definition) {
                     self.prescan_def(def);
+                    if def.kind_id() == ks.function_definition {
+                        if let Some(short_name) = self.field_text(def, fs.name)
+                            && let Some(exposed) =
+                                self.decorated_fixture_exposed_name(child, &short_name)
+                        {
+                            let _: bool = self.fixture_fns.insert(exposed);
+                        }
+                        self.prescan_dispatch_fn(child, def, None);
+                    }
                     let mut wrapped = false;
                     let mut overload_stub = false;
                     if def.kind_id() == ks.function_definition {
@@ -882,6 +1248,7 @@ impl Lowerer<'_> {
                 }
             } else if kind_id == ks.expression_statement {
                 self.prescan_type_var(child);
+                self.prescan_pytestmark(child);
             } else if kind_id == ks.block {
                 // The body of an `else:` / `except:` / `finally:` clause.
                 self.prescan_module(child);
@@ -897,6 +1264,467 @@ impl Lowerer<'_> {
         });
     }
 
+    /// Pre-scans `pytest`, `pytest_asyncio`, and `functools` import aliases so prescanning
+    /// recognizes aliased decorators and `pytestmark` before `block()` lowers imports.
+    fn prescan_import_aliases(&mut self, node: AstNode<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        if node.kind_id() == ks.import_statement {
+            for_each_named_child(node, |child| {
+                let (dotted, local) = if child.kind_id() == ks.dotted_name {
+                    let text = self.text(child);
+                    (text, text.split('.').next().unwrap_or(text))
+                } else if child.kind_id() == ks.aliased_import
+                    && let (Some(name_node), Some(alias_node)) =
+                        two_fields(child, fs.name, fs.alias)
+                {
+                    (self.text(name_node), self.text(alias_node))
+                } else {
+                    return;
+                };
+                match dotted {
+                    "pytest" | "pytest_asyncio" => {
+                        let _: bool = self.pytest_module_aliases.insert(local.to_owned());
+                    }
+                    "pytest.mark" => {
+                        let _: bool = self.pytest_mark_aliases.insert(local.to_owned());
+                    }
+                    "functools" => {
+                        let _: bool = self.functools_module_aliases.insert(local.to_owned());
+                    }
+                    _ => {}
+                }
+            });
+            return;
+        }
+        if node.kind_id() != ks.import_from_statement {
+            return;
+        }
+        let Some(module_node) = node.child_by_field_id(fs.module_name) else {
+            return;
+        };
+        let module_text: String = self
+            .text(module_node)
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        for_each_named_child(node, |child| {
+            if child.same_range(module_node) {
+                return;
+            }
+            let (sym, local) = if child.kind_id() == ks.dotted_name {
+                let text = self.text(child);
+                (text, text)
+            } else if child.kind_id() == ks.aliased_import
+                && let (Some(name_node), Some(alias_node)) = two_fields(child, fs.name, fs.alias)
+            {
+                (self.text(name_node), self.text(alias_node))
+            } else {
+                return;
+            };
+            match (module_text.as_str(), sym) {
+                ("pytest" | "pytest_asyncio", "fixture") => {
+                    let _: bool = self.pytest_fixture_aliases.insert(local.to_owned());
+                }
+                ("pytest", "mark") => {
+                    let _: bool = self.pytest_mark_aliases.insert(local.to_owned());
+                }
+                ("pytest.mark", "parametrize") => {
+                    let _: Option<&'static str> = self
+                        .pytest_direct_marks
+                        .insert(local.to_owned(), "parametrize");
+                }
+                ("pytest.mark", "usefixtures") => {
+                    let _: Option<&'static str> = self
+                        .pytest_direct_marks
+                        .insert(local.to_owned(), "usefixtures");
+                }
+                ("functools", "singledispatch") => {
+                    let _: Option<&'static str> = self
+                        .singledispatch_aliases
+                        .insert(local.to_owned(), "functools.singledispatch");
+                }
+                ("functools", "singledispatchmethod") => {
+                    let _: Option<&'static str> = self
+                        .singledispatch_aliases
+                        .insert(local.to_owned(), "functools.singledispatchmethod");
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// Pre-scans a module-level `pytestmark = ...` assignment into `self.module_pytest_marks`.
+    fn prescan_pytestmark(&mut self, expr_stmt: AstNode<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        let Some(assign) = expr_stmt
+            .named_child(0)
+            .filter(|node| node.kind_id() == ks.assignment)
+        else {
+            return;
+        };
+        let (Some(left), Some(right)) = two_fields(assign, fs.left, fs.right) else {
+            return;
+        };
+        if left.kind_id() == ks.identifier && self.text(left) == "pytestmark" {
+            let mut marks = mem::take(&mut self.module_pytest_marks);
+            self.parse_pytest_mark_expr(unwrap_chained_assignment(right), &mut marks);
+            self.module_pytest_marks = marks;
+        }
+    }
+
+    /// Scans a block (e.g. a class body) for `pytestmark = ...` assignments.
+    fn collect_pytestmark_from_block(&self, block: AstNode<'_>, marks: &mut PytestMarks) {
+        let ks = kinds();
+        let fs = fields();
+        for_each_named_child(block, |child| {
+            if child.kind_id() != ks.expression_statement {
+                return;
+            }
+            let Some(assign) = child
+                .named_child(0)
+                .filter(|node| node.kind_id() == ks.assignment)
+            else {
+                return;
+            };
+            let (Some(left), Some(right)) = two_fields(assign, fs.left, fs.right) else {
+                return;
+            };
+            if left.kind_id() == ks.identifier && self.text(left) == "pytestmark" {
+                self.parse_pytest_mark_expr(unwrap_chained_assignment(right), marks);
+            }
+        });
+    }
+
+    /// Collects `@pytest.mark.parametrize` and `@pytest.mark.usefixtures` marks from a
+    /// `decorated_definition`'s decorators.
+    fn collect_marks_from_decorated(&self, decorated: AstNode<'_>, marks: &mut PytestMarks) {
+        let ks = kinds();
+        for_each_named_child(decorated, |child| {
+            if child.kind_id() == ks.decorator
+                && let Some(expr) = child.named_child(0)
+            {
+                self.parse_pytest_mark_expr(expr, marks);
+            }
+        });
+    }
+
+    /// Parses a `pytest.mark.*` expression (single mark call or list/tuple/set of marks).
+    fn parse_pytest_mark_expr(&self, expr: AstNode<'_>, marks: &mut PytestMarks) {
+        let ks = kinds();
+        let fs = fields();
+        let node = unwrap_parens(expr);
+        let kind_id = node.kind_id();
+        if kind_id == ks.list || kind_id == ks.tuple || kind_id == ks.set {
+            for_each_named_child(node, |elem| self.parse_pytest_mark_expr(elem, marks));
+            return;
+        }
+        if kind_id != ks.call {
+            return;
+        }
+        let (Some(func), Some(args)) = two_fields(node, fs.function, fs.arguments) else {
+            return;
+        };
+        match self.classify_pytest_mark(func) {
+            Some("parametrize") => self.parse_parametrize_mark(args, marks),
+            Some("usefixtures") => {
+                for_each_named_child(args, |arg| {
+                    if arg.kind_id() == ks.comment
+                        || arg.kind_id() == ks.keyword_argument
+                        || arg.kind_id() == ks.list_splat
+                        || arg.kind_id() == ks.dictionary_splat
+                    {
+                        return;
+                    }
+                    if let Some(name) = self.string_literal_value(arg)
+                        && !name.is_empty()
+                    {
+                        marks.usefixtures.push((name, node.span()));
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Parses `@pytest.mark.parametrize(argnames, argvalues, ..., indirect=...)` into `marks`.
+    fn parse_parametrize_mark(&self, args: AstNode<'_>, marks: &mut PytestMarks) {
+        let ks = kinds();
+        let fs = fields();
+        let mut positional = Vec::new();
+        let mut argnames_kw = None;
+        let mut indirect_kw = None;
+        for_each_named_child(args, |arg| {
+            let kind_id = arg.kind_id();
+            if kind_id == ks.comment {
+                return;
+            }
+            if kind_id == ks.keyword_argument {
+                if let (Some(name_node), Some(val)) = two_fields(arg, fs.name, fs.value) {
+                    match self.text(name_node) {
+                        "argnames" => argnames_kw = Some(val),
+                        "indirect" => indirect_kw = Some(val),
+                        _ => {}
+                    }
+                }
+            } else if kind_id != ks.list_splat && kind_id != ks.dictionary_splat {
+                positional.push(arg);
+            } else {
+                // Splat argument.
+            }
+        });
+        let Some(argnames_node) = argnames_kw.or_else(|| positional.first().copied()) else {
+            return;
+        };
+        let names = self.extract_parametrize_argnames(argnames_node);
+        if names.is_empty() {
+            return;
+        }
+        let indirect_node = indirect_kw.or_else(|| positional.get(2).copied());
+        if let Some(ind) = indirect_node.map(unwrap_parens) {
+            if ind.kind_id() == ks.true_kw {
+                return;
+            }
+            if matches!(ind.kind_id(), id if id == ks.list || id == ks.tuple || id == ks.set) {
+                let mut indirect_names = FxHashSet::default();
+                for_each_named_child(ind, |item| {
+                    if let Some(name) = self.string_literal_value(item) {
+                        let _: bool = indirect_names.insert(name);
+                    }
+                });
+                for name in names {
+                    if !indirect_names.contains(&name) {
+                        let _: bool = marks.parametrized.insert(name);
+                    }
+                }
+                return;
+            }
+        }
+        for name in names {
+            let _: bool = marks.parametrized.insert(name);
+        }
+    }
+
+    /// Extracts parameter names from `parametrize`'s `argnames` (`"a, b"` or `["a", "b"]`).
+    fn extract_parametrize_argnames(&self, node: AstNode<'_>) -> Vec<String> {
+        let ks = kinds();
+        let inner = unwrap_parens(node);
+        if let Some(raw) = self.string_literal_value(inner) {
+            return raw
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if inner.kind_id() == ks.list || inner.kind_id() == ks.tuple {
+            let mut out = Vec::new();
+            for_each_named_child(inner, |item| {
+                if let Some(name) = self.string_literal_value(item)
+                    && !name.is_empty()
+                {
+                    out.push(name);
+                }
+            });
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// Returns `"parametrize"` or `"usefixtures"` if `func` names a pytest mark helper.
+    fn classify_pytest_mark(&self, func: AstNode<'_>) -> Option<&'static str> {
+        let text = self.text(unwrap_parens(func));
+        if let Some(canonical) = self.imported_name(text) {
+            if canonical == "pytest.mark.parametrize" || canonical.ends_with(".mark.parametrize") {
+                return Some("parametrize");
+            }
+            if canonical == "pytest.mark.usefixtures" || canonical.ends_with(".mark.usefixtures") {
+                return Some("usefixtures");
+            }
+        }
+        if let Some(kind) = self.pytest_direct_marks.get(text).copied() {
+            return Some(kind);
+        }
+        if let Some((root, rest)) = text.split_once('.') {
+            if self.pytest_module_aliases.contains(root) {
+                if rest == "mark.parametrize" {
+                    return Some("parametrize");
+                }
+                if rest == "mark.usefixtures" {
+                    return Some("usefixtures");
+                }
+            }
+            if self.pytest_mark_aliases.contains(root) {
+                if rest == "parametrize" {
+                    return Some("parametrize");
+                }
+                if rest == "usefixtures" {
+                    return Some("usefixtures");
+                }
+            }
+        }
+        if text == "pytest.mark.parametrize" || text.ends_with(".mark.parametrize") {
+            return Some("parametrize");
+        }
+        if text == "pytest.mark.usefixtures" || text.ends_with(".mark.usefixtures") {
+            return Some("usefixtures");
+        }
+        None
+    }
+
+    /// Returns the unquoted string when `node` is a plain string literal (not an f-string).
+    fn string_literal_value(&self, node: AstNode<'_>) -> Option<String> {
+        let inner = unwrap_parens(node);
+        if inner.kind_id() != kinds().string {
+            return None;
+        }
+        let text = self.text(inner).trim();
+        if !text.starts_with(['"', '\'']) {
+            return None;
+        }
+        let unquoted = unquote(text);
+        (unquoted != text).then(|| unquoted.to_owned())
+    }
+
+    /// Returns the exposed fixture name if `decorated` carries `@pytest.fixture` /
+    /// `@pytest_asyncio.fixture` / imported `@fixture` (`name=` or positional arg 0 supported).
+    fn decorated_fixture_exposed_name(
+        &self,
+        decorated: AstNode<'_>,
+        short_name: &str,
+    ) -> Option<String> {
+        let ks = kinds();
+        let mut found = None;
+        for_each_named_child(decorated, |child| {
+            if found.is_none() && child.kind_id() == ks.decorator {
+                found = self.decorator_fixture_exposed_name(child, short_name);
+            }
+        });
+        found
+    }
+
+    /// Parses one decorator node for `@pytest.fixture` / `@pytest_asyncio.fixture` / `@fixture`.
+    fn decorator_fixture_exposed_name(
+        &self,
+        deco: AstNode<'_>,
+        short_name: &str,
+    ) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        let expr = deco.named_child(0)?;
+        let (target_node, args_opt) = if expr.kind_id() == ks.call {
+            let (func_opt, args_opt) = two_fields(expr, fs.function, fs.arguments);
+            (func_opt?, args_opt)
+        } else {
+            (expr, None)
+        };
+        let target_text = self.text(unwrap_parens(target_node));
+        let imported = self.imported_name(target_text);
+        let is_pytest_fixture = matches!(
+            imported.as_deref(),
+            Some("pytest.fixture" | "pytest_asyncio.fixture")
+        ) || self.pytest_fixture_aliases.contains(target_text)
+            || target_text.split_once('.').is_some_and(|(root, attr)| {
+                attr == "fixture" && self.pytest_module_aliases.contains(root)
+            })
+            || matches!(target_text, "pytest.fixture" | "pytest_asyncio.fixture");
+        if !is_pytest_fixture {
+            return None;
+        }
+        let mut explicit_name: Option<String> = None;
+        if let Some(args) = args_opt {
+            let mut positional_idx = 0_usize;
+            for_each_named_child(args, |arg| {
+                if arg.kind_id() == ks.comment {
+                    return;
+                }
+                if arg.kind_id() == ks.keyword_argument {
+                    if let (Some(name_node), Some(val)) = two_fields(arg, fs.name, fs.value)
+                        && self.text(name_node) == "name"
+                        && let Some(lit) = self.string_literal_value(val)
+                        && !lit.is_empty()
+                    {
+                        explicit_name = Some(lit);
+                    }
+                } else if arg.kind_id() != ks.list_splat && arg.kind_id() != ks.dictionary_splat {
+                    if positional_idx == 0
+                        && explicit_name.is_none()
+                        && let Some(lit) = self.string_literal_value(arg)
+                        && !lit.is_empty()
+                    {
+                        explicit_name = Some(lit);
+                    }
+                    positional_idx = positional_idx.saturating_add(1);
+                } else {
+                    // Splat argument.
+                }
+            });
+        }
+        Some(explicit_name.unwrap_or_else(|| short_name.to_owned()))
+    }
+
+    /// Returns `"functools.singledispatch"` or `"functools.singledispatchmethod"` when `expr`
+    /// names the corresponding `functools` decorator.
+    fn dispatch_deco_kind(&self, expr: AstNode<'_>) -> Option<&'static str> {
+        if expr.kind_id() == kinds().call {
+            return None;
+        }
+        let text = self.text(unwrap_parens(expr));
+        if let Some(canonical) = self.imported_name(text) {
+            return match canonical.as_str() {
+                "functools.singledispatch" => Some("functools.singledispatch"),
+                "functools.singledispatchmethod" => Some("functools.singledispatchmethod"),
+                _ => None,
+            };
+        }
+        if let Some(kind) = self.singledispatch_aliases.get(text).copied() {
+            return Some(kind);
+        }
+        if let Some((root, attr)) = text.split_once('.')
+            && self.functools_module_aliases.contains(root)
+        {
+            return match attr {
+                "singledispatch" => Some("functools.singledispatch"),
+                "singledispatchmethod" => Some("functools.singledispatchmethod"),
+                _ => None,
+            };
+        }
+        match text {
+            "functools.singledispatch" => Some("functools.singledispatch"),
+            "functools.singledispatchmethod" => Some("functools.singledispatchmethod"),
+            _ => None,
+        }
+    }
+
+    /// Pre-scans `@singledispatch` / `@singledispatchmethod` declarations into `self.dispatch_fns`.
+    fn prescan_dispatch_fn(
+        &mut self,
+        decorated: AstNode<'_>,
+        def: AstNode<'_>,
+        owner: Option<&str>,
+    ) {
+        let ks = kinds();
+        let Some(short_name) = self.field_text(def, fields().name) else {
+            return;
+        };
+        for_each_named_child(decorated, |child| {
+            if child.kind_id() == ks.decorator
+                && let Some(expr) = child.named_child(0)
+                && let Some(made_by) = self.dispatch_deco_kind(expr)
+            {
+                let valid = (owner.is_none() && made_by == "functools.singledispatch")
+                    || (owner.is_some() && made_by == "functools.singledispatchmethod");
+                if valid {
+                    drop(self.dispatch_fns.insert(
+                        (owner.map(str::to_owned), short_name.clone()),
+                        made_by.to_owned(),
+                    ));
+                }
+            }
+        });
+    }
+
     /// Lowers module-level or class-level statements.
     fn block(&mut self, block: AstNode<'_>, class_ctx: Option<&Rc<ClassCtx>>) {
         let ks = kinds();
@@ -907,7 +1735,7 @@ impl Lowerer<'_> {
             } else if kind_id == ks.import_from_statement {
                 self.import_from(child);
             } else if kind_id == ks.class_definition {
-                self.class_def(child, class_ctx.map(Rc::as_ref));
+                self.class_def(child, None, class_ctx.map(Rc::as_ref));
             } else if kind_id == ks.function_definition {
                 let _: Option<usize> = self.function(child, None, class_ctx);
             } else if kind_id == ks.decorated_definition {
@@ -926,6 +1754,36 @@ impl Lowerer<'_> {
             } else if kind_id == ks.block {
                 // The body of an `else:` / `except:` / `finally:` clause.
                 self.block(child, class_ctx);
+            } else if kind_id == ks.if_statement {
+                let is_tc = child
+                    .child_by_field_id(fields().condition)
+                    .is_some_and(|cond| self.is_type_checking_cond(cond));
+                let consequence = child.child_by_field_id(fields().consequence);
+                let outer_tc = self.in_type_checking;
+                for_each_named_child(child, |inner| {
+                    let inner_kind = inner.kind_id();
+                    if consequence.is_some_and(|cons| inner.same_range(cons)) {
+                        self.in_type_checking = outer_tc || is_tc;
+                        self.block(inner, class_ctx);
+                        self.in_type_checking = outer_tc;
+                    } else if inner_kind == ks.elif_clause {
+                        let elif_tc = inner
+                            .child_by_field_id(fields().condition)
+                            .is_some_and(|cond| self.is_type_checking_cond(cond));
+                        self.in_type_checking = elif_tc;
+                        self.block(inner, class_ctx);
+                        self.in_type_checking = outer_tc;
+                    } else if inner_kind == ks.else_clause {
+                        // A runtime `else:` branch is never inside `TYPE_CHECKING`.
+                        self.in_type_checking = false;
+                        self.block(inner, class_ctx);
+                        self.in_type_checking = outer_tc;
+                    } else if ks.is_compound_statement(inner_kind) {
+                        self.block(inner, class_ctx);
+                    } else {
+                        // Condition or other non-block child.
+                    }
+                });
             } else if ks.is_compound_statement(kind_id) {
                 for_each_named_child(child, |inner| {
                     if ks.is_compound_statement(inner.kind_id()) {
@@ -998,6 +1856,75 @@ impl Lowerer<'_> {
         });
     }
 
+    /// Drops a top-level `from m import name` that a later top-level `def name` (or another
+    /// top-level `from n import name`) rebinds unconditionally, when nothing written between
+    /// the two uses the name: every use of `name` then reads the later binding, never the
+    /// import. Imports and definitions in the branches of an `if` / `try` are never dropped:
+    /// those are the name's alternatives.
+    fn drop_rebound_imports(&mut self, root: AstNode<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        let mut imported: Vec<(String, Span)> = Vec::new();
+        let mut dropped: Vec<(String, Span)> = Vec::new();
+        for_each_named_child(root, |stmt| {
+            let kind_id = stmt.kind_id();
+            if kind_id == ks.import_from_statement {
+                let module = stmt.child_by_field_id(fs.module_name);
+                for_each_named_child(stmt, |name| {
+                    if module.is_some_and(|node| node.same_range(name)) {
+                        return;
+                    }
+                    let bound = if name.kind_id() == ks.aliased_import {
+                        name.child_by_field_id(fs.alias)
+                    } else if name.kind_id() == ks.dotted_name {
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    if let Some(node) = bound {
+                        let local = self.text(node).to_owned();
+                        // A later top-level import of the name rebinds it the same way.
+                        if let Some(at) = imported
+                            .iter()
+                            .position(|(seen, span)| *seen == local && *span != stmt.span())
+                        {
+                            let (seen, import_span) = imported.swap_remove(at);
+                            let from = usize::try_from(import_span.end_byte).unwrap_or(usize::MAX);
+                            let between = self.src.get(from..stmt.start_byte()).unwrap_or_default();
+                            if !contains_word(between, &seen) {
+                                dropped.push((seen, import_span));
+                            }
+                        }
+                        imported.push((local, stmt.span()));
+                    }
+                });
+            } else if kind_id == ks.function_definition
+                && let Some(name) = self.field_text(stmt, fs.name)
+                && let Some(at) = imported.iter().position(|(bound, _)| *bound == name)
+            {
+                let (bound, import_span) = imported.swap_remove(at);
+                let from = usize::try_from(import_span.end_byte).unwrap_or(usize::MAX);
+                let between = self.src.get(from..stmt.start_byte()).unwrap_or_default();
+                if !contains_word(between, &bound) {
+                    dropped.push((bound, import_span));
+                }
+            } else {
+                // Any other statement neither imports nor rebinds.
+            }
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        self.hir.imports.retain(|import| {
+            let bound = import.alias.as_deref().or(import.symbol.as_deref());
+            !dropped.iter().any(|(name, stmt)| {
+                bound == Some(name.as_str())
+                    && import.span.start_byte >= stmt.start_byte
+                    && import.span.end_byte <= stmt.end_byte
+            })
+        });
+    }
+
     /// Lowers `from pkg.mod import Foo as F`, `from . import mod`, and `from pkg import *`.
     fn import_from(&mut self, node: AstNode<'_>) {
         let ks = kinds();
@@ -1058,17 +1985,15 @@ impl Lowerer<'_> {
                 let _: bool = self.imported_classes.insert(local.clone());
             }
             let child_span = child.span();
-            if !is_class
-                && !self.used_as_type(&local)
-                && (self.used_as_module(&local)
-                    || self.is_reexported_submodule(
-                        is_relative,
-                        &module_text,
-                        &symbol,
-                        &local,
-                        alias.as_deref(),
-                    ))
-            {
+            if self.should_record_submodule_import(
+                is_class,
+                is_relative,
+                mod_root,
+                &module_text,
+                &symbol,
+                &local,
+                alias.as_deref(),
+            ) {
                 self.record_submodule_import(
                     is_relative,
                     mod_root,
@@ -1100,6 +2025,49 @@ impl Lowerer<'_> {
                 );
             }
         });
+    }
+
+    /// Returns `true` when `from pkg import sym` should be lowered as a submodule import.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checks parsed import_from fields without extra allocation"
+    )]
+    fn should_record_submodule_import(
+        &self,
+        is_class: bool,
+        is_relative: bool,
+        mod_root: &str,
+        module_text: &str,
+        symbol: &str,
+        local: &str,
+        alias: Option<&str>,
+    ) -> bool {
+        !is_class
+            && !is_all_caps_constant(symbol)
+            && (is_relative
+                || !is_stdlib_module(mod_root)
+                || crate::is_stdlib_submodule(&join_module_path(module_text, symbol)))
+            && !self.used_as_type(local)
+            && !self.used_as_subscript(local)
+            && (self.used_as_module(local)
+                || self.is_reexported_submodule(is_relative, module_text, symbol, local, alias))
+    }
+
+    /// Returns `true` if `name` appears as a subscripted value (`name[...]`) in the file,
+    /// indicating a container/mapping rather than an imported submodule.
+    fn used_as_subscript(&self, name: &str) -> bool {
+        self.src.match_indices(name).any(|(idx, _)| {
+            let before = self
+                .src
+                .get(..idx)
+                .and_then(|head| head.chars().next_back());
+            let after = self
+                .src
+                .get(idx.saturating_add(name.len())..)
+                .unwrap_or_default();
+            !before.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+                && after.trim_start_matches([' ', '\t']).starts_with('[')
+        })
     }
 
     /// Returns `true` if `name` appears as an attribute qualifier (`name.attr`) in the file.
@@ -1177,8 +2145,15 @@ impl Lowerer<'_> {
             }
             let trimmed_head = head.trim_end();
             let trimmed_tail = tail.trim_start();
+            // `list[name]` is a subscript; `f(arg=[name])` / `= [name]` a list literal.
+            let subscripted = trimmed_head.strip_suffix('[').is_some_and(|before| {
+                before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == ']')
+            });
             trimmed_head.ends_with("->")
-                || (trimmed_head.ends_with('[') && trimmed_tail.starts_with([']', ',', '[']))
+                || (subscripted && trimmed_tail.starts_with([']', ',', '[']))
                 || (trimmed_head.ends_with(',') && trimmed_tail.starts_with(']'))
         })
     }
@@ -1360,11 +2335,30 @@ impl Lowerer<'_> {
         None
     }
 
+    /// The builtin class among a class's written bases (`class Bag(dict)`), unless an import
+    /// rebinds that name; `object` is every class's base and names nothing.
+    fn builtin_base(&self, raw_bases: &[String]) -> Option<String> {
+        raw_bases
+            .iter()
+            .map(|base| type_head(base))
+            .find(|head| {
+                *head != "object"
+                    && crate::is_builtin_type_name(head)
+                    && self.imported_name(head).is_none()
+            })
+            .map(str::to_owned)
+    }
+
     /// Lowers a `class_definition`, its bases, annotated fields, and methods.
     ///
     /// A class nested in a class body is named through its outer class (`BaseSettings.Config`),
     /// as code outside the body reaches it, so same-named nested classes stay distinct.
-    fn class_def(&mut self, node: AstNode<'_>, outer: Option<&ClassCtx>) {
+    fn class_def(
+        &mut self,
+        node: AstNode<'_>,
+        decorated: Option<AstNode<'_>>,
+        outer: Option<&ClassCtx>,
+    ) {
         let parts = class_parts(node);
         let Some(short_name) = parts.name.map(|n| self.text(n).to_owned()) else {
             return;
@@ -1427,11 +2421,16 @@ impl Lowerer<'_> {
             self.collect_callable_attrs(body, &methods, &mut callable_attrs);
         }
         let enclosing_nested = self.collect_enclosing_nested();
+        let builtin_base = self.builtin_base(&raw_bases);
+        let scope_span = class_body.map_or_else(|| node.span(), AstNode::span);
+        let (class_fixture_names, pytest_marks) =
+            self.collect_class_pytest_meta(decorated, class_body, outer);
         let ctx = Rc::new(ClassCtx {
             name,
             type_idx,
             super_base,
             super_bases,
+            builtin_base,
             methods,
             implemented_methods,
             properties,
@@ -1444,6 +2443,9 @@ impl Lowerer<'_> {
             nested_classes,
             stored_attrs,
             callable_attrs,
+            scope_span,
+            class_fixture_names,
+            pytest_marks,
         });
         if let Some(body) = class_body {
             // Methods of a class nested in a function are not closures of that function.
@@ -1452,8 +2454,73 @@ impl Lowerer<'_> {
             self.scopes = saved;
             if enclosing_fn_path.is_some() {
                 // Class-body statements inside a function execute when the function runs.
-                self.walk_nested_class_body_exprs(body);
+                self.walk_nested_class_body_exprs(body, &ctx.name);
             }
+        }
+        if ctx.is_protocol {
+            self.record_protocol_members(&ctx);
+        }
+    }
+
+    /// Collects class-scoped fixture names and inherited/body pytest marks for a class.
+    fn collect_class_pytest_meta(
+        &self,
+        decorated: Option<AstNode<'_>>,
+        class_body: Option<AstNode<'_>>,
+        outer: Option<&ClassCtx>,
+    ) -> (FxHashSet<String>, PytestMarks) {
+        let mut class_fixture_names = FxHashSet::default();
+        let mut pytest_marks = outer.map_or_default(|ctx| ctx.pytest_marks.clone());
+        if let Some(deco_node) = decorated {
+            self.collect_marks_from_decorated(deco_node, &mut pytest_marks);
+        }
+        if let Some(body) = class_body {
+            let ks = kinds();
+            let fs = fields();
+            self.collect_pytestmark_from_block(body, &mut pytest_marks);
+            for_each_named_child(body, |member| {
+                if member.kind_id() == ks.decorated_definition
+                    && let Some(mdef) = member.child_by_field_id(fs.definition)
+                    && mdef.kind_id() == ks.function_definition
+                    && let Some(short) = self.field_text(mdef, fs.name)
+                    && let Some(exposed) = self.decorated_fixture_exposed_name(member, &short)
+                {
+                    let _: bool = class_fixture_names.insert(exposed);
+                }
+            });
+        }
+        (class_fixture_names, pytest_marks)
+    }
+
+    /// Records a `typing.Protocol` class's members on its [`TypeDecl`] (`methods` and
+    /// `method_sigs`, `self` excluded, the last `def` of a name winning), so classes that
+    /// never subclass it are matched to it structurally by their method set.
+    fn record_protocol_members(&mut self, ctx: &ClassCtx) {
+        let mut sigs: Vec<hir::MethodSig> = Vec::new();
+        for callable in &self.hir.callables {
+            if callable.owner_type.as_deref() != Some(ctx.name.as_str())
+                || !ctx.methods.contains(&callable.name)
+            {
+                continue;
+            }
+            let sig = hir::MethodSig::new(
+                callable.name.clone(),
+                callable
+                    .params
+                    .iter()
+                    .map(|param| param.type_name.clone())
+                    .collect(),
+            )
+            .with_return_types(callable.return_types.clone());
+            if let Some(slot) = sigs.iter_mut().find(|prev| prev.name == sig.name) {
+                *slot = sig;
+            } else {
+                sigs.push(sig);
+            }
+        }
+        if let Some(decl) = self.hir.types.get_mut(ctx.type_idx) {
+            decl.methods = sigs.iter().map(|sig| sig.name.clone()).collect();
+            decl.method_sigs = sigs;
         }
     }
 
@@ -1582,15 +2649,159 @@ impl Lowerer<'_> {
     /// Walks non-definition expressions in a class body nested inside a function so calls made
     /// during class construction (e.g. `_meta = Options(table)`) are attributed to the enclosing
     /// function without leaking class attributes as locals.
-    fn walk_nested_class_body_exprs(&mut self, body: AstNode<'_>) {
+    fn walk_nested_class_body_exprs(&mut self, body: AstNode<'_>, class: &str) {
+        self.walk_class_body_exprs(body, Some(class));
+    }
+
+    /// The callable a call site being lowered belongs to: the innermost function, or, for
+    /// module-level and class-body code, the file's `module_init` initializer
+    /// ([`Callable::is_initializer`]), created on first use.
+    fn call_owner(&mut self) -> Option<usize> {
+        if let Some(scope) = self.scope() {
+            return Some(scope.callable);
+        }
+        let stmt = self.init_stmt?;
+        self.init_span = Some(self.init_span.map_or(stmt, |span| {
+            Span::new(
+                span.start_line.min(stmt.start_line),
+                span.end_line.max(stmt.end_line),
+                span.start_byte.min(stmt.start_byte),
+                span.end_byte.max(stmt.end_byte),
+            )
+        }));
+        Some(*self.module_init.get_or_insert_with(|| {
+            let idx = self.hir.callables.len();
+            self.hir.callables.push(Callable::module_init(stmt));
+            idx
+        }))
+    }
+
+    /// Lowers the calls of module-level code (statements outside any `def`, class bodies,
+    /// class decorators, `if __name__ == "__main__":` blocks) into `module_init`
+    /// ([`Self::call_owner`]). Declarations, imports and module-level bindings are lowered by
+    /// [`Self::block`]; this walk only adds call sites. `top` marks the module's own
+    /// statement list, whose statements delimit `module_init`'s span.
+    fn module_init_block(&mut self, block: AstNode<'_>, top: bool) {
+        for_each_named_child(block, |stmt| {
+            if top {
+                self.init_stmt = Some(stmt.span());
+            }
+            self.module_init_stmt(stmt);
+        });
+        if top {
+            self.init_stmt = None;
+        }
+    }
+
+    /// Lowers the calls of one module-level statement into `module_init`.
+    fn module_init_stmt(&mut self, stmt: AstNode<'_>) {
         let ks = kinds();
         let fs = fields();
+        let kind_id = stmt.kind_id();
+        if kind_id == ks.function_definition {
+            // A `def` statement evaluates its defaults (and annotations) when it runs; the
+            // body runs only when called.
+            self.definition_time_exprs(stmt, None, None);
+        } else if kind_id == ks.import_statement
+            || kind_id == ks.import_from_statement
+            || kind_id == ks.type_alias_statement
+            || kind_id == ks.comment
+        {
+            // Nothing runs that calls into the workspace.
+        } else if kind_id == ks.decorated_definition {
+            if let Some(def) = stmt.child_by_field_id(fs.definition) {
+                // Decorators (and a function's defaults) run, and the decorators are applied
+                // to what is defined, when the `def` or `class` statement does.
+                self.definition_time_exprs(def, Some(stmt), None);
+                if def.kind_id() == ks.class_definition {
+                    self.module_init_stmt(def);
+                }
+            }
+        } else if kind_id == ks.class_definition {
+            if let Some(body) = stmt.child_by_field_id(fs.body) {
+                let name = self.field_text(stmt, fs.name);
+                self.walk_class_body_exprs(body, name.as_deref());
+            }
+        } else if kind_id == ks.expression_statement {
+            if let Some(expr) = stmt.named_child(0) {
+                self.walk_rhs(expr);
+            }
+        } else if ks.is_nested_def_container(stmt) {
+            // `if`, `for`, `while`, `with`, `try` and their clauses: conditions, iterables and
+            // context managers are expressions, bodies are statement lists.
+            for_each_named_child(stmt, |child| {
+                if ks.is_nested_def_container(child) || child.kind_id() == ks.block {
+                    self.module_init_block(child, false);
+                } else {
+                    self.module_init_stmt(child);
+                }
+            });
+        } else {
+            self.walk(stmt);
+        }
+    }
+
+    /// Walks the value side of a module-level or class-body expression statement: the right
+    /// side of an assignment (chained `a = b = f()` included), whose names [`Self::block`]
+    /// already bound, or the whole expression.
+    fn walk_rhs(&mut self, expr: AstNode<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        let mut is_alias = false;
+        let mut value = expr;
+        while value.kind_id() == ks.assignment || value.kind_id() == ks.augmented_assignment {
+            let (left_opt, type_opt, right_opt) = three_fields(value, fs.left, fs.type_, fs.right);
+            let Some(right) = right_opt else {
+                return;
+            };
+            if value.kind_id() == ks.assignment {
+                let type_alias = type_opt.is_some_and(|ann| {
+                    let text = self.text(ann);
+                    text == "TypeAlias" || text.ends_with(".TypeAlias")
+                });
+                let lhs_alias = left_opt
+                    .filter(|left| left.kind_id() == ks.identifier)
+                    .is_some_and(|left| {
+                        self.is_alias_expression(right)
+                            && self.names_type_alias(self.text(left), right)
+                    });
+                is_alias |= type_alias || lhs_alias;
+            }
+            value = right;
+        }
+        self.with_type_use(is_alias, |lowerer| lowerer.walk(value));
+    }
+
+    /// Walks the statements of a class body that run when the class statement does: every
+    /// one but nested `def`s and classes (lowered on their own). Assignments walk only their
+    /// value: the class attribute they bind is recorded by [`Self::class_attribute`].
+    fn walk_class_body_exprs(&mut self, body: AstNode<'_>, class: Option<&str>) {
+        let ks = kinds();
+        let fs = fields();
+        let methods = self.class_body_def_names(body);
+        let owner = class.map(|name| (name, &methods));
         for_each_named_child(body, |stmt| {
             let kind_id = stmt.kind_id();
-            if kind_id == ks.function_definition
-                || kind_id == ks.class_definition
-                || kind_id == ks.decorated_definition
+            let defined = if kind_id == ks.decorated_definition {
+                stmt.child_by_field_id(fs.definition)
+            } else {
+                Some(stmt)
+            };
+            let decorated = (kind_id == ks.decorated_definition).then_some(stmt);
+            if let Some(def) = defined
+                && (def.kind_id() == ks.function_definition || def.kind_id() == ks.class_definition)
             {
+                // A method's decorators and defaults run with the class body; so does a
+                // nested class's body.
+                self.definition_time_exprs(def, decorated, owner);
+                if def.kind_id() == ks.class_definition
+                    && let Some(inner_body) = def.child_by_field_id(fs.body)
+                {
+                    let inner = self.field_text(def, fs.name).map(|inner| {
+                        class.map_or_else(|| inner.clone(), |outer| format!("{outer}.{inner}"))
+                    });
+                    self.walk_class_body_exprs(inner_body, inner.as_deref());
+                }
                 return;
             }
             if kind_id == ks.expression_statement {
@@ -1670,7 +2881,8 @@ impl Lowerer<'_> {
     fn class_attribute(&mut self, node: AstNode<'_>, ctx: &ClassCtx) {
         let ks = kinds();
         let fs = fields();
-        let (left_opt, type_opt, raw_right) = three_fields(node, fs.left, fs.type_, fs.right);
+        let (left_opt, written_type, raw_right) = three_fields(node, fs.left, fs.type_, fs.right);
+        let type_opt = written_type.filter(|ann| !is_bare_qualifier(self.text(*ann)));
         let right_opt = raw_right.map(unwrap_chained_assignment);
         if let Some(chained) = raw_right.filter(|rhs| rhs.kind_id() == ks.assignment) {
             self.class_attribute(chained, ctx);
@@ -1690,7 +2902,9 @@ impl Lowerer<'_> {
                     && !is_dynamic_annotation(&ctor_ty)
                 {
                     let qualified = qualify_nested(&ctor_ty, ctx);
-                    self.add_field(ctx.type_idx, &name, &qualified, left.span());
+                    // A class-level default is one of the values the attribute holds: a
+                    // `self.name = Other()` anywhere in the class widens it.
+                    self.add_or_widen_field(ctx.type_idx, &name, &qualified, left.span());
                     return;
                 }
                 if let Some(dict_ty) = self.dict_literal_field_type(rhs) {
@@ -1702,7 +2916,7 @@ impl Lowerer<'_> {
             return;
         };
         let annotation_text = qualify_nested(self.text(annotation), ctx);
-        self.add_field(ctx.type_idx, &name, &annotation_text, left.span());
+        self.declare_field(ctx.type_idx, &name, &annotation_text, left.span());
     }
 
     /// Infers `dict[Any, V]` from a non-empty class-body dict literal whose values are
@@ -2148,7 +3362,8 @@ impl Lowerer<'_> {
             .or_else(|| self.class_values.get(&key).cloned().flatten())
     }
 
-    /// `T` of a class's `attr: type[T]` field, when it names one class.
+    /// `T` of a class's `attr: type[T]` field or `@property -> type[T]`, when it names one class
+    /// (resolving bounded `TypeVar`s to their bound).
     fn declared_class_object(&self, key: &(usize, String)) -> Option<String> {
         let (type_idx, attr) = key;
         if !self.class_object_fields.contains(key) {
@@ -2160,12 +3375,47 @@ impl Lowerer<'_> {
             .fields
             .iter()
             .find(|field| field.name.as_deref() == Some(attr.as_str()))
-            .map(|field| field.type_name.clone())
+            .and_then(|field| {
+                let head = type_head(&field.type_name);
+                match self.type_vars.get(head) {
+                    Some(Some(bound)) => Some(type_head(bound).to_owned()),
+                    Some(None) => None,
+                    None => Some(head.to_owned()),
+                }
+            })
             .filter(|ty| self.constructible(ty))
     }
 
-    /// Whether a `type[T]` names one class to construct: not a type variable (`type[T]` holds
-    /// any class its bound admits) or a dynamic or builtin type.
+    /// `T` of `attr` when `ctx` (or a same-file base class) declares `attr: type[T]` or
+    /// `@property def attr(self) -> type[T]`.
+    fn class_object_field_target(&self, ctx: &ClassCtx, attr: &str) -> Option<String> {
+        if let Some(found) = self.declared_class_object(&(ctx.type_idx, attr.to_owned())) {
+            return Some(found);
+        }
+        let mut seen: FxHashSet<String> = ctx.lineage.clone();
+        let mut queue: Vec<String> = ctx.lineage.iter().cloned().collect();
+        while let Some(base_name) = queue.pop() {
+            for (idx, decl) in self.hir.types.iter().enumerate() {
+                if decl.name == base_name {
+                    if let Some(found) = self.declared_class_object(&(idx, attr.to_owned())) {
+                        return Some(found);
+                    }
+                    for field in &decl.fields {
+                        if field.name.is_none() {
+                            let head = type_head(&field.type_name);
+                            if seen.insert(head.to_owned()) {
+                                queue.push(head.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a `type[T]` names one class to construct: not an unbounded type variable or a
+    /// dynamic or builtin type.
     fn constructible(&self, ty: &str) -> bool {
         is_instance_type(ty) && is_dotted_name(ty) && !self.type_vars.contains_key(ty)
     }
@@ -2269,6 +3519,7 @@ impl Lowerer<'_> {
         decl_span: Span,
         class: Option<&ClassCtx>,
         decorator_names: &[String],
+        is_fixture_fn: bool,
     ) -> Vec<String> {
         let return_types = return_type.map_or_else(Vec::new, |ret| {
             let text = self.text(ret);
@@ -2318,12 +3569,19 @@ impl Lowerer<'_> {
             } else {
                 written
             };
-            vec![context_manager_return(decorator_names, &cleaned).unwrap_or(cleaned)]
+            vec![
+                context_manager_return(decorator_names, is_fixture_fn, &cleaned).unwrap_or(cleaned),
+            ]
         });
         if let (true, Some(ctx), [ret]) =
             (is_property(decorator_names), class, return_types.as_slice())
         {
             self.property_field(ctx.type_idx, short_name, ret, decl_span);
+            if return_type.is_some_and(|ret_node| is_class_object_annotation(self.text(ret_node))) {
+                let _: bool = self
+                    .class_object_fields
+                    .insert((ctx.type_idx, short_name.to_owned()));
+            }
         }
         return_types
     }
@@ -2358,7 +3616,8 @@ impl Lowerer<'_> {
     fn module_assignment(&mut self, node: AstNode<'_>) {
         let ks = kinds();
         let fs = fields();
-        let (left_opt, type_opt, raw_right) = three_fields(node, fs.left, fs.type_, fs.right);
+        let (left_opt, written_type, raw_right) = three_fields(node, fs.left, fs.type_, fs.right);
+        let type_opt = written_type.filter(|ann| !is_bare_qualifier(self.text(*ann)));
         let right_opt = raw_right.map(unwrap_chained_assignment);
         if let Some(chained) = raw_right.filter(|rhs| rhs.kind_id() == ks.assignment) {
             self.module_assignment(chained);
@@ -2373,6 +3632,7 @@ impl Lowerer<'_> {
         if name == "_" {
             return;
         }
+        self.record_function_table(&name, right_opt, node.span());
         // `T = TypeVar("T", bound=B)` is a type parameter, not a runtime value bound to
         // `ext::typing.TypeVar`: record a `TypeDecl::Alias` to its bound for cross-module
         // importers without adding to `self.type_aliases` (so same-file generic signatures
@@ -2409,8 +3669,8 @@ impl Lowerer<'_> {
             let text = self.text(annotation).to_owned();
             if text == "TypeAlias" || text.ends_with(".TypeAlias") {
                 if let Some(right) = right_opt {
-                    let target = self.text(right).to_owned();
-                    self.push_alias(&name, &target, node.span());
+                    let target = self.text(unwrap_parens(right)).to_owned();
+                    self.push_alias(&name, &target, Some(right), node.span());
                 }
                 return;
             }
@@ -2420,11 +3680,14 @@ impl Lowerer<'_> {
                 annotation_binding(&text)
             })
         } else if let Some(right) = right_opt.filter(|right| {
-            self.is_alias_expression(*right)
-                && (is_camel_case(name.trim_start_matches('_')) || self.is_typing_union(*right))
+            self.is_alias_expression(*right) && self.names_type_alias(&name, *right)
         }) {
-            let target = self.text(right).to_owned();
-            self.push_alias(&name, &target, node.span());
+            let target = self.text(unwrap_parens(right)).to_owned();
+            self.push_alias(&name, &target, Some(right), node.span());
+            return;
+        } else if let Some(target) = right_opt.and_then(|right| self.new_type_target(right)) {
+            // `UserId = NewType("UserId", Base)`: a value of it has every method of `Base`.
+            self.push_alias(&name, &target, None, node.span());
             return;
         } else {
             let alternatives =
@@ -2442,6 +3705,9 @@ impl Lowerer<'_> {
                 }
                 return;
             }
+            if let Some(right) = right_opt {
+                self.emit_module_imported_table_read(&name, right, node.span());
+            }
             right_opt.and_then(|right| self.classify_rhs(right))
         };
         if let Some(binding_source) = source {
@@ -2457,6 +3723,28 @@ impl Lowerer<'_> {
                 self.file_span,
                 node.span(),
             ));
+        }
+    }
+
+    /// Emits module-level `#fn_table_read:` marker bindings when `right` reads an imported
+    /// workspace function table.
+    fn emit_module_imported_table_read(&mut self, name: &str, right: AstNode<'_>, span: Span) {
+        if let Some((table_expr, default_extra)) = self.imported_table_read(right) {
+            self.hir.bindings.push(Binding::new(
+                name.to_owned(),
+                BindingSource::FieldAccess {
+                    expr: format!("{FN_TABLE_READ_PREFIX}{table_expr}"),
+                },
+                None,
+                self.file_span,
+                span,
+            ));
+            if let Some(extra) = default_extra {
+                self.hir.bindings.push(
+                    Binding::new(name.to_owned(), extra, None, self.file_span, span)
+                        .with_possible(Some(PossibleReason::ReassignableBinding)),
+                );
+            }
         }
     }
 
@@ -2545,43 +3833,66 @@ impl Lowerer<'_> {
             return;
         };
         let name = self.text(name_node);
-        let target = self.text(target_node).to_owned();
+        let target = self.text(unwrap_parens(target_node)).to_owned();
         let head = name.split('[').next().unwrap_or(name).trim().to_owned();
-        self.push_alias(&head, &target, node.span());
+        self.push_alias(&head, &target, Some(target_node), node.span());
+    }
+
+    /// Whether `name = right`, `right` a type expression ([`Self::is_alias_expression`]), is
+    /// a type alias by its name: a `CamelCase` name, any name of a `typing` union/`Annotated`, or an
+    /// upper-case name bound to a bare class (`URL = Url`, marshmallow `fields.URL`).
+    fn names_type_alias(&self, name: &str, right: AstNode<'_>) -> bool {
+        let trimmed = name.trim_start_matches('_');
+        let inner = unwrap_parens(right);
+        is_camel_case(trimmed)
+            || self.is_typing_union(inner)
+            || (inner.kind_id() == kinds().identifier
+                && trimmed.chars().next().is_some_and(char::is_uppercase))
     }
 
     /// Returns `true` if a module-level right-hand side is a typing alias expression
     /// (`Annotated[...]`, `Optional[...]`, `Union[...]`).
     fn is_alias_expression(&self, right: AstNode<'_>) -> bool {
         let ks = kinds();
-        let kind_id = right.kind_id();
+        let expr = unwrap_parens(right);
+        let kind_id = expr.kind_id();
         if kind_id == ks.identifier {
-            let text = self.text(right);
+            let text = self.text(expr);
             return self.module_classes.contains(text)
                 || self.imported_classes.contains(text)
                 || self.type_aliases.contains_key(text);
         }
         if kind_id == ks.binary_operator {
-            return self.is_union_expression(right);
+            return self.is_union_expression(expr);
         }
         if kind_id != ks.subscript {
             return false;
         }
-        let text = self.text(right);
+        let text = self.text(expr);
         split_generic(text).is_some_and(|(head, _)| {
             let name = last_segment(head);
             // A typing construct or builtin container (`set[TypeModelOrEnum]`,
-            // `Literal["a", "b"]`) is a type expression; `Rows = table["rows"]` is not.
-            TYPING_NAMES.contains(&name) || BUILTIN_TYPES.contains(&name)
+            // `Literal["a", "b"]`) is a type expression, and so is a parametrized class of
+            // the file (`IntBox = Box[int]`); `Rows = table["rows"]` is not.
+            TYPING_NAMES.contains(&name)
+                || BUILTIN_TYPES.contains(&name)
+                || self.std_container_class(head)
+                || (head == name
+                    && (self.module_classes.contains(name) || self.imported_classes.contains(name)))
+                || (head.contains('.')
+                    && (is_camel_case(name) || is_acronym_class(name))
+                    && self.local(head.split('.').next().unwrap_or("")).is_none())
         })
     }
 
-    /// Returns `true` for `Union[...]` / `Optional[...]`, a type whatever its name's case
-    /// (e.g. `LN = Union[Leaf, Node]`).
+    /// Returns `true` for `Union[...]` / `Optional[...]` / `Annotated[...]`, a type whatever its
+    /// name's case (e.g. `LN = Union[Leaf, Node]`, `session_dep = Annotated[Session, ...]`).
     fn is_typing_union(&self, right: AstNode<'_>) -> bool {
-        right.kind_id() == kinds().subscript
-            && split_generic(self.text(right))
-                .is_some_and(|(head, _)| matches!(last_segment(head), "Union" | "Optional"))
+        let inner = unwrap_parens(right);
+        inner.kind_id() == kinds().subscript
+            && split_generic(self.text(inner)).is_some_and(|(head, _)| {
+                matches!(last_segment(head), "Union" | "Optional" | "Annotated")
+            })
     }
 
     /// Returns `true` for a PEP 604 union of types (`str | list[str] | APIKey | OAuth2`): every
@@ -2634,8 +3945,39 @@ impl Lowerer<'_> {
         self.type_aliases.get(&cleaned).cloned().unwrap_or(cleaned)
     }
 
-    /// Pushes an alias [`TypeDecl`] plus fields for every type referenced by `target`.
-    fn push_alias(&mut self, name: &str, target: &str, span: Span) {
+    /// The base type of a `NewType("Name", Base)` call (`typing.NewType`, however imported),
+    /// as written.
+    fn new_type_target(&self, value: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        if value.kind_id() != ks.call {
+            return None;
+        }
+        let (func_opt, args_opt) = two_fields(value, fs.function, fs.arguments);
+        let written = self.text(func_opt?);
+        let canonical = self.imported_name(written)?;
+        if !matches!(
+            canonical.as_str(),
+            "typing.NewType" | "typing_extensions.NewType"
+        ) {
+            return None;
+        }
+        let args = collect_non_comment_children(args_opt?);
+        let [_, base] = args.as_slice() else {
+            return None;
+        };
+        (base.kind_id() != ks.keyword_argument).then(|| self.text(*base).to_owned())
+    }
+
+    /// Pushes an alias [`TypeDecl`] plus fields for every type referenced by `target` and
+    /// `#dep:` marker fields for `Annotated[..., Depends(fn) / Security(fn)]` dependencies.
+    fn push_alias(
+        &mut self,
+        name: &str,
+        target: &str,
+        target_node: Option<AstNode<'_>>,
+        span: Span,
+    ) {
         let primary = clean_annotation(target).unwrap_or_else(|| target.trim().to_owned());
         drop(self.type_aliases.insert(name.to_owned(), primary.clone()));
         let primary_head = type_head(&primary).to_owned();
@@ -2647,6 +3989,23 @@ impl Lowerer<'_> {
                 fields.push(Field::new(Some(format!("[{reference}]")), reference, span));
             }
         }
+        if let Some(node) = target_node {
+            let mut deps = Vec::new();
+            self.collect_annotated_deps(node, &mut deps);
+            for (idx, (dep_expr, dep_span)) in deps.into_iter().enumerate() {
+                fields.push(Field::new(
+                    Some(format!("{}{idx}", hir::ANNOTATED_DEP_PREFIX)),
+                    dep_expr,
+                    dep_span,
+                ));
+            }
+        }
+        // `X = Y` names `Y` itself (PY4-3): an importer of `X` gets `Y`, external or not.
+        fields.push(Field::new(
+            Some(hir::TRANSPARENT_ALIAS_FIELD.to_owned()),
+            String::new(),
+            span,
+        ));
         self.hir.types.push(TypeDecl::new(
             name.to_owned(),
             TypeKind::Alias,
@@ -2666,7 +4025,7 @@ impl Lowerer<'_> {
         };
         let def_kind = def.kind_id();
         if def_kind == ks.class_definition {
-            self.class_def(def, class_ctx.map(Rc::as_ref));
+            self.class_def(def, Some(node), class_ctx.map(Rc::as_ref));
         } else if def_kind == ks.function_definition {
             let _: Option<usize> = self.function(def, Some(node), class_ctx);
         } else {
@@ -2685,17 +4044,16 @@ impl Lowerer<'_> {
     ) -> Option<usize> {
         let parts = def_parts(node);
         let short_name = self.text(parts.name?).to_owned();
-        let (decorators, decorator_names) = self.collect_decorators(decorated);
+        let decorator_names = self.collect_decorators(decorated);
         let is_static = decorator_names.iter().any(|name| name == "staticmethod");
 
         let (name, owner, direct_class, kind) = self.fn_identity(&short_name, class_ctx);
-        let skip = self.should_skip_stub_fn(
+        if self.should_skip_stub_fn(
             &short_name,
             &decorator_names,
             parts.body,
             direct_class.as_deref(),
-        );
-        if skip {
+        ) {
             self.record_stub_signature(
                 &parts,
                 owner,
@@ -2713,27 +4071,27 @@ impl Lowerer<'_> {
             |list| self.params(list, has_receiver),
         );
         let decl_span = decorated.map_or_else(|| node.span(), AstNode::span);
-        let mut return_types = self.return_types(
-            parts.return_type,
+        let is_fixture_fn = self.record_function_decorators_meta(
+            decorated,
+            node,
+            &short_name,
+            &name,
+            owner.as_deref(),
+            direct_class.as_deref(),
+            decl_span,
+            &mut params,
+        );
+        let (class_receiver, return_types) = self.infer_function_returns(
+            &parts,
+            owner.as_deref(),
             &short_name,
             decl_span,
             direct_class.as_deref(),
             &decorator_names,
-        );
-        self.apply_stub_signature(
-            owner.as_deref(),
-            &short_name,
-            &mut return_types,
-            &mut params,
-        );
-        let class_receiver = owner.clone().filter(|_| {
-            short_name == "__new__" || decorator_names.iter().any(|deco| deco == "classmethod")
-        });
-        self.infer_classmethod_return(
-            parts.body,
-            class_receiver.as_deref(),
+            is_fixture_fn,
             receiver.as_deref(),
-            &mut return_types,
+            has_receiver,
+            &mut params,
         );
         let is_callable_prop_getter = is_callable_property_getter(
             &decorator_names,
@@ -2755,6 +4113,7 @@ impl Lowerer<'_> {
             return_types,
             decl_span,
             &decorator_names,
+            is_fixture_fn,
             direct_class.as_deref(),
             parts.body,
             arity.is_variadic || is_callable_prop_getter,
@@ -2770,6 +4129,7 @@ impl Lowerer<'_> {
             receiver.as_deref(),
             class_receiver,
             arity.class_objects,
+            arity.unpacked_params,
             &params,
             &arity.variadic_params,
             is_static,
@@ -2777,9 +4137,410 @@ impl Lowerer<'_> {
             decl_span,
             parts.body,
         );
-        self.walk_function(parts.parameters, parts.body, &decorators, has_nested_defs);
+        self.maybe_emit_param_dependency_refs(&parts, callable_idx);
+        self.walk_body(&parts, decorated, has_nested_defs, callable_idx);
         drop(self.scopes.pop());
         Some(callable_idx)
+    }
+
+    /// Records module/class-scoped fixture definition and `@singledispatch` implementation
+    /// metadata from a function's decorators, returning whether the function is a pytest fixture.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards declaration metadata for decorator inspection"
+    )]
+    fn record_function_decorators_meta(
+        &mut self,
+        decorated: Option<AstNode<'_>>,
+        node: AstNode<'_>,
+        short_name: &str,
+        name: &str,
+        owner: Option<&str>,
+        direct_class: Option<&ClassCtx>,
+        decl_span: Span,
+        params: &mut [Param],
+    ) -> bool {
+        let fixture_exposed =
+            decorated.and_then(|deco| self.decorated_fixture_exposed_name(deco, short_name));
+        if self.scopes.is_empty() {
+            if let Some(exposed_name) = &fixture_exposed {
+                self.record_module_fixture_binding(
+                    exposed_name,
+                    name,
+                    owner,
+                    direct_class,
+                    decl_span,
+                );
+            }
+            if let Some(deco_node) = decorated {
+                self.record_dispatch_impls(deco_node, node, decl_span, owner, params);
+            }
+        }
+        fixture_exposed.is_some()
+    }
+
+    /// Emits a module- or class-scoped [`hir::FIXTURE_DEF_PREFIX`] binding for a `@pytest.fixture`.
+    fn record_module_fixture_binding(
+        &mut self,
+        exposed_name: &str,
+        name: &str,
+        owner: Option<&str>,
+        direct_class: Option<&ClassCtx>,
+        decl_span: Span,
+    ) {
+        let scope_span = direct_class.map_or(self.file_span, |ctx| ctx.scope_span);
+        let target = owner.map_or_else(|| name.to_owned(), |cls| format!("{cls}.{name}"));
+        self.hir.bindings.push(Binding::new(
+            format!("{}{exposed_name}", hir::FIXTURE_DEF_PREFIX),
+            BindingSource::FunctionValue { target },
+            None,
+            scope_span,
+            decl_span,
+        ));
+    }
+
+    /// Computes `class_receiver` and the inferred/annotated return types for a callable.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards function declaration parts for return type inference"
+    )]
+    fn infer_function_returns(
+        &mut self,
+        parts: &DefParts<'_>,
+        owner: Option<&str>,
+        short_name: &str,
+        decl_span: Span,
+        direct_class: Option<&ClassCtx>,
+        decorator_names: &[String],
+        is_fixture_fn: bool,
+        receiver: Option<&str>,
+        has_receiver: bool,
+        params: &mut [Param],
+    ) -> (Option<String>, Vec<String>) {
+        let mut return_types = self.return_types(
+            parts.return_type,
+            short_name,
+            decl_span,
+            direct_class,
+            decorator_names,
+            is_fixture_fn,
+        );
+        self.apply_stub_signature(owner, short_name, &mut return_types, params);
+        let class_receiver = owner.map(str::to_owned).filter(|_| {
+            short_name == "__new__" || decorator_names.iter().any(|deco| deco == "classmethod")
+        });
+        self.infer_classmethod_return(
+            parts.body,
+            class_receiver.as_deref(),
+            receiver,
+            &mut return_types,
+        );
+        let instance_receiver = receiver
+            .filter(|_| has_receiver && class_receiver.is_none() && !is_property(decorator_names));
+        self.infer_returns_self(parts.body, instance_receiver, &mut return_types);
+        self.infer_yielded_return(parts, decorator_names, is_fixture_fn, &mut return_types);
+        (class_receiver, return_types)
+    }
+
+    /// Emits `function_ref` edges from `callable_idx` for `Depends`/`Security` parameters when
+    /// the callable has a body.
+    fn maybe_emit_param_dependency_refs(&mut self, parts: &DefParts<'_>, callable_idx: usize) {
+        if self
+            .hir
+            .callables
+            .get(callable_idx)
+            .is_some_and(|callable| callable.has_body)
+            && let Some(param_list) = parts.parameters
+        {
+            self.emit_param_dependency_refs(param_list, callable_idx);
+        }
+    }
+
+    /// Emits `function_ref` edges from `callable_idx` for FastAPI/Starlette/Litestar
+    /// dependency markers (`Depends(fn)`, `Security(fn)`) inside parameter annotations and
+    /// defaults.
+    fn emit_param_dependency_refs(&mut self, params: AstNode<'_>, callable_idx: usize) {
+        let fs = fields();
+        for_each_named_child(params, |param| {
+            let (val_opt, type_opt) = two_fields(param, fs.value, fs.type_);
+            if let Some(ty) = type_opt {
+                self.scan_dependency_calls(ty, callable_idx);
+            }
+            if let Some(value) = val_opt {
+                self.scan_dependency_calls(value, callable_idx);
+            }
+        });
+    }
+
+    /// Extracts the dependency target node from a `Depends(arg)` or `Security(arg)` call.
+    fn dependency_marker_target<'tree>(&self, call: AstNode<'tree>) -> Option<AstNode<'tree>> {
+        let ks = kinds();
+        let fs = fields();
+        if call.kind_id() != ks.call {
+            return None;
+        }
+        let (func_opt, args_opt) = two_fields(call, fs.function, fs.arguments);
+        let func = func_opt?;
+        if !self.is_dependency_marker(func) {
+            return None;
+        }
+        let args = args_opt?;
+        let mut dep_arg = None;
+        let mut kw_dep = None;
+        for_each_named_child(args, |arg| {
+            if arg.kind_id() == ks.comment {
+                return;
+            }
+            if arg.kind_id() == ks.keyword_argument {
+                if kw_dep.is_none()
+                    && let (Some(name_node), Some(val)) = two_fields(arg, fs.name, fs.value)
+                    && self.text(name_node) == "dependency"
+                {
+                    kw_dep = Some(val);
+                }
+            } else if dep_arg.is_none()
+                && arg.kind_id() != ks.list_splat
+                && arg.kind_id() != ks.dictionary_splat
+            {
+                dep_arg = Some(arg);
+            } else {
+                // Additional positional arguments.
+            }
+        });
+        dep_arg.or(kw_dep)
+    }
+
+    /// Collects `(target_expr, span)` for every `Depends(arg)` / `Security(arg)` inside
+    /// `Annotated[Base, <meta>...]` metadata of a type alias RHS.
+    fn collect_annotated_deps(&self, node: AstNode<'_>, out: &mut Vec<(String, Span)>) {
+        let ks = kinds();
+        let fs = fields();
+        let inner = unwrap_parens(node);
+        let kind_id = inner.kind_id();
+        if kind_id == ks.function_definition
+            || kind_id == ks.class_definition
+            || kind_id == ks.lambda
+        {
+            return;
+        }
+        let annotated_args: Option<Vec<AstNode<'_>>> = if kind_id == ks.subscript
+            && let Some(value) = inner.child_by_field_id(fs.value)
+            && last_segment(self.text(unwrap_parens(value))) == "Annotated"
+        {
+            let mut args = Vec::new();
+            for_each_named_child(inner, |child| {
+                if !child.same_range(value) && child.kind_id() != ks.comment {
+                    args.push(child);
+                }
+            });
+            if args.len() == 1
+                && let Some(only) = args.first().copied()
+                && (only.kind_id() == ks.expression_list || only.kind_id() == ks.tuple)
+            {
+                args = collect_non_comment_children(only);
+            }
+            Some(args)
+        } else if kind_id != ks.subscript
+            && inner.named_child_count() == 2
+            && let (Some(head_node), Some(params_node)) =
+                (inner.named_child(0), inner.named_child(1))
+            && last_segment(self.text(unwrap_parens(head_node))) == "Annotated"
+            && self.text(params_node).trim_start().starts_with('[')
+        {
+            Some(collect_non_comment_children(params_node))
+        } else {
+            None
+        };
+        if let Some(arg_nodes) = annotated_args {
+            for (idx, arg) in arg_nodes.into_iter().enumerate() {
+                if idx == 0 {
+                    self.collect_annotated_deps(arg, out);
+                } else {
+                    self.scan_annotated_meta_deps(arg, out);
+                }
+            }
+            return;
+        }
+        for_each_named_child(inner, |child| {
+            self.collect_annotated_deps(child, out);
+        });
+    }
+
+    /// Scans an `Annotated` metadata argument subtree for `Depends(target)` / `Security(target)`.
+    fn scan_annotated_meta_deps(&self, node: AstNode<'_>, out: &mut Vec<(String, Span)>) {
+        let ks = kinds();
+        let kind_id = node.kind_id();
+        if kind_id == ks.function_definition
+            || kind_id == ks.class_definition
+            || kind_id == ks.lambda
+        {
+            return;
+        }
+        if let Some(target) = self.dependency_marker_target(node) {
+            let val = unwrap_parens(target);
+            let expr_text = self.text(val).trim().to_owned();
+            if !expr_text.is_empty() {
+                out.push((expr_text, val.span()));
+            }
+        }
+        for_each_named_child(node, |child| {
+            self.scan_annotated_meta_deps(child, out);
+        });
+    }
+
+    /// Recursively scans an expression or annotation subtree for `Depends(arg)` / `Security(arg)`
+    /// calls and emits a `function_ref` [`CallSite`] from `callable_idx` for their target.
+    fn scan_dependency_calls(&mut self, node: AstNode<'_>, callable_idx: usize) {
+        let ks = kinds();
+        let kind_id = node.kind_id();
+        if kind_id == ks.function_definition
+            || kind_id == ks.class_definition
+            || kind_id == ks.lambda
+        {
+            return;
+        }
+        if let Some(target) = self.dependency_marker_target(node) {
+            self.emit_value_ref_for(target, callable_idx, true);
+        }
+        for_each_named_child(node, |child| {
+            self.scan_dependency_calls(child, callable_idx);
+        });
+    }
+
+    /// Returns `true` when `func` names `Depends` or `Security` (bare, qualified, or imported).
+    fn is_dependency_marker(&self, func: AstNode<'_>) -> bool {
+        let text = self.text(unwrap_parens(func));
+        if matches!(last_segment(text), "Depends" | "Security") {
+            return true;
+        }
+        self.imported_name(text)
+            .is_some_and(|resolved| matches!(last_segment(&resolved), "Depends" | "Security"))
+    }
+
+    /// Walks the body of the function whose scope was just pushed, after binding the pytest
+    /// fixtures its parameters request: those of a test (a function or method named
+    /// `test..`) and of a fixture.
+    fn walk_body(
+        &mut self,
+        parts: &DefParts<'_>,
+        decorated: Option<AstNode<'_>>,
+        has_nested_defs: bool,
+        callable_idx: usize,
+    ) {
+        if self.fixture_requesters.contains(&callable_idx) {
+            self.request_fixtures(parts, decorated, callable_idx);
+        }
+        self.walk_function(parts.body, has_nested_defs);
+    }
+
+    /// Lowers what pytest does with the parameters and marks of a test function or fixture:
+    /// a parameter without a default (not shadowed by `@pytest.mark.parametrize` without
+    /// `indirect`) names a fixture, and `@pytest.mark.usefixtures` (including module/class
+    /// `pytestmark`) requests named fixtures. Each requested fixture is a `function_ref`
+    /// ([`FIXTURE_MARKER`]), and an unannotated parameter holds what the fixture returns or
+    /// yields.
+    ///
+    /// Note: `autouse=True` fixtures do not emit automatic per-test `function_ref` edges when
+    /// unrequested, avoiding `O(tests * autouse_fixtures)` noise without call-site source
+    /// evidence.
+    fn request_fixtures(
+        &mut self,
+        parts: &DefParts<'_>,
+        decorated: Option<AstNode<'_>>,
+        callable_idx: usize,
+    ) {
+        let ks = kinds();
+        let is_test_fn = self
+            .hir
+            .callables
+            .get(callable_idx)
+            .is_some_and(|callable| callable.name.starts_with("test"));
+        let mut marks = if is_test_fn {
+            let mut inherited = self.module_pytest_marks.clone();
+            if let Some(ctx) = self.scope().and_then(|scope| scope.class_ctx.as_ref()) {
+                inherited
+                    .parametrized
+                    .extend(ctx.pytest_marks.parametrized.iter().cloned());
+                inherited
+                    .usefixtures
+                    .extend(ctx.pytest_marks.usefixtures.iter().cloned());
+            }
+            inherited
+        } else {
+            PytestMarks::default()
+        };
+        if let Some(deco_node) = decorated {
+            self.collect_marks_from_decorated(deco_node, &mut marks);
+        }
+        for (name, mark_span) in marks.usefixtures {
+            if marks.parametrized.contains(&name) {
+                continue;
+            }
+            self.hir.calls.push(
+                CallSite::new(
+                    name,
+                    Some(FIXTURE_MARKER.to_owned()),
+                    Vec::new(),
+                    Some(callable_idx),
+                    mark_span,
+                )
+                .with_function_reference(true),
+            );
+        }
+        let (Some(list), Some(body)) = (parts.parameters, parts.body) else {
+            return;
+        };
+        let receiver = self.scope().and_then(|scope| scope.receiver.clone());
+        let class_fixtures = self
+            .scope()
+            .and_then(|scope| scope.class_ctx.as_ref())
+            .map_or_default(|ctx| ctx.class_fixture_names.clone());
+        let mut requested: Vec<(String, bool, Span)> = Vec::new();
+        for_each_named_child(list, |param| {
+            let untyped = param.kind_id() == ks.identifier;
+            let name_node = if untyped {
+                Some(param)
+            } else if param.kind_id() == ks.typed_parameter {
+                param
+                    .named_child(0)
+                    .filter(|inner| inner.kind_id() == ks.identifier)
+            } else {
+                None
+            };
+            if let Some(node) = name_node {
+                requested.push((self.text(node).to_owned(), untyped, param.span()));
+            }
+        });
+        for (name, untyped, span) in requested {
+            // A plain function of this file that shares the name is no fixture: the name is
+            // then a parametrized argument or a plugin's fixture.
+            if receiver.as_deref() == Some(name.as_str())
+                || name == "request"
+                || marks.parametrized.contains(&name)
+                || (self.module_defs.contains(&name)
+                    && !self.fixture_fns.contains(&name)
+                    && !class_fixtures.contains(&name))
+            {
+                continue;
+            }
+            let marker = Some(FIXTURE_MARKER.to_owned());
+            self.hir.calls.push(
+                CallSite::new(name.clone(), marker, Vec::new(), Some(callable_idx), span)
+                    .with_function_reference(true),
+            );
+            if untyped {
+                self.hir.bindings.push(Binding::new(
+                    name.clone(),
+                    BindingSource::CallReturn {
+                        expr: format!("{FIXTURE_MARKER}.{name}()"),
+                        return_index: 0,
+                    },
+                    Some(callable_idx),
+                    body.span(),
+                    span,
+                ));
+            }
+        }
     }
 
     /// Creates, seeds, and pushes a [`FnScope`] for a callable, returning whether it has nested defs.
@@ -2793,6 +4554,7 @@ impl Lowerer<'_> {
         receiver: Option<&str>,
         class_receiver: Option<String>,
         class_objects: FxHashSet<String>,
+        unpacked_params: FxHashSet<String>,
         params: &[Param],
         variadic_params: &[(String, String)],
         is_static: bool,
@@ -2812,6 +4574,7 @@ impl Lowerer<'_> {
             receiver.map(str::to_owned),
             class_receiver,
             class_objects,
+            unpacked_params,
             span,
             body_start,
         );
@@ -2846,6 +4609,7 @@ impl Lowerer<'_> {
         return_types: Vec<String>,
         decl_span: Span,
         decorator_names: &[String],
+        is_fixture_fn: bool,
         direct_class: Option<&ClassCtx>,
         body: Option<AstNode<'_>>,
         is_variadic: bool,
@@ -2875,6 +4639,9 @@ impl Lowerer<'_> {
             .with_arity(is_variadic, optional_params)
             .with_visibility(name_visibility(short_name)),
         );
+        if short_name.starts_with("test") || is_fixture_fn {
+            let _: bool = self.fixture_requesters.insert(callable_idx);
+        }
         callable_idx
     }
 
@@ -2900,6 +4667,7 @@ impl Lowerer<'_> {
             decl_span,
             direct_class,
             decorator_names,
+            false,
         );
         let has_receiver = direct_class.is_some() && !is_static;
         let (_, stub_params, _) = parts.parameters.map_or_else(
@@ -2993,29 +4761,31 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Collects the decorator nodes and their normalized names for a decorated definition.
-    fn collect_decorators<'tree>(
-        &self,
-        decorated: Option<AstNode<'tree>>,
-    ) -> (Vec<AstNode<'tree>>, Vec<String>) {
+    /// Collects the normalized names of the decorators of a decorated definition.
+    fn collect_decorators(&self, decorated: Option<AstNode<'_>>) -> Vec<String> {
         let ks = kinds();
-        let mut decorators = Vec::new();
+        let mut names = Vec::new();
         if let Some(deco) = decorated {
             for_each_named_child(deco, |child| {
-                if child.kind_id() == ks.decorator {
-                    decorators.push(child);
+                if child.kind_id() == ks.decorator
+                    && let Some(expr) = child.named_child(0)
+                {
+                    names.push(self.decorator_name(expr));
                 }
             });
         }
-        let names = decorators
-            .iter()
-            .filter_map(|deco| deco.named_child(0))
-            .map(|expr| self.decorator_name(expr))
-            .collect();
-        (decorators, names)
+        names
     }
 
-    /// Whether a `@overload` stub or module-level typing stub (`if TYPE_CHECKING: def f(): ...`)
+    /// Returns `true` when `cond` tests `TYPE_CHECKING` (`TYPE_CHECKING` or `t.TYPE_CHECKING`).
+    fn is_type_checking_cond(&self, cond: AstNode<'_>) -> bool {
+        let inner = unwrap_parens(cond);
+        let ks = kinds();
+        (inner.kind_id() == ks.identifier || inner.kind_id() == ks.attribute)
+            && last_segment(self.text(inner)) == "TYPE_CHECKING"
+    }
+
+    /// Whether a `@overload` stub or `if TYPE_CHECKING:` typing stub (`if TYPE_CHECKING: def f(): ...`)
     /// should be skipped because a non-overload implementation of `short_name` exists in the same
     /// scope.
     fn should_skip_stub_fn(
@@ -3027,7 +4797,7 @@ impl Lowerer<'_> {
     ) -> bool {
         let is_stub = body.is_some_and(|body_node| self.is_stub_body(body_node));
         let skippable = is_overload(decorator_names)
-            || (is_stub && direct_class.is_none() && self.scopes.is_empty());
+            || (is_stub && self.in_type_checking && self.scopes.is_empty());
         if !skippable {
             return false;
         }
@@ -3105,13 +4875,7 @@ impl Lowerer<'_> {
     ///
     /// A declaration-only stub (`@overload`, protocol or abstract requirement) is not a graph
     /// node, so it owns no calls: its decorators, defaults and stub body are skipped.
-    fn walk_function(
-        &mut self,
-        params_node: Option<AstNode<'_>>,
-        body: Option<AstNode<'_>>,
-        decorators: &[AstNode<'_>],
-        has_nested_defs: bool,
-    ) {
+    fn walk_function(&mut self, body: Option<AstNode<'_>>, has_nested_defs: bool) {
         let bodyless = self.scopes.last().is_some_and(|scope| {
             self.hir
                 .callables
@@ -3120,21 +4884,6 @@ impl Lowerer<'_> {
         });
         if bodyless {
             return;
-        }
-        for deco in decorators {
-            self.decorator(*deco);
-        }
-        if let Some(list) = params_node {
-            let fs = fields();
-            for_each_named_child(list, |param| {
-                let (val_opt, type_opt) = two_fields(param, fs.value, fs.type_);
-                if let Some(value) = val_opt {
-                    self.walk(value);
-                }
-                if let Some(ty) = type_opt {
-                    self.walk(ty);
-                }
-            });
         }
         if let Some(body_node) = body {
             self.walk(body_node);
@@ -3156,11 +4905,14 @@ impl Lowerer<'_> {
             if kind_id == ks.class_definition {
                 // Skip nested classes.
             } else if kind_id == ks.function_definition {
+                // Its defaults run in this function, when the `def` statement does.
+                self.definition_time_exprs(child, None, None);
                 let _: Option<usize> = self.function(child, None, None);
             } else if kind_id == ks.decorated_definition {
                 if let Some(def) = child.child_by_field_id(fs.definition)
                     && def.kind_id() == ks.function_definition
                 {
+                    self.definition_time_exprs(def, Some(child), None);
                     let _: Option<usize> = self.function(def, Some(child), None);
                 }
             } else if ks.is_nested_def_container(child) {
@@ -3171,8 +4923,8 @@ impl Lowerer<'_> {
         });
     }
 
-    /// Appends the owner class to `return_types` when an unannotated `@classmethod` body
-    /// returns `cls(...)` on every return path.
+    /// Appends `"Self"` to `return_types` when an unannotated `@classmethod` body returns `cls(...)`
+    /// (directly or via a single-hop local) on every non-`None` return path.
     fn infer_classmethod_return(
         &self,
         body: Option<AstNode<'_>>,
@@ -3181,33 +4933,176 @@ impl Lowerer<'_> {
         return_types: &mut Vec<String>,
     ) {
         if return_types.is_empty()
-            && let (Some(cls_owner), Some(recv_name), Some(body_node)) =
-                (class_receiver, receiver, body)
+            && class_receiver.is_some()
+            && let (Some(recv_name), Some(body_node)) = (receiver, body)
             && self.classmethod_returns_cls(body_node, recv_name)
         {
-            return_types.push(cls_owner.to_owned());
+            return_types.push("Self".to_owned());
         }
     }
 
     /// Returns `true` if an unannotated `@classmethod` body has at least one `return`
-    /// statement and every returned expression constructs `receiver(...)`.
+    /// statement and every non-`None` returned expression constructs `receiver(...)` (directly or
+    /// through a local bound only to `receiver(...)`).
     fn classmethod_returns_cls(&self, body: AstNode<'_>, receiver: &str) -> bool {
-        let mut found_return = false;
-        let mut all_construct = true;
-        let mut cursor = body.walk();
-        self.scan_classmethod_returns(&mut cursor, receiver, &mut found_return, &mut all_construct);
-        found_return && all_construct
+        let ks = kinds();
+        let fs = fields();
+        let is_cls_call = |expr: AstNode<'_>| {
+            unwrap_call_expr(expr)
+                .and_then(|call| call.child_by_field_id(fs.function))
+                .is_some_and(|func| func.kind_id() == ks.identifier && self.text(func) == receiver)
+        };
+        let mut cls_locals: FxHashMap<&str, bool> = FxHashMap::default();
+        self.collect_cls_locals(body, receiver, &mut cls_locals);
+        body_returns_only(body, self.src, true, &|expr| {
+            let value = unwrap_parens(expr);
+            is_cls_call(value)
+                || (value.kind_id() == ks.identifier
+                    && cls_locals.get(self.text(value)) == Some(&true))
+        })
     }
 
-    /// Recursive worker for [`Self::classmethod_returns_cls`], skipping nested defs/classes.
-    fn scan_classmethod_returns(
+    /// Records locals in `body` (skipping nested defs/classes/lambdas) whose every assignment
+    /// constructs `receiver(...)`.
+    fn collect_cls_locals<'src_ast>(
+        &'src_ast self,
+        node: AstNode<'src_ast>,
+        receiver: &str,
+        cls_locals: &mut FxHashMap<&'src_ast str, bool>,
+    ) {
+        let ks = kinds();
+        let fs = fields();
+        for_each_named_child(node, |child| {
+            let kind_id = child.kind_id();
+            if kind_id == ks.function_definition
+                || kind_id == ks.class_definition
+                || kind_id == ks.lambda
+            {
+                return;
+            }
+            if kind_id == ks.assignment {
+                let (left_opt, _, right_opt) = three_fields(child, fs.left, fs.type_, fs.right);
+                if let Some(left) = left_opt
+                    && left.kind_id() == ks.identifier
+                {
+                    let name = self.text(left);
+                    let is_cls = right_opt.and_then(unwrap_call_expr).is_some_and(|call| {
+                        call.child_by_field_id(fs.function).is_some_and(|callee| {
+                            callee.kind_id() == ks.identifier && self.text(callee) == receiver
+                        })
+                    });
+                    let _: &mut bool = cls_locals
+                        .entry(name)
+                        .and_modify(|ok| *ok &= is_cls)
+                        .or_insert(is_cls);
+                }
+            }
+            self.collect_cls_locals(child, receiver, cls_locals);
+        });
+    }
+
+    /// Types an unannotated instance method (of instance receiver `receiver`) whose every
+    /// non-`None` `return` returns `self`, `self.__class__(...)`, or `type(self)(...)` as
+    /// returning `Self`.
+    fn infer_returns_self(
+        &self,
+        body: Option<AstNode<'_>>,
+        receiver: Option<&str>,
+        return_types: &mut Vec<String>,
+    ) {
+        let ks = kinds();
+        let fs = fields();
+        if return_types.is_empty()
+            && let (Some(recv_name), Some(body_node)) = (receiver, body)
+            && body_returns_only(body_node, self.src, true, &|expr| {
+                let value = unwrap_parens(expr);
+                if value.kind_id() == ks.identifier && self.text(value) == recv_name {
+                    return true;
+                }
+                let Some(call) = unwrap_call_expr(value) else {
+                    return false;
+                };
+                let Some(func) = call.child_by_field_id(fs.function).map(unwrap_parens) else {
+                    return false;
+                };
+                if func.kind_id() == ks.attribute
+                    && let (Some(obj), Some(attr)) = two_fields(func, fs.object, fs.attribute)
+                {
+                    let obj_unwrapped = unwrap_parens(obj);
+                    return obj_unwrapped.kind_id() == ks.identifier
+                        && self.text(obj_unwrapped) == recv_name
+                        && self.text(attr) == "__class__";
+                }
+                if func.kind_id() == ks.call
+                    && let Some(arg) = self.type_of_arg(func)
+                {
+                    let arg_unwrapped = unwrap_parens(arg);
+                    return arg_unwrapped.kind_id() == ks.identifier
+                        && self.text(arg_unwrapped) == recv_name;
+                }
+                false
+            })
+        {
+            return_types.push("Self".to_owned());
+        }
+    }
+
+    /// Types an unannotated generator by what it yields, as `-> Iterator[T]` would (through
+    /// `@contextmanager`, the context manager of that value).
+    fn infer_yielded_return(
+        &self,
+        parts: &DefParts<'_>,
+        decorator_names: &[String],
+        is_fixture_fn: bool,
+        return_types: &mut Vec<String>,
+    ) {
+        if !return_types.is_empty() || parts.return_type.is_some() {
+            return;
+        }
+        let Some(body) = parts.body else {
+            return;
+        };
+        let ks = kinds();
+        let (yielded, yields_known) = self.constructed(body, ks.yield_expr);
+        if !yielded.is_empty() || !yields_known {
+            if yields_known {
+                let declared = format!("Iterator[{}]", yielded.join(" | "));
+                return_types.push(
+                    context_manager_return(decorator_names, is_fixture_fn, &declared)
+                        .unwrap_or(declared),
+                );
+            }
+            return;
+        }
+        // No generator: the class every `return` constructs (`return Client()`), a bare
+        // `return` or `return None` aside, as an assignment of the same call is typed.
+        let (returned, returns_known) = self.constructed(body, ks.return_statement);
+        if returns_known && !returned.is_empty() {
+            return_types.push(returned.join(" | "));
+        }
+    }
+
+    /// The classes the `yield` expressions or `return` statements (`wanted`) of `body`
+    /// construct (`yield Foo()`), and whether every one of them constructs a class: `false`
+    /// when one delegates (`yield from xs`) or hands out any value that is no constructor
+    /// call.
+    fn constructed(&self, body: AstNode<'_>, wanted: u16) -> (Vec<String>, bool) {
+        let mut made: Vec<String> = Vec::new();
+        let mut known = true;
+        let mut cursor = body.walk();
+        self.scan_constructed(&mut cursor, wanted, &mut made, &mut known);
+        (made, known)
+    }
+
+    /// Recursive worker for [`Self::constructed`], skipping nested defs, classes and lambdas.
+    fn scan_constructed(
         &self,
         cursor: &mut TreeCursor<'_>,
-        receiver: &str,
-        found_return: &mut bool,
-        all_construct: &mut bool,
+        wanted: u16,
+        made: &mut Vec<String>,
+        known: &mut bool,
     ) {
-        if !*all_construct {
+        if !*known {
             return;
         }
         let node = AstNode::new(cursor.node());
@@ -3219,25 +5114,27 @@ impl Lowerer<'_> {
         {
             return;
         }
-        if kind_id == ks.return_statement {
-            *found_return = true;
-            let returns_cls = node.named_child(0).is_some_and(|expr| {
-                unwrap_call_expr(expr)
-                    .and_then(|call| call.child_by_field_id(fields().function))
-                    .is_some_and(|func| {
-                        func.kind_id() == ks.identifier && self.text(func) == receiver
-                    })
-            });
-            if !returns_cls {
-                *all_construct = false;
+        if kind_id == wanted {
+            let value = node.named_child(0).map(unwrap_parens);
+            if wanted == ks.return_statement
+                && value.is_none_or(|returned| self.text(returned) == "None")
+            {
+                return;
+            }
+            let class = value
+                .filter(|handed| {
+                    handed.kind_id() == ks.call && !self.text(node).starts_with("yield from")
+                })
+                .and_then(|handed| self.constructor_type(handed));
+            match class {
+                Some(name) if !made.contains(&name) => made.push(name),
+                Some(_) => {}
+                None => *known = false,
             }
             return;
         }
         for_each_named_child_cursor(cursor, |child_cursor| {
-            let child = AstNode::new(child_cursor.node());
-            if child.kind_id() == ks.return_statement || ks.is_nested_def_container(child) {
-                self.scan_classmethod_returns(child_cursor, receiver, found_return, all_construct);
-            }
+            self.scan_constructed(child_cursor, wanted, made, known);
         });
     }
 
@@ -3281,15 +5178,19 @@ impl Lowerer<'_> {
                 continue;
             };
             // `x: Any` (or `object`) types nothing: like an untyped parameter it only shadows.
+            // Its binding has no type (`""`), so the resolver sees the local and never takes a
+            // module global or import of the same name for it.
             if param.type_name.is_empty() || is_dynamic_annotation(&param.type_name) {
-                let _: Option<bool> = scope.locals.insert(param_name, false);
+                let _: Option<bool> = scope.locals.insert(param_name.clone(), false);
+                self.push_untyped_param(callable_idx, param_name, span, sig.decl_span);
                 continue;
             }
             // A `TypeVar` parameter is typed by its bound; an unbounded one by nothing.
             let type_name = match self.type_vars.get(param.type_name.as_str()) {
                 Some(Some(bound)) => bound.clone(),
                 Some(None) => {
-                    let _: Option<bool> = scope.locals.insert(param_name, false);
+                    let _: Option<bool> = scope.locals.insert(param_name.clone(), false);
+                    self.push_untyped_param(callable_idx, param_name, span, sig.decl_span);
                     continue;
                 }
                 None => param.type_name.clone(),
@@ -3455,8 +5356,10 @@ impl Lowerer<'_> {
             expr
         };
         let target_text = self.text(target_node);
-        let root = target_text.split('.').next().unwrap_or(target_text).trim();
-        let last = target_text.rsplit('.').next().unwrap_or(target_text).trim();
+        let resolved = self.imported_name(target_text);
+        let canonical = resolved.as_deref().unwrap_or(target_text);
+        let root = canonical.split('.').next().unwrap_or(canonical).trim();
+        let last = canonical.rsplit('.').next().unwrap_or(canonical).trim();
         let is_marker = if root == last {
             is_property_getter_decorator(last)
                 || (MARKER_DECORATORS.contains(&last)
@@ -3464,6 +5367,8 @@ impl Lowerer<'_> {
                     && !self.project_imported_names.contains(last))
         } else {
             MARKER_DECORATOR_ROOTS.contains(&root)
+                || (root == "functools"
+                    && matches!(last, "singledispatch" | "singledispatchmethod"))
                 || matches!(last, "setter" | "getter" | "deleter")
                 || is_property_getter_decorator(last)
         };
@@ -3471,24 +5376,27 @@ impl Lowerer<'_> {
     }
 
     /// Emits the calls made by a decorator, attributed to the decorated function.
-    fn decorator(&mut self, deco: AstNode<'_>) {
+    fn decorator(&mut self, deco: AstNode<'_>, class: Option<(&str, &FxHashSet<String>)>) {
         let ks = kinds();
         if let Some((expr, target_node)) = self.decorator_target(deco) {
             if expr.kind_id() == ks.call {
                 self.walk(expr);
+                // `@retry(times=3)` calls `retry(..)`, then applies what it returns to the
+                // function: the decorator a factory of this file returns (a nested `def`) is
+                // called too. What any other factory returns is library or unseen code.
+                if self.returns_nested_def(self.text(target_node)) {
+                    self.emit_call_result_callee(expr, expr.span(), Some(1));
+                }
             } else if target_node.kind_id() == ks.identifier
-                && let Some((callable_idx, owner_name)) = self.scope().and_then(|scope| {
-                    let name = self.text(target_node);
-                    scope
-                        .class_ctx
-                        .as_ref()
-                        .filter(|ctx| ctx.methods.contains(name))
-                        .map(|ctx| (scope.callable, ctx.name.clone()))
-                })
+                && let Some((owner_name, _)) =
+                    class.filter(|(_, methods)| methods.contains(self.text(target_node)))
+                && let Some(callable_idx) = self.call_owner()
             {
+                // A function the class body defined before (`@_wrap` in the class): a plain
+                // function of the class namespace, called with the method.
                 let call = CallSite::new(
                     self.text(target_node).to_owned(),
-                    Some(owner_name),
+                    Some(owner_name.to_owned()),
                     Vec::new(),
                     Some(callable_idx),
                     expr.span(),
@@ -3502,14 +5410,347 @@ impl Lowerer<'_> {
             }
         } else if let Some(expr) = deco.named_child(0)
             && expr.kind_id() == ks.call
-            && let Some(args) = expr.child_by_field_id(fields().arguments)
         {
-            // Marker decorators (`@pytest.fixture(params=get_backends())`) still evaluate
-            // their call arguments.
-            self.walk(args);
+            // A marker decorator's call (`@dataclass(frozen=True)`,
+            // `@pytest.fixture(params=get_backends())`) still runs, arguments included.
+            self.walk(expr);
         } else {
             // Bare marker decorator without arguments: nothing to emit.
         }
+    }
+
+    /// Parses `@show.register` / `@show.register(T)` / `@fmt.register` decorators on `def` and
+    /// emits `#dispatch:<base_key>` bindings (`<reg_type>::<impl_name>`), synthesizing param 0's
+    /// type when `@fn.register(T)` is used on an unannotated implementation.
+    fn record_dispatch_impls(
+        &mut self,
+        decorated: AstNode<'_>,
+        def: AstNode<'_>,
+        decl_span: Span,
+        owner: Option<&str>,
+        params: &mut [Param],
+    ) {
+        let ks = kinds();
+        let fs = fields();
+        let Some(impl_short) = self.field_text(def, fs.name) else {
+            return;
+        };
+        let impl_name =
+            owner.map_or_else(|| impl_short.clone(), |cls| format!("{cls}.{impl_short}"));
+        for_each_named_child(decorated, |deco| {
+            if deco.kind_id() != ks.decorator {
+                return;
+            }
+            let Some(expr) = deco.named_child(0) else {
+                return;
+            };
+            let Some((key_owner, base_name, _binding_name)) =
+                self.dispatch_register_target(expr, owner)
+            else {
+                return;
+            };
+            if !self
+                .dispatch_fns
+                .contains_key(&(key_owner.clone(), base_name.clone()))
+            {
+                return;
+            }
+            let base_key = key_owner
+                .as_ref()
+                .map_or_else(|| base_name.clone(), |cls| format!("{cls}.{base_name}"));
+            let mut reg_type = self.dispatch_register_arg_type(expr).unwrap_or_default();
+            if reg_type.is_empty()
+                && let Some(first_param) = params.first()
+                && !first_param.type_name.is_empty()
+            {
+                reg_type.clone_from(&first_param.type_name);
+            } else if !reg_type.is_empty()
+                && let Some(first_param) = params.first_mut()
+                && first_param.type_name.is_empty()
+            {
+                first_param.type_name.clone_from(&reg_type);
+            } else {
+                // Param already typed or no registered type found.
+            }
+            self.hir.bindings.push(Binding::new(
+                format!("{DISPATCH_IMPL_PREFIX}{base_key}"),
+                BindingSource::FunctionValue {
+                    target: format!("{reg_type}::{impl_name}"),
+                },
+                None,
+                decl_span,
+                deco.span(),
+            ));
+        });
+    }
+
+    /// Resolves `@<base>.register` / `@<base>.register(T)` into `(owner_opt, fn_name,
+    /// receiver_binding_name)` when `<base>` is a known `dispatch_fns` target.
+    fn dispatch_register_target(
+        &self,
+        expr: AstNode<'_>,
+        class_owner: Option<&str>,
+    ) -> Option<(Option<String>, String, String)> {
+        let ks = kinds();
+        let fs = fields();
+        let target = if expr.kind_id() == ks.call {
+            expr.child_by_field_id(fs.function)
+        } else {
+            Some(expr)
+        };
+        let attribute = target.filter(|node| node.kind_id() == ks.attribute)?;
+        let (object_opt, attr_opt) = two_fields(attribute, fs.object, fs.attribute);
+        let (object, attr) = (unwrap_parens(object_opt?), attr_opt?);
+        if self.text(attr) != "register" {
+            return None;
+        }
+        if object.kind_id() == ks.identifier {
+            let name = self.text(object).to_owned();
+            if let Some(cls) = class_owner
+                && self
+                    .dispatch_fns
+                    .contains_key(&(Some(cls.to_owned()), name.clone()))
+            {
+                return Some((Some(cls.to_owned()), name.clone(), name));
+            }
+            if self.dispatch_fns.contains_key(&(None, name.clone())) {
+                return Some((None, name.clone(), name));
+            }
+            return None;
+        }
+        if object.kind_id() == ks.attribute
+            && let (Some(cls_node), Some(meth_node)) = two_fields(object, fs.object, fs.attribute)
+        {
+            let cls = self.text(unwrap_parens(cls_node)).to_owned();
+            let meth = self.text(meth_node).to_owned();
+            if self
+                .dispatch_fns
+                .contains_key(&(Some(cls.clone()), meth.clone()))
+            {
+                return Some((Some(cls.clone()), meth.clone(), format!("{cls}.{meth}")));
+            }
+        }
+        None
+    }
+
+    /// Extracts the registered type `T` from `@show.register(T)` / `@show.register(cls=T)`.
+    fn dispatch_register_arg_type(&self, expr: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        if expr.kind_id() != ks.call {
+            return None;
+        }
+        let args = expr.child_by_field_id(fs.arguments)?;
+        let mut pos0 = None;
+        let mut cls_kw = None;
+        for_each_named_child(args, |arg| {
+            let kind_id = arg.kind_id();
+            if kind_id == ks.comment {
+                return;
+            }
+            if kind_id == ks.keyword_argument {
+                if cls_kw.is_none()
+                    && let (Some(name_node), Some(val)) = two_fields(arg, fs.name, fs.value)
+                    && self.text(name_node) == "cls"
+                {
+                    cls_kw = Some(val);
+                }
+            } else if pos0.is_none() && kind_id != ks.list_splat && kind_id != ks.dictionary_splat {
+                pos0 = Some(arg);
+            } else {
+                // Additional args.
+            }
+        });
+        let raw_node = pos0.or(cls_kw)?;
+        let cleaned = clean_annotation(self.text(raw_node))
+            .unwrap_or_else(|| self.text(raw_node).trim().to_owned());
+        (!cleaned.is_empty() && !is_dynamic_annotation(&cleaned)).then_some(cleaned)
+    }
+
+    /// Records a `@singledispatch` / `@singledispatchmethod` generic function and types the
+    /// receiver of `@show.register` / `@show.register(int)` as `functools.singledispatch`
+    /// (or `functools.singledispatchmethod`), whose `register` method is library code.
+    fn dispatch_decorator(
+        &mut self,
+        deco: AstNode<'_>,
+        def: AstNode<'_>,
+        class_owner: Option<&str>,
+    ) {
+        let fs = fields();
+        let Some(expr) = deco.named_child(0) else {
+            return;
+        };
+        if let Some(made_by) = self.dispatch_deco_kind(expr) {
+            if self.scopes.is_empty()
+                && let Some(name) = self.field_text(def, fs.name)
+            {
+                let valid = (class_owner.is_none() && made_by == "functools.singledispatch")
+                    || (class_owner.is_some() && made_by == "functools.singledispatchmethod");
+                if valid {
+                    drop(
+                        self.dispatch_fns
+                            .insert((class_owner.map(str::to_owned), name), made_by.to_owned()),
+                    );
+                }
+            }
+            return;
+        }
+        let Some((key_owner, base_name, binding_name)) =
+            self.dispatch_register_target(expr, class_owner)
+        else {
+            return;
+        };
+        let (Some(made_by), Some(callable_idx)) = (
+            self.dispatch_fns.get(&(key_owner, base_name)).cloned(),
+            self.call_owner(),
+        ) else {
+            return;
+        };
+        self.hir.bindings.push(Binding::new(
+            binding_name,
+            BindingSource::ExplicitType { type_name: made_by },
+            Some(callable_idx),
+            deco.span(),
+            deco.span(),
+        ));
+    }
+
+    /// Emits the reference a decorator application makes to the function it decorates
+    /// (`@app.route("/")`, `@show.register`, `@validates("name")`: the function object is
+    /// handed to the decorator, which may keep it as a handler): a `function_ref` edge from
+    /// the scope that runs the `def` (the module initializer for module and class-body
+    /// code). Marker decorators (`@property`, `@staticmethod`) take no part; a function
+    /// defined in another function's body is that function's closure and is not referenced
+    /// by name.
+    fn emit_decorated_reference(
+        &mut self,
+        def: AstNode<'_>,
+        class: Option<(&str, &FxHashSet<String>)>,
+        span: Span,
+    ) {
+        if !self.scopes.is_empty() {
+            return;
+        }
+        let (Some(name), Some(callable_idx)) =
+            (self.field_text(def, fields().name), self.call_owner())
+        else {
+            return;
+        };
+        let qualifier = class.map(|(owner, _)| owner.to_owned());
+        self.hir.calls.push(
+            CallSite::new(name, qualifier, Vec::new(), Some(callable_idx), span)
+                .with_function_reference(true),
+        );
+    }
+
+    /// Lowers what a `def` or `class` statement evaluates when it runs, in the scope that
+    /// runs it (the enclosing function, or `module_init` for module and class-body code):
+    /// its decorators, which are then applied to what it defines, and a function's
+    /// parameter defaults and annotations. `class` names the class whose body holds the
+    /// statement, with the functions that body defines.
+    fn definition_time_exprs(
+        &mut self,
+        def: AstNode<'_>,
+        decorated: Option<AstNode<'_>>,
+        class: Option<(&str, &FxHashSet<String>)>,
+    ) {
+        let ks = kinds();
+        let fs = fields();
+        let is_function = def.kind_id() == ks.function_definition;
+        let is_overload_stub = is_function && is_overload(&self.collect_decorators(decorated));
+        let mut applied: Option<Span> = None;
+        if let Some(node) = decorated
+            && !is_overload_stub
+        {
+            for_each_named_child(node, |child| {
+                if child.kind_id() == ks.decorator {
+                    if is_function {
+                        self.dispatch_decorator(child, def, class.map(|(owner, _)| owner));
+                        if applied.is_none() && self.decorator_target(child).is_some() {
+                            applied = Some(child.span());
+                        }
+                    }
+                    self.decorator(child, class);
+                }
+            });
+        }
+        if !is_function {
+            return;
+        }
+        if let Some(span) = applied {
+            self.emit_decorated_reference(def, class, span);
+        }
+        if let Some(list) = def.child_by_field_id(fs.parameters) {
+            for_each_named_child(list, |param| {
+                let (val_opt, type_opt) = two_fields(param, fs.value, fs.type_);
+                if let Some(value) = val_opt {
+                    if !is_overload_stub {
+                        self.emit_value_ref(value);
+                    }
+                    self.walk(value);
+                }
+                if let Some(ty) = type_opt {
+                    self.with_type_use(true, |lowerer| lowerer.walk(ty));
+                }
+            });
+        }
+    }
+
+    /// Whether `name` is a module-level function of this file, already lowered, that
+    /// returns one of its nested `def`s (a decorator factory).
+    fn returns_nested_def(&self, name: &str) -> bool {
+        let prefix = format!("{name}.");
+        self.module_defs.contains(name)
+            && self.hir.callables.iter().any(|callable| {
+                callable.name == name
+                    && callable.owner_type.is_none()
+                    && callable.returned_values.iter().any(|returned| {
+                        returned.qualifier.is_none()
+                            && returned
+                                .name
+                                .as_deref()
+                                .is_some_and(|value| value.starts_with(&prefix))
+                    })
+            })
+    }
+
+    /// The class `call` constructs when it calls a class the enclosing function defined
+    /// (`class MySchema(Schema): ..` then `MySchema()` in a test): its qualified name
+    /// (`test_one.MySchema`), which no import or module path reaches.
+    fn local_class_call_type(&self, call: AstNode<'_>) -> Option<String> {
+        if call.kind_id() != kinds().call {
+            return None;
+        }
+        let func = call.child_by_field_id(fields().function)?;
+        if func.kind_id() != kinds().identifier {
+            return None;
+        }
+        let qualified = self.nested_def(self.text(func))?;
+        self.hir
+            .types
+            .iter()
+            .any(|decl| decl.name == qualified)
+            .then_some(qualified)
+    }
+
+    /// The names of the functions a class body defines directly.
+    fn class_body_def_names(&self, body: AstNode<'_>) -> FxHashSet<String> {
+        let ks = kinds();
+        let fs = fields();
+        let mut names = FxHashSet::default();
+        for_each_named_child(body, |stmt| {
+            let defined = if stmt.kind_id() == ks.decorated_definition {
+                stmt.child_by_field_id(fs.definition)
+            } else {
+                Some(stmt)
+            };
+            if let Some(def) = defined.filter(|node| node.kind_id() == ks.function_definition)
+                && let Some(name) = self.field_text(def, fs.name)
+            {
+                let _: bool = names.insert(name);
+            }
+        });
+        names
     }
 
     /// Extracts parameters, returning the receiver name (if any), the remaining params, and
@@ -3537,19 +5778,28 @@ impl Lowerer<'_> {
                     if let Some(id_node) = splat
                         .named_child(0)
                         .filter(|n| n.kind_id() == ks.identifier)
-                        && let Some(ann) = child.child_by_field_id(fs.type_)
                     {
-                        let raw_ty = self.param_type(self.text(ann));
-                        if !raw_ty.is_empty() && !is_dynamic_annotation(&raw_ty) {
-                            let wrapped = if splat.kind_id() == ks.list_splat_pattern {
-                                format!("list[{raw_ty}]")
-                            } else {
-                                format!("dict[str, {raw_ty}]")
-                            };
-                            arity
-                                .variadic_params
-                                .push((self.text(id_node).to_owned(), wrapped));
-                        }
+                        let raw_ann = child.child_by_field_id(fs.type_).map(|ann| self.text(ann));
+                        let is_unpack = raw_ann.is_some_and(|raw| {
+                            let trimmed = unquote(strip_outer_parens(unquote(raw)));
+                            split_generic(trimmed)
+                                .is_some_and(|(head, _)| last_segment(head) == "Unpack")
+                        });
+                        let raw_ty = raw_ann
+                            .map(|raw| self.param_type(raw))
+                            .filter(|ty| !ty.is_empty() && !is_dynamic_annotation(ty));
+                        let is_list = splat.kind_id() == ks.list_splat_pattern;
+                        let pname = self.text(id_node).to_owned();
+                        let wrapped = match (raw_ty, is_list, is_unpack) {
+                            (Some(td), false, true) => {
+                                let _: bool = arity.unpacked_params.insert(pname.clone());
+                                td
+                            }
+                            (Some(elem), true, _) => format!("list[{elem}]"),
+                            (Some(elem), false, false) => format!("dict[str, {elem}]"),
+                            (None, _, _) => splat_type(is_list).to_owned(),
+                        };
+                        arity.variadic_params.push((pname, wrapped));
                     }
                     return;
                 }
@@ -3563,6 +5813,17 @@ impl Lowerer<'_> {
             } else if kind_id == ks.list_splat_pattern || kind_id == ks.dictionary_splat_pattern {
                 arity.is_variadic = true;
                 first = false;
+                // `*args` is a tuple and `**kwargs` a dict whatever is passed: a local of
+                // that builtin type, which hides a module global of the same name.
+                if let Some(id_node) = child
+                    .named_child(0)
+                    .filter(|splat_name| splat_name.kind_id() == ks.identifier)
+                {
+                    arity.variadic_params.push((
+                        self.text(id_node).to_owned(),
+                        splat_type(kind_id == ks.list_splat_pattern).to_owned(),
+                    ));
+                }
                 return;
             } else {
                 return;
@@ -3663,10 +5924,233 @@ impl Lowerer<'_> {
         ));
     }
 
+    /// Records the untyped parameter `name` of callable `callable_idx` as a local binding of
+    /// no type (`ExplicitType { type_name: "" }`): it shadows every module global and import
+    /// of the same name in the function, and a call on it has an unknown receiver.
+    fn push_untyped_param(
+        &mut self,
+        callable_idx: usize,
+        name: String,
+        scope_span: Span,
+        span: Span,
+    ) {
+        self.push_local(
+            callable_idx,
+            name,
+            BindingSource::ExplicitType {
+                type_name: String::new(),
+            },
+            scope_span,
+            span,
+        );
+    }
+
+    /// Walks a comprehension: its own scope, whose targets are visible only inside it.
+    fn walk_comprehension(&mut self, node: AstNode<'_>, cursor: &mut TreeCursor<'_>) {
+        let outer = self.comprehension_start.replace(node.start_line_and_byte());
+        let targets = comprehension_targets(node, self.src);
+        let saved = self.save_scope_names(&targets);
+        let first = self.hir.bindings.len();
+        // Each target is a local of the comprehension before any clause types it: a call
+        // through it (`[helper() for helper in fns]`) never reaches a global of that name.
+        let module_names = self.module_comprehension_names.len();
+        if !targets.is_empty()
+            && let Some(callable_idx) = self.call_owner()
+        {
+            let comp_span = node.span();
+            for name in &targets {
+                if self.scope().is_none() {
+                    self.module_comprehension_names.push(name.clone());
+                }
+                self.mark_local(name, false);
+                self.push_untyped_param(callable_idx, name.clone(), comp_span, comp_span);
+            }
+        }
+        self.comprehension_isinstance_narrowing(node);
+        for_each_named_child_cursor(cursor, |child_cursor| self.walk_cursor(child_cursor));
+        self.module_comprehension_names.truncate(module_names);
+        self.comprehension_start = outer;
+        // A comprehension is its own scope: its targets are visible only inside it, and
+        // never rebind (or shadow) the enclosing function's names.
+        let comp_span = node.span();
+        for binding in self.hir.bindings.iter_mut().skip(first) {
+            if targets.contains(&binding.name)
+                && binding.span.start_byte >= comp_span.start_byte
+                && binding.span.end_byte <= comp_span.end_byte
+            {
+                binding.scope_span = comp_span;
+            }
+        }
+        self.restore_scope_names(saved);
+    }
+
+    /// Walks a `lambda`: its own scope, whose parameters (splats included) are locals of the
+    /// lambda alone. Each shadows a module global, an import or an enclosing local of the same
+    /// name inside the lambda, and none of them outlives it.
+    fn walk_lambda(&mut self, node: AstNode<'_>, cursor: &mut TreeCursor<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        let lambda_span = node.span();
+        let mut params: Vec<(String, Span)> = Vec::new();
+        if let Some(list) = node.child_by_field_id(fs.parameters) {
+            for_each_named_child(list, |param| {
+                let kind_id = param.kind_id();
+                let name_node = if kind_id == ks.identifier {
+                    Some(param)
+                } else if kind_id == ks.default_parameter {
+                    param.child_by_field_id(fs.name)
+                } else if kind_id == ks.list_splat_pattern || kind_id == ks.dictionary_splat_pattern
+                {
+                    param.named_child(0)
+                } else {
+                    None
+                };
+                if let Some(name) = name_node.filter(|found| found.kind_id() == ks.identifier) {
+                    params.push((self.text(name).to_owned(), param.span()));
+                }
+            });
+        }
+        let names: Vec<String> = params.iter().map(|(name, _)| name.clone()).collect();
+        let saved = self.save_scope_names(&names);
+        let module_names = self.module_comprehension_names.len();
+        let owner = if params.is_empty() {
+            None
+        } else {
+            self.call_owner()
+        };
+        for (name, span) in params {
+            if self.scope().is_none() {
+                self.module_comprehension_names.push(name.clone());
+            }
+            self.mark_local(&name, false);
+            // A lambda passed to a call is typed from the callee's signature
+            // ([`Self::bind_call_lambda_args`]); any other parameter has no known type.
+            let typed = self
+                .hir
+                .bindings
+                .iter()
+                .any(|binding| binding.name == name && binding.scope_span == lambda_span);
+            if let Some(callable_idx) = owner.filter(|_| !typed) {
+                self.push_untyped_param(callable_idx, name, lambda_span, span);
+            }
+        }
+        for_each_named_child_cursor(cursor, |child_cursor| self.walk_cursor(child_cursor));
+        self.module_comprehension_names.truncate(module_names);
+        self.restore_scope_names(saved);
+    }
+
     /// Walks a function body, collecting calls and bindings.
     fn walk(&mut self, node: AstNode<'_>) {
         let mut cursor = node.walk();
         self.walk_cursor(&mut cursor);
+    }
+
+    /// Returns `true` when `func` names `isinstance`, `issubclass`, `TypeVar`, `ParamSpec`,
+    /// `TypeVarTuple`, or `NewType` (whose arguments are type expressions, not value refs).
+    fn is_type_arg_call(&self, func: AstNode<'_>) -> bool {
+        let ks = kinds();
+        let callee = unwrap_parens(func);
+        let text = self.text(callee);
+        if callee.kind_id() == ks.identifier
+            && !self.module_defs.contains(text)
+            && self.local(text).is_none()
+            && matches!(
+                text,
+                "isinstance" | "issubclass" | "TypeVar" | "ParamSpec" | "TypeVarTuple" | "NewType"
+            )
+        {
+            return true;
+        }
+        self.imported_name(text).is_some_and(|resolved| {
+            matches!(
+                resolved.as_str(),
+                "builtins.isinstance"
+                    | "builtins.issubclass"
+                    | "typing.TypeVar"
+                    | "typing_extensions.TypeVar"
+                    | "typing.ParamSpec"
+                    | "typing_extensions.ParamSpec"
+                    | "typing.TypeVarTuple"
+                    | "typing_extensions.TypeVarTuple"
+                    | "typing.NewType"
+                    | "typing_extensions.NewType"
+            )
+        })
+    }
+
+    /// Returns `true` when `func` names `typing.cast` / `typing_extensions.cast` (arg 0 is a
+    /// type expression, arg 1 is a value expression).
+    fn is_cast_call(&self, func: AstNode<'_>) -> bool {
+        let ks = kinds();
+        let callee = unwrap_parens(func);
+        let text = self.text(callee);
+        if callee.kind_id() == ks.identifier
+            && !self.module_defs.contains(text)
+            && self.local(text).is_none()
+            && text == "cast"
+        {
+            return true;
+        }
+        self.imported_name(text).is_some_and(|resolved| {
+            matches!(resolved.as_str(), "typing.cast" | "typing_extensions.cast")
+        })
+    }
+
+    /// Lowers a call expression, then walks its callee's receiver and its arguments.
+    fn walk_call(&mut self, node: AstNode<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        let (func_opt, args_opt) = two_fields(node, fs.function, fs.arguments);
+        let unwrapped_func = func_opt.map(unwrap_parens);
+        self.record_list_append(unwrapped_func, args_opt);
+        let outer_type_use = self.in_type_use;
+        let is_type_call = unwrapped_func.is_some_and(|func| self.is_type_arg_call(func));
+        let is_cast = !is_type_call && unwrapped_func.is_some_and(|func| self.is_cast_call(func));
+        if is_type_call {
+            self.in_type_use = outer_type_use.saturating_add(1);
+        } else if outer_type_use > 0 && !is_cast {
+            // Calls nested inside annotations (`Annotated[str, g(prompt)]`,
+            // `Annotated[Session, Depends(get_db)]`) evaluate runtime arguments.
+            self.in_type_use = 0;
+        } else {
+            // Normal call outside type-use, or `cast` whose arg 0 is handled per-arg.
+        }
+        self.call_parts(node, unwrapped_func, args_opt, is_cast);
+        if let (Some(func), Some(args)) = (unwrapped_func, args_opt) {
+            self.builtin_protocol_call(func, args, node.span());
+        }
+        if let Some(func) = unwrapped_func {
+            let func_kind = func.kind_id();
+            if func_kind == ks.attribute {
+                // The callee itself was emitted as a call, not a property read.
+                if let Some(object) = func.child_by_field_id(fs.object) {
+                    self.walk(object);
+                }
+            } else if func_kind == ks.identifier {
+                // Leaf identifier.
+            } else {
+                self.walk(func);
+            }
+        }
+        if let Some(args) = args_opt {
+            if is_cast {
+                let mut first = true;
+                for_each_named_child(args, |arg| {
+                    if arg.kind_id() == ks.comment {
+                        return;
+                    }
+                    if first {
+                        first = false;
+                        self.with_type_use(true, |lowerer| lowerer.walk(arg));
+                    } else {
+                        self.walk(arg);
+                    }
+                });
+            } else {
+                self.walk(args);
+            }
+        }
+        self.in_type_use = outer_type_use;
     }
 
     /// Cursor-based recursive walker with O(1) leaf and plain-string pruning.
@@ -3691,7 +6175,7 @@ impl Lowerer<'_> {
             return;
         }
         if kind_id == ks.class_definition {
-            self.class_def(node, None);
+            self.class_def(node, None, None);
             return;
         }
         if kind_id == ks.import_statement {
@@ -3704,47 +6188,25 @@ impl Lowerer<'_> {
             return;
         }
         if kind_id == ks.call {
-            let (func_opt, args_opt) = two_fields(node, fs.function, fs.arguments);
-            let unwrapped_func = func_opt.map(unwrap_parens);
-            self.record_list_append(unwrapped_func, args_opt);
-            self.call_parts(node, unwrapped_func, args_opt);
-            if let Some(func) = unwrapped_func {
-                let func_kind = func.kind_id();
-                if func_kind == ks.attribute {
-                    // The callee itself was emitted as a call, not a property read.
-                    if let Some(object) = func.child_by_field_id(fs.object) {
-                        self.walk(object);
-                    }
-                } else if func_kind == ks.identifier {
-                    // Leaf identifier.
-                } else {
-                    self.walk(func);
-                }
-            }
-            if let Some(args) = args_opt {
-                self.walk(args);
-            }
+            self.walk_call(node);
             return;
         }
         if kind_id == ks.assignment {
-            let (left_opt, type_opt, right_opt) = three_fields(node, fs.left, fs.type_, fs.right);
-            self.assignment_parts(node, left_opt, type_opt, right_opt);
-            for_each_named_child_cursor(cursor, |child_cursor| {
-                let child = AstNode::new(child_cursor.node());
-                if left_opt.is_some_and(|left| child.same_range(left)) {
-                    if child.kind_id() == ks.attribute {
-                        // `obj.prop = v` runs the `@prop.setter`, which takes the value.
-                        self.property_access(child, 1);
-                    }
-                    self.walk_store_target(child);
-                } else {
-                    self.walk_cursor(child_cursor);
-                }
-            });
+            self.walk_assignment(node, cursor);
             return;
         }
         if kind_id == ks.delete_statement {
+            let outer = mem::replace(&mut self.store_method, "__delitem__");
             for_each_named_child(node, |child| self.walk_store_target(child));
+            self.store_method = outer;
+            return;
+        }
+        if kind_id == ks.type_node
+            || kind_id == ks.type_alias_statement
+            || kind_id == ks.except_clause
+            || kind_id == ks.except_group_clause
+        {
+            self.walk_type_use_node(node, kind_id, cursor);
             return;
         }
         if kind_id == ks.if_statement {
@@ -3752,19 +6214,194 @@ impl Lowerer<'_> {
             self.if_branches(node);
             return;
         }
+        if kind_id == ks.try_statement {
+            self.try_branches(node);
+            return;
+        }
+        if kind_id == ks.with_statement {
+            // `async with` enters its items through `__aenter__` / `__aexit__`.
+            let is_async = self.text(node).starts_with("async");
+            let outer = mem::replace(&mut self.async_with, is_async);
+            for_each_named_child_cursor(cursor, |child_cursor| self.walk_cursor(child_cursor));
+            self.async_with = outer;
+            return;
+        }
         if kind_id == ks.list_comprehension
             || kind_id == ks.set_comprehension
             || kind_id == ks.dictionary_comprehension
             || kind_id == ks.generator_expression
         {
-            let outer = self.comprehension_start.replace(node.start_line_and_byte());
-            self.comprehension_isinstance_narrowing(node);
-            for_each_named_child_cursor(cursor, |child_cursor| self.walk_cursor(child_cursor));
-            self.comprehension_start = outer;
+            self.walk_comprehension(node, cursor);
             return;
         }
+        if kind_id == ks.match_statement {
+            self.match_branches(node);
+            return;
+        }
+        if kind_id == ks.lambda {
+            self.walk_lambda(node, cursor);
+            return;
+        }
+        if kind_id == ks.for_statement || kind_id == ks.while_statement {
+            self.walk_loop(node, cursor);
+            return;
+        }
+        self.walk_container_refs(node, kind_id);
         self.visit_body_node(node, kind_id);
         for_each_named_child_cursor(cursor, |child_cursor| self.walk_cursor(child_cursor));
+    }
+
+    /// Walks `type` annotations, `type X = ...` aliases, and `except` clauses with
+    /// `in_type_use` active on type positions.
+    fn walk_type_use_node(&mut self, node: AstNode<'_>, kind_id: u16, cursor: &mut TreeCursor<'_>) {
+        let ks = kinds();
+        if kind_id == ks.type_node {
+            // An annotation's subscripts and `|` build types; its calls
+            // (`Annotated[Session, Depends(get_db)]`) are still calls.
+            let outer = mem::replace(&mut self.in_annotation, true);
+            self.with_type_use(true, |lowerer| {
+                for_each_named_child_cursor(cursor, |child_cursor| {
+                    lowerer.walk_cursor(child_cursor);
+                });
+            });
+            self.in_annotation = outer;
+        } else if kind_id == ks.type_alias_statement {
+            self.with_type_use(true, |lowerer| {
+                for_each_named_child_cursor(cursor, |child_cursor| {
+                    lowerer.walk_cursor(child_cursor);
+                });
+            });
+        } else {
+            self.except_binding(node);
+            for_each_named_child_cursor(cursor, |child_cursor| {
+                let is_block = AstNode::new(child_cursor.node()).kind_id() == ks.block;
+                self.with_type_use(!is_block, |lowerer| lowerer.walk_cursor(child_cursor));
+            });
+        }
+    }
+
+    /// Emits `function_ref` edges for functions or classes placed directly in a container literal
+    /// (`[Handler]`, `{"a": Handler}`, `(Handler,)`).
+    fn walk_container_refs(&mut self, node: AstNode<'_>, kind_id: u16) {
+        if self.in_type_use > 0 {
+            return;
+        }
+        let ks = kinds();
+        let fs = fields();
+        if kind_id == ks.dictionary {
+            for_each_named_child(node, |pair| {
+                if pair.kind_id() == ks.pair
+                    && let Some(val) = pair.child_by_field_id(fs.value)
+                {
+                    self.emit_value_ref(val);
+                }
+            });
+        } else if kind_id == ks.list
+            || kind_id == ks.tuple
+            || kind_id == ks.set
+            || kind_id == ks.expression_list
+        {
+            for_each_named_child(node, |elem| self.emit_value_ref(elem));
+        } else {
+            // Non-container node.
+        }
+    }
+
+    /// Walks an assignment inside a function body: binds its targets, then walks the value
+    /// and the stores its targets make.
+    fn walk_assignment(&mut self, node: AstNode<'_>, cursor: &mut TreeCursor<'_>) {
+        let ks = kinds();
+        let fs = fields();
+        let (left_opt, written_type, right_opt) = three_fields(node, fs.left, fs.type_, fs.right);
+        let type_opt = written_type.filter(|ann| !is_bare_qualifier(self.text(*ann)));
+        self.assignment_parts(node, left_opt, type_opt, right_opt);
+        if let (Some(left), Some(right)) = (left_opt, right_opt)
+            && (left.kind_id() == ks.pattern_list
+                || left.kind_id() == ks.tuple_pattern
+                || left.kind_id() == ks.list_pattern)
+        {
+            // `a, b = obj` iterates `obj`.
+            self.emit_operator(right, ITERATION, right.span());
+        }
+        for_each_named_child_cursor(cursor, |child_cursor| {
+            let child = AstNode::new(child_cursor.node());
+            if left_opt.is_some_and(|left| child.same_range(left)) {
+                if child.kind_id() == ks.attribute {
+                    // `obj.prop = v` runs the `@prop.setter`, which takes the value.
+                    self.property_access(child, 1);
+                }
+                self.walk_store_target(child);
+            } else {
+                self.walk_cursor(child_cursor);
+            }
+        });
+    }
+
+    /// Walks a `for` or `while` loop. Its body may run any number of times, zero included:
+    /// a binding made in it (the `for` target too) is made only on some paths
+    /// ([`Binding::arm`]). Its `else` is an arm of its own: it is skipped when the body
+    /// breaks out, so after the loop a name holds what either gave it.
+    fn walk_loop(&mut self, node: AstNode<'_>, cursor: &mut TreeCursor<'_>) {
+        let ks = kinds();
+        let first = self.hir.bindings.len();
+        self.visit_body_node(node, node.kind_id());
+        for_each_named_child_cursor(cursor, |child_cursor| {
+            let child = AstNode::new(child_cursor.node());
+            let child_first = self.hir.bindings.len();
+            self.walk_cursor(child_cursor);
+            if child.kind_id() == ks.block || child.kind_id() == ks.else_clause {
+                self.mark_arm(child_first, child.span());
+            }
+        });
+        self.mark_arm(first, node.span());
+    }
+
+    /// Saves what the current function scope records for each of `names`, so a nested scope
+    /// (a comprehension) that binds them leaves the enclosing function's view untouched
+    /// ([`Self::restore_scope_names`]).
+    fn save_scope_names(&self, names: &[String]) -> Vec<SavedScopeName> {
+        let Some(scope) = self.scope() else {
+            return Vec::new();
+        };
+        names
+            .iter()
+            .map(|name| SavedScopeName {
+                name: name.clone(),
+                local: scope.locals.get(name).copied(),
+                member_value: scope.member_values.get(name).copied(),
+                member_targets: scope.member_targets.get(name).cloned(),
+                imported_fn_alias: scope.imported_fn_aliases.get(name).cloned(),
+                local_module_alias: scope.local_module_aliases.get(name).cloned(),
+                local_symbol_alias: scope.local_symbol_aliases.get(name).cloned(),
+            })
+            .collect()
+    }
+
+    /// Restores the names [`Self::save_scope_names`] saved.
+    fn restore_scope_names(&mut self, saved: Vec<SavedScopeName>) {
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        for entry in saved {
+            restore_entry(&mut scope.locals, &entry.name, entry.local);
+            restore_entry(&mut scope.member_values, &entry.name, entry.member_value);
+            restore_entry(&mut scope.member_targets, &entry.name, entry.member_targets);
+            restore_entry(
+                &mut scope.imported_fn_aliases,
+                &entry.name,
+                entry.imported_fn_alias,
+            );
+            restore_entry(
+                &mut scope.local_module_aliases,
+                &entry.name,
+                entry.local_module_alias,
+            );
+            restore_entry(
+                &mut scope.local_symbol_aliases,
+                &entry.name,
+                entry.local_symbol_alias,
+            );
+        }
     }
 
     /// Tracks `xs.append(elem)` on an untyped local list so later loops over `xs` infer `elem`.
@@ -3815,6 +6452,17 @@ impl Lowerer<'_> {
         } else if kind_id == ks.conditional_expression {
             self.conditional_isinstance_narrowing(node);
         } else if kind_id == ks.for_statement || kind_id == ks.for_in_clause {
+            // The loop asks its iterable for an iterator (`__iter__`), then asks what that
+            // returned for each item (`__next__`): the iterable's own `__next__` runs only
+            // when its `__iter__` returns it.
+            if let Some(iterable) = node.child_by_field_id(fields().right) {
+                let protocol = if self.text(node).starts_with("async") {
+                    ASYNC_ITERATION
+                } else {
+                    ITERATION
+                };
+                self.emit_operator(iterable, protocol, iterable.span());
+            }
             self.for_binding(node);
         } else if kind_id == ks.with_item {
             self.with_binding(node);
@@ -3826,8 +6474,208 @@ impl Lowerer<'_> {
             self.lambda_params(node);
         } else if kind_id == ks.return_statement {
             self.return_statement(node);
+        } else if kind_id == ks.list_splat
+            || (kind_id == ks.yield_expr && self.text(node).starts_with("yield from"))
+        {
+            // `f(*a)`, `[*a]` and `yield from a` iterate `a`.
+            if !self.in_annotation
+                && let Some(iterable) = node.named_child(0)
+            {
+                self.emit_operator(iterable, ITERATION, node.span());
+            }
+        } else if kind_id == ks.binary_operator
+            || kind_id == ks.augmented_assignment
+            || kind_id == ks.comparison_operator
+            || kind_id == ks.unary_operator
+            || kind_id == ks.subscript
+            || kind_id == ks.interpolation
+        {
+            self.operator_call(node, kind_id);
         } else {
             // Other expression or statement container.
+        }
+    }
+
+    /// Records an operator as a call of the special methods that implement it on its operand
+    /// (`a + b` as `#__add__` on `a`, `a != b` as `#__ne__,__eq__`, `k in a` as
+    /// `#__contains__,__iter__,__getitem__` on `a`, `a[k]` as `#__getitem__`, `f"{a}"` as
+    /// `#__format__,__str__,__repr__`): the core links it to the first of them a workspace
+    /// class of the operand declares or inherits, and counts any other operand's as the
+    /// language's own. The reflected method (`__radd__`) is recorded on the right operand
+    /// only where the left one is a literal, which has no method to try first. Truth tests
+    /// (`if a:`, `not a`, `a and b`), `is` and chained comparisons are not recorded.
+    fn operator_call(&mut self, node: AstNode<'_>, kind_id: u16) {
+        if self.in_annotation {
+            return;
+        }
+        let ks = kinds();
+        let fs = fields();
+        let span = node.span();
+        if kind_id == ks.binary_operator || kind_id == ks.augmented_assignment {
+            let (op_opt, left_opt, right_opt) = three_fields(node, fs.operator, fs.left, fs.right);
+            let (Some(op), Some(left)) = (op_opt, left_opt) else {
+                return;
+            };
+            let in_place = kind_id == ks.augmented_assignment;
+            let written = self.text(op);
+            let symbol = if in_place {
+                written.strip_suffix('=').unwrap_or(written)
+            } else {
+                written
+            };
+            let Some(name) = binary_operator_method(symbol) else {
+                return;
+            };
+            if in_place {
+                self.emit_operator(left, &format!("__i{name}__,__{name}__"), span);
+            } else if is_literal_operand(unwrap_parens(left)) {
+                if let Some(right) = right_opt {
+                    self.emit_operator(right, &format!("__r{name}__"), span);
+                }
+            } else {
+                self.emit_operator(left, &format!("__{name}__"), span);
+            }
+        } else if kind_id == ks.comparison_operator {
+            let operands = collect_named_children(node);
+            let [left, right] = operands.as_slice() else {
+                return;
+            };
+            let after_left = usize::try_from(left.span().end_byte).unwrap_or(usize::MAX);
+            let between = self
+                .src
+                .get(after_left..right.start_byte())
+                .unwrap_or_default();
+            let words: Vec<&str> = between.split_whitespace().collect();
+            match words.as_slice() {
+                ["=="] => self.emit_operator(*left, "__eq__", span),
+                ["!="] => self.emit_operator(*left, "__ne__,__eq__", span),
+                ["<"] => self.emit_operator(*left, "__lt__", span),
+                ["<="] => self.emit_operator(*left, "__le__", span),
+                [">"] => self.emit_operator(*left, "__gt__", span),
+                [">="] => self.emit_operator(*left, "__ge__", span),
+                ["in"] | ["not", "in"] => {
+                    self.emit_operator(*right, MEMBERSHIP, span);
+                }
+                _ => {}
+            }
+        } else if kind_id == ks.unary_operator {
+            let method = match self.text(node).chars().next() {
+                Some('-') => "__neg__",
+                Some('+') => "__pos__",
+                Some('~') => "__invert__",
+                _ => return,
+            };
+            if let Some(operand) = node.named_child(0) {
+                self.emit_operator(operand, method, span);
+            }
+        } else if kind_id == ks.subscript {
+            // `Box[int]` parametrizes a class (`__class_getitem__`): no instance is read.
+            if self.parametrized_class(node).is_none()
+                && let Some(value) = node.child_by_field_id(fs.value)
+            {
+                self.emit_operator(value, "__getitem__", span);
+            }
+        } else if let Some(value) = node.named_child(0) {
+            // An f-string's `{value}` (`{value!r}` asks for the `repr`).
+            let methods = if self.text(node).contains("!r") {
+                "__repr__"
+            } else {
+                "__format__,__str__,__repr__"
+            };
+            self.emit_operator(value, methods, span);
+        } else {
+            // An empty interpolation.
+        }
+    }
+
+    /// The value of a binary operator whose left operand may hold an instance: what that
+    /// operand's special method returns (`a + b` -> the result of `a.__add__`).
+    fn operator_result(&self, expr: AstNode<'_>) -> Option<BindingSource> {
+        let ks = kinds();
+        let fs = fields();
+        let (op_opt, left_opt) = two_fields(expr, fs.operator, fs.left);
+        let name = binary_operator_method(self.text(op_opt?))?;
+        let left = unwrap_parens(left_opt?);
+        let kind_id = left.kind_id();
+        (kind_id == ks.identifier || kind_id == ks.attribute || kind_id == ks.call).then(|| {
+            BindingSource::CallReturn {
+                expr: format!("{}.__{name}__()", self.receiver_text(left)),
+                return_index: 0,
+            }
+        })
+    }
+
+    /// Records the call of `methods` (special methods, in lookup order) an operator or a
+    /// builtin function makes on `operand` at `span`, when the operand may hold an instance:
+    /// a name, an attribute, or the value of a call or of a subscript.
+    fn emit_operator(&mut self, operand: AstNode<'_>, methods: &str, span: Span) {
+        let ks = kinds();
+        let value = unwrap_parens(operand);
+        let kind_id = value.kind_id();
+        if !(kind_id == ks.identifier
+            || kind_id == ks.attribute
+            || kind_id == ks.call
+            || kind_id == ks.subscript)
+        {
+            return;
+        }
+        let qualifier = self.receiver_text(value);
+        let owner = self.scope().map(|scope| scope.callable);
+        let call = CallSite::new(
+            format!("#{methods}"),
+            Some(qualifier),
+            Vec::new(),
+            owner,
+            span,
+        );
+        if owner.is_some() {
+            self.hir.calls.push(call);
+        } else if let Some(stmt) = self.init_stmt {
+            self.module_operators.push((stmt, call));
+        } else {
+            // Module-level code outside any initializer statement.
+        }
+    }
+
+    /// Records the special method a builtin function runs on its one argument (`len(a)` ->
+    /// `__len__`, `str(a)` -> `__str__` or `__repr__`, `iter(a)`, `next(a)`, `hash(a)`,
+    /// `abs(a)`, `repr(a)`, `reversed(a)`), unless the file rebinds the function's name.
+    /// `bool(a)` is a truth test, which is not recorded.
+    fn builtin_protocol_call(&mut self, func: AstNode<'_>, args: AstNode<'_>, span: Span) {
+        let ks = kinds();
+        if func.kind_id() != ks.identifier {
+            return;
+        }
+        let name = self.text(func);
+        let methods = match name {
+            "len" => "__len__",
+            "str" => "__str__,__repr__",
+            "repr" => "__repr__",
+            "iter" => "__iter__,__getitem__",
+            "next" => "__next__",
+            "hash" => "__hash__",
+            "abs" => "__abs__",
+            "reversed" => "__reversed__",
+            "format" => "__format__",
+            "int" => "__int__",
+            "float" => "__float__",
+            "bytes" => "__bytes__",
+            _ => return,
+        };
+        if self.local(name).is_some()
+            || self.module_defs.contains(name)
+            || self.imported_names.contains(name)
+        {
+            return;
+        }
+        let positional = collect_non_comment_children(args);
+        if let Some(first) = positional.first().copied()
+            && first.kind_id() != ks.keyword_argument
+            && first.kind_id() != ks.list_splat
+            && first.kind_id() != ks.dictionary_splat
+            && (positional.len() == 1 || matches!(name, "next" | "format" | "str" | "int"))
+        {
+            self.emit_operator(first, methods, span);
         }
     }
 
@@ -4048,6 +6896,109 @@ impl Lowerer<'_> {
                         }
                     }
                 }
+            }
+            self.mark_arm(first, arm.span());
+        }
+    }
+
+    /// Walks a `try` statement: a binding made in its body, an `except` handler or its
+    /// `else` is made only on some paths ([`Binding::arm`]), so a use after the statement
+    /// may see any of them or an earlier binding. The `finally` runs on every path.
+    fn try_branches(&mut self, node: AstNode<'_>) {
+        let ks = kinds();
+        let body = node.child_by_field_id(fields().body);
+        for_each_named_child(node, |child| {
+            let conditional = body.is_some_and(|block| child.same_range(block))
+                || child.kind_id() == ks.except_clause
+                || child.kind_id() == ks.else_clause;
+            let first = self.hir.bindings.len();
+            self.walk(child);
+            if conditional {
+                self.mark_arm(first, child.span());
+            }
+        });
+    }
+
+    /// Walks a `match` statement clause by clause, like the arms of an `if`: a binding made
+    /// in one `case` is excluded from the others. A class pattern on the subject
+    /// (`case Circle():`) narrows the subject inside its clause, `case Circle() as c` binds
+    /// `c` to the class, `case Circle(radius=r)` binds `r` to that attribute of the subject,
+    /// and every other captured name is a local of no known type.
+    fn match_branches(&mut self, node: AstNode<'_>) {
+        let ks = kinds();
+        let mut clauses = Vec::new();
+        let mut subjects = Vec::new();
+        for_each_named_child(node, |child| {
+            if child.kind_id() == ks.block {
+                for_each_named_child(child, |clause| {
+                    if clause.kind_id() == ks.case_clause {
+                        clauses.push(clause);
+                    }
+                });
+            } else {
+                subjects.push(child);
+            }
+        });
+        for subject in &subjects {
+            self.walk(*subject);
+        }
+        let subject = match subjects.as_slice() {
+            [only] if only.kind_id() == ks.identifier => Some(self.text(*only).to_owned()),
+            _ => None,
+        };
+        let arm_spans: Vec<Span> = clauses.iter().map(|clause| clause.span()).collect();
+        for (arm_idx, clause) in clauses.into_iter().enumerate() {
+            let first = self.hir.bindings.len();
+            let mut consequence = None;
+            for_each_named_child(clause, |child| {
+                if child.kind_id() == ks.block {
+                    consequence = Some(child);
+                }
+            });
+            if let Some(body) = consequence {
+                let head_start = usize::try_from(clause.start_byte_u32()).unwrap_or(usize::MAX);
+                let head_end = usize::try_from(body.start_byte_u32()).unwrap_or(usize::MAX);
+                let head = self.src.get(head_start..head_end).unwrap_or_default();
+                let captures = pattern_captures(head);
+                if let (Some(name), Some(class)) = (subject.as_ref(), captures.class.as_ref()) {
+                    self.narrow(
+                        vec![(name.clone(), class.clone())],
+                        clause.span(),
+                        clause.span(),
+                        true,
+                    );
+                }
+                for (name, class, attr) in captures.names {
+                    let source = class
+                        .map(|type_name| BindingSource::ExplicitType { type_name })
+                        .or_else(|| {
+                            let (owner, field, _) =
+                                (subject.as_ref()?, attr?, captures.class.as_ref()?);
+                            Some(BindingSource::FieldAccess {
+                                expr: format!("{owner}.{field}"),
+                            })
+                        });
+                    self.bind_local(&name, source, body.span());
+                }
+            }
+            self.walk(clause);
+            for binding in self.hir.bindings.iter_mut().skip(first) {
+                for (other_idx, other_span) in arm_spans.iter().enumerate() {
+                    if other_idx != arm_idx {
+                        binding.exclusive_with.push(*other_span);
+                    }
+                }
+            }
+            self.mark_arm(first, clause.span());
+        }
+    }
+
+    /// Records `arm` as the conditional arm ([`Binding::arm`]) of the bindings made since
+    /// index `first` that no narrower arm (a nested `if`) already claims.
+    fn mark_arm(&mut self, first: usize, arm: Span) {
+        for binding in self.hir.bindings.iter_mut().skip(first) {
+            if binding.arm.is_none() && binding.scope_span.start_byte < arm.start_byte {
+                binding.arm = Some(arm);
             }
         }
     }
@@ -4403,6 +7354,13 @@ impl Lowerer<'_> {
             || kind_id == ks.list
         {
             for_each_named_child(node, |child| self.walk_store_target(child));
+        } else if kind_id == ks.subscript {
+            // `a[k] = v` stores through `__setitem__` (`del a[k]`: `__delitem__`); the
+            // container and the key are read.
+            if let Some(value) = node.child_by_field_id(fields().value) {
+                self.emit_operator(value, self.store_method, node.span());
+            }
+            for_each_named_child(node, |child| self.walk(child));
         } else {
             self.walk(node);
         }
@@ -4556,8 +7514,24 @@ impl Lowerer<'_> {
         node: AstNode<'_>,
         func_opt: Option<AstNode<'_>>,
         args_opt: Option<AstNode<'_>>,
+        is_cast: bool,
     ) {
         if let Some(func) = func_opt {
+            if let Some(callable_idx) = self.call_owner()
+                && let Some((fixture_name, arg_span)) = self.getfixturevalue_call(func, args_opt)
+            {
+                self.hir.calls.push(
+                    CallSite::new(
+                        fixture_name,
+                        Some(FIXTURE_MARKER.to_owned()),
+                        Vec::new(),
+                        Some(callable_idx),
+                        arg_span,
+                    )
+                    .with_function_reference(true),
+                );
+                return;
+            }
             let mut count = args_opt.map_or(Some(0), arg_count);
             let explicit = args_opt.is_some_and(|list| self.passes_receiver_explicitly(func, list));
             if explicit {
@@ -4572,11 +7546,299 @@ impl Lowerer<'_> {
                     site.non_virtual = true;
                 }
             }
+            if let Some(args) = args_opt {
+                if self.hir.calls.get(first..).is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|site| is_servicer_registrar_name(&site.callee))
+                }) {
+                    let arg_types = self.registrar_arg_types(args);
+                    if arg_types.iter().any(Option::is_some) {
+                        for site in self.hir.calls.get_mut(first..).into_iter().flatten() {
+                            if is_servicer_registrar_name(&site.callee) {
+                                site.arg_types.clone_from(&arg_types);
+                            }
+                        }
+                    }
+                } else if let Some((dispatch_callee, arg_types)) =
+                    self.dispatch_call_arg_types(func, args, explicit)
+                {
+                    for site in self.hir.calls.get_mut(first..).into_iter().flatten() {
+                        if site.callee == dispatch_callee {
+                            site.arg_types.clone_from(&arg_types);
+                        }
+                    }
+                } else {
+                    // Normal Python calls keep `arg_types` empty.
+                }
+            }
         }
         if let Some(args) = args_opt {
-            self.callback_args(args);
+            self.callback_args(args, is_cast);
             self.bind_call_lambda_args(node.span(), args);
         }
+    }
+
+    /// Returns `(callee_short_name, [Some(arg0_ty)])` when `func` calls a known same-file
+    /// `@singledispatch` or `@singledispatchmethod` target and its dispatched argument has a
+    /// known type or `#expr:` expression.
+    fn dispatch_call_arg_types(
+        &self,
+        func: AstNode<'_>,
+        args: AstNode<'_>,
+        explicit_receiver: bool,
+    ) -> Option<(String, Vec<Option<String>>)> {
+        if self.dispatch_fns.is_empty() {
+            return None;
+        }
+        let ks = kinds();
+        let fs = fields();
+        let callee_expr = unwrap_parens(func);
+        let (owner_opt, callee_name) = if callee_expr.kind_id() == ks.identifier {
+            let name = self.text(callee_expr);
+            if self.shadows_module_def(name, callee_expr.start_byte_u32()) {
+                return None;
+            }
+            (None, name.to_owned())
+        } else if callee_expr.kind_id() == ks.attribute {
+            let (obj_opt, attr_opt) = two_fields(callee_expr, fs.object, fs.attribute);
+            let obj = unwrap_parens(obj_opt?);
+            let attr = self.text(attr_opt?);
+            let empty = FxHashMap::default();
+            let known = self.scope().map_or(&empty, |scope| &scope.param_types);
+            let owner = self
+                .receiver_class(obj)
+                .map(|ctx| ctx.name.clone())
+                .or_else(|| {
+                    (obj.kind_id() == ks.identifier)
+                        .then(|| self.text(obj))
+                        .filter(|name| self.module_classes.contains(*name))
+                        .map(str::to_owned)
+                })
+                .or_else(|| self.value_type(obj, known))?;
+            (Some(type_head(&owner).to_owned()), attr.to_owned())
+        } else {
+            return None;
+        };
+        if !self
+            .dispatch_fns
+            .contains_key(&(owner_opt, callee_name.clone()))
+        {
+            return None;
+        }
+        let target_pos = usize::from(explicit_receiver);
+        let mut positional_idx = 0_usize;
+        let mut arg_node = None;
+        for_each_named_child(args, |arg| {
+            if arg_node.is_some() {
+                return;
+            }
+            let arg_kind = arg.kind_id();
+            if arg_kind == ks.comment || arg_kind == ks.keyword_argument {
+                return;
+            }
+            if arg_kind != ks.list_splat
+                && arg_kind != ks.dictionary_splat
+                && positional_idx == target_pos
+            {
+                arg_node = Some(arg);
+            }
+            positional_idx = positional_idx.saturating_add(1);
+        });
+        let first_arg = unwrap_parens(arg_node?);
+        let arg0_ty = self.dispatch_arg_type(first_arg)?;
+        Some((callee_name, vec![Some(arg0_ty)]))
+    }
+
+    /// Determines the type string (or `#expr:` fallback) for the dispatched argument of a
+    /// `@singledispatch` / `@singledispatchmethod` call.
+    fn dispatch_arg_type(&self, arg: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let kind_id = arg.kind_id();
+        let builtin_lit = if kind_id == ks.integer {
+            Some("int")
+        } else if kind_id == ks.float {
+            Some("float")
+        } else if kind_id == ks.string {
+            Some("str")
+        } else if kind_id == ks.true_kw || kind_id == ks.false_kw {
+            Some("bool")
+        } else if kind_id == ks.list {
+            Some("list")
+        } else if kind_id == ks.dictionary {
+            Some("dict")
+        } else if kind_id == ks.set {
+            Some("set")
+        } else if kind_id == ks.tuple {
+            Some("tuple")
+        } else if kind_id == ks.none_kw {
+            Some("None")
+        } else {
+            None
+        };
+        if let Some(ty) = builtin_lit {
+            return Some(ty.to_owned());
+        }
+        let empty = FxHashMap::default();
+        let known = self.scope().map_or(&empty, |scope| &scope.param_types);
+        if let Some(ty) = self
+            .value_type(arg, known)
+            .filter(|ty| !is_dynamic_annotation(ty))
+        {
+            return Some(ty);
+        }
+        if let Some(BindingSource::ExplicitType { type_name }) = self.classify_rhs(arg)
+            && !is_dynamic_annotation(&type_name)
+        {
+            return Some(type_name);
+        }
+        self.registrar_arg_expr(arg)
+    }
+
+    /// Extracts `(fixture_name, arg0_span)` from `request.getfixturevalue("x")`.
+    fn getfixturevalue_call(
+        &self,
+        func: AstNode<'_>,
+        args_opt: Option<AstNode<'_>>,
+    ) -> Option<(String, Span)> {
+        let ks = kinds();
+        let fs = fields();
+        let func_node = unwrap_parens(func);
+        if func_node.kind_id() != ks.attribute {
+            return None;
+        }
+        let (obj_opt, attr_opt) = two_fields(func_node, fs.object, fs.attribute);
+        let obj = unwrap_parens(obj_opt?);
+        if obj.kind_id() != ks.identifier || self.text(obj) != "request" {
+            return None;
+        }
+        if self.text(attr_opt?) != "getfixturevalue" {
+            return None;
+        }
+        let is_request_param = self.scope().is_some_and(|scope| {
+            (self.fixture_requesters.contains(&scope.callable)
+                || scope.locals.get("request") == Some(&false))
+                && !scope.param_types.contains_key("request")
+        });
+        if !is_request_param {
+            return None;
+        }
+        let args = args_opt?;
+        let mut pos0 = None;
+        let mut kw_argname = None;
+        for_each_named_child(args, |arg| {
+            let arg_kind = arg.kind_id();
+            if arg_kind == ks.comment {
+                return;
+            }
+            if arg_kind == ks.keyword_argument {
+                if kw_argname.is_none()
+                    && let (Some(name_node), Some(val)) = two_fields(arg, fs.name, fs.value)
+                    && self.text(name_node) == "argname"
+                {
+                    kw_argname = Some(val);
+                }
+            } else if pos0.is_none() && arg_kind != ks.list_splat && arg_kind != ks.dictionary_splat
+            {
+                pos0 = Some(arg);
+            } else {
+                // Additional args.
+            }
+        });
+        let arg_node = pos0.or(kw_argname)?;
+        let name = self.string_literal_value(arg_node)?;
+        (!name.is_empty()).then(|| (name, arg_node.span()))
+    }
+
+    /// Extracts `(fixture_name, arg0_span)` when `call` is `request.getfixturevalue("x")`.
+    fn getfixturevalue_arg(&self, call: AstNode<'_>) -> Option<(String, Span)> {
+        let fs = fields();
+        let node = unwrap_parens(call);
+        if node.kind_id() != kinds().call {
+            return None;
+        }
+        let (func_opt, args_opt) = two_fields(node, fs.function, fs.arguments);
+        self.getfixturevalue_call(func_opt?, args_opt)
+    }
+
+    /// Extracts `#expr:<...>` argument expressions for a generated gRPC servicer registrar call
+    /// (`add_<Svc>Servicer_to_server(impl, server)`), placing `servicer=...` into slot 0.
+    fn registrar_arg_types(&self, args: AstNode<'_>) -> Vec<Option<String>> {
+        let ks = kinds();
+        let fs = fields();
+        if args.kind_id() != ks.argument_list {
+            return Vec::new();
+        }
+        let mut positional: Vec<Option<String>> = Vec::new();
+        let mut servicer_kw: Option<String> = None;
+        let mut server_kw: Option<String> = None;
+        for_each_named_child(args, |arg| {
+            let arg_kind = arg.kind_id();
+            if arg_kind == ks.comment {
+                return;
+            }
+            if arg_kind == ks.keyword_argument {
+                let (name_opt, value_opt) = two_fields(arg, fs.name, fs.value);
+                if let (Some(name), Some(val)) = (name_opt, value_opt) {
+                    match self.text(name) {
+                        "servicer" => servicer_kw = self.registrar_arg_expr(val),
+                        "server" => server_kw = self.registrar_arg_expr(val),
+                        _ => {}
+                    }
+                }
+            } else if arg_kind == ks.list_splat || arg_kind == ks.dictionary_splat {
+                positional.push(None);
+            } else {
+                positional.push(self.registrar_arg_expr(arg));
+            }
+        });
+        if let Some(expr) = servicer_kw {
+            if let Some(slot0) = positional.first_mut() {
+                if slot0.is_none() {
+                    *slot0 = Some(expr);
+                }
+            } else {
+                positional.push(Some(expr));
+            }
+        }
+        if let Some(expr) = server_kw {
+            if positional.is_empty() {
+                positional.push(None);
+            }
+            if let Some(slot1) = positional.get_mut(1) {
+                if slot1.is_none() {
+                    *slot1 = Some(expr);
+                }
+            } else {
+                positional.push(Some(expr));
+            }
+        }
+        positional
+    }
+
+    /// Formats a registrar argument expression (`Impl()`, `impl`, `mod.Impl()`, `self.impl`) as
+    /// `#expr:<chain>` for the resolver, returning `None` for literals or other non-chain nodes.
+    fn registrar_arg_expr(&self, node: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        let val = unwrap_parens(node);
+        let kind_id = val.kind_id();
+        if kind_id == ks.call {
+            let (func_opt, args_opt) = two_fields(val, fs.function, fs.arguments);
+            if let (Some(func), Some(args)) = (func_opt, args_opt)
+                && func.kind_id() == ks.identifier
+                && let Some((mod_alias, sym)) = self
+                    .scope()
+                    .and_then(|scope| scope.local_symbol_aliases.get(self.text(func)))
+            {
+                return Some(format!("#expr:{mod_alias}.{sym}{}", self.text(args)));
+            }
+            return Some(format!("#expr:{}", self.receiver_text(val)));
+        }
+        if kind_id == ks.identifier || kind_id == ks.attribute {
+            return Some(format!("#expr:{}", self.receiver_text(val)));
+        }
+        None
     }
 
     /// Binds positional lambda arguments of a call (`self._regroup(lambda elem: ...)`) via
@@ -4705,7 +7967,14 @@ impl Lowerer<'_> {
         let kind_id = callee_expr.kind_id();
         if kind_id == ks.identifier {
             let name = self.text(callee_expr).to_owned();
-            self.emit_bare(&name, span, args_span, arg_count);
+            if self.scope().is_none() && self.module_comprehension_names.contains(&name) {
+                // A module-level comprehension's target (`[f() for f in hooks]`).
+                if let Some(callable_idx) = self.call_owner() {
+                    self.emit_dunder_call(&name, callable_idx, span, arg_count);
+                }
+            } else {
+                self.emit_bare(&name, span, args_span, arg_count);
+            }
         } else if kind_id == ks.attribute {
             let (Some(object), Some(attr_node)) = two_fields(callee_expr, fs.object, fs.attribute)
             else {
@@ -4718,9 +7987,602 @@ impl Lowerer<'_> {
                 args_span,
                 arg_count,
             );
+        } else if kind_id == ks.subscript {
+            self.emit_subscript_callee(callee_expr, span, arg_count);
+        } else if kind_id == ks.call {
+            // `getter()(..)` calls what the inner call returns: a function it returns, or
+            // an instance whose `__call__` runs (the inner call is lowered by the walk).
+            self.emit_call_result_callee(callee_expr, span, arg_count);
+        } else if kind_id == ks.conditional_expression || kind_id == ks.boolean_operator {
+            self.emit_alternative_callee(callee_expr, span, arg_count);
         } else {
-            // Dynamic callee expression.
+            // A lambda called in place, or another expression with no name to resolve.
         }
+    }
+
+    /// Lowers `(a if cond else b)(..)` and `(custom or default)(..)`: the call runs whichever
+    /// operand the expression evaluates to, so each workspace function among them is only
+    /// possibly called. The callee keeps its source text, bound for this call alone to every
+    /// alternative; with none known the call is reported under that text.
+    fn emit_alternative_callee(&mut self, expr: AstNode<'_>, span: Span, arg_count: Option<u32>) {
+        let Some(callable_idx) = self.call_owner() else {
+            return;
+        };
+        let ks = kinds();
+        let fs = fields();
+        let operands: Vec<AstNode<'_>> = if expr.kind_id() == ks.boolean_operator {
+            let (op_opt, left_opt, right_opt) = three_fields(expr, fs.operator, fs.left, fs.right);
+            // `a and b` is `b` whenever it is called at all.
+            let either = op_opt.is_some_and(|op| self.text(op) == "or");
+            left_opt
+                .filter(|_| either)
+                .into_iter()
+                .chain(right_opt)
+                .collect()
+        } else {
+            conditional_branches(expr).map_or_else(Vec::new, |branches| {
+                <[AstNode<'_>; 2]>::from(branches).into()
+            })
+        };
+        let mut targets: Vec<BindingSource> = Vec::new();
+        let mut opaque = operands.is_empty();
+        for operand in operands {
+            let value = unwrap_parens(operand);
+            if value.kind_id() == ks.none_kw {
+                continue;
+            }
+            let nested = self.function_alternatives(value);
+            if !nested.is_empty() {
+                targets.extend(nested);
+            } else if let Some(source) = self.bound_method_value(value).or_else(|| {
+                self.classify_rhs(value)
+                    .filter(|found| matches!(found, BindingSource::FunctionValue { target: _ }))
+            }) {
+                targets.push(source);
+            } else {
+                opaque = true;
+            }
+        }
+        let text: Vec<&str> = self.text(expr).split_whitespace().collect();
+        let slot = format!("({})", text.join(" "));
+        if opaque && !targets.is_empty() {
+            targets.push(BindingSource::FunctionValue {
+                target: "<closure>".to_owned(),
+            });
+        }
+        for target in targets {
+            self.hir.bindings.push(Binding::new(
+                slot.clone(),
+                target,
+                Some(callable_idx),
+                span,
+                span,
+            ));
+        }
+        let call = CallSite::new(slot, None, Vec::new(), Some(callable_idx), span);
+        self.hir.calls.push(with_arg_count(call, arg_count));
+    }
+
+    /// The class a subscript callee parametrizes (`Context` of `Context[dict]`, `list` of
+    /// `list[Foo]`, `defaultdict` of `defaultdict[str, Foo]`; PEP 560 / PEP 585): a known
+    /// class, a CamelCase name no local holds, a builtin class nothing rebinds, or a
+    /// lowercase standard container class the file imports.
+    fn parametrized_class(&self, subscript: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let value = subscript
+            .child_by_field_id(fields().value)
+            .map(unwrap_parens)
+            .filter(|value| value.kind_id() == ks.identifier || value.kind_id() == ks.attribute)?;
+        let text = self.text(value);
+        let last = last_segment(text);
+        let unshadowed = self.local(text).is_none();
+        let is_bare = value.kind_id() == ks.identifier;
+        let builtin = is_bare
+            && unshadowed
+            && crate::is_builtin_type_name(text)
+            && !self.module_defs.contains(text)
+            && !self.imported_names.contains(text)
+            && !self.module_types.contains_key(text);
+        (self.module_classes.contains(text)
+            || self.imported_classes.contains(text)
+            || is_camel_case(last) && unshadowed
+            || builtin
+            || unshadowed && self.std_container_class(text))
+        .then(|| text.to_owned())
+    }
+
+    /// Whether `written` names a standard-library container class through the file's
+    /// imports (`defaultdict` under `from collections import defaultdict`,
+    /// `collections.deque` under `import collections`).
+    fn std_container_class(&self, written: &str) -> bool {
+        let last = last_segment(written);
+        (ELEMENT_CONTAINERS.contains(&last) || MAPPING_CONTAINERS.contains(&last))
+            && self
+                .imported_name(written)
+                .is_some_and(|origin| is_stdlib_module(origin.split('.').next().unwrap_or("")))
+    }
+
+    /// The type a call of a parametrized class constructs (`OrderedDict[str, Foo]()` ->
+    /// `dict[str, Foo]`, `Box[int]()` -> `Box[int]`): the subscript read as an annotation,
+    /// which keeps the type arguments its elements, values and methods are typed by.
+    fn parametrized_class_type(&self, subscript: AstNode<'_>) -> Option<String> {
+        let class = self.parametrized_class(subscript)?;
+        Some(clean_annotation(self.text(subscript)).unwrap_or(class))
+    }
+
+    /// Records `name = {..}` / `[..]` / `(..)` holding functions (a dispatch table) in the
+    /// current scope, so `name[key]()` may call each of them; any other value assigned to
+    /// `name` forgets the table. At module level, also emits `#fn_table:<name>` bindings for
+    /// cross-file dispatch table reads.
+    fn record_function_table(&mut self, name: &str, value: Option<AstNode<'_>>, span: Span) {
+        let owner = self.scope().map(|scope| scope.callable);
+        let key = (owner, name.to_owned());
+        match value.and_then(|table| self.function_table_entries(table)) {
+            Some(mut entries) => {
+                // A table the file also stores into (`T[k] = f`, `T.update(k=f)`,
+                // `T.append(f)`) holds more than its literal: what is stored, when it
+                // names a function of this file, and otherwise a value unknown here.
+                let closure = BindingSource::FunctionValue {
+                    target: "<closure>".to_owned(),
+                };
+                for stored in self.table_stores(name) {
+                    let known_fn = (self.module_defs.contains(stored)
+                        && !self.module_classes.contains(stored))
+                        || (self.imported_names.contains(stored)
+                            && !self.imported_classes.contains(stored)
+                            && !self.used_as_module(stored));
+                    let entry = if known_fn {
+                        BindingSource::FunctionValue {
+                            target: stored.to_owned(),
+                        }
+                    } else {
+                        closure.clone()
+                    };
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                    }
+                }
+                if owner.is_none() {
+                    for source in &entries {
+                        self.hir.bindings.push(
+                            Binding::new(
+                                format!("{FN_TABLE_PREFIX}{name}"),
+                                source.clone(),
+                                None,
+                                self.file_span,
+                                span,
+                            )
+                            .with_possible(Some(PossibleReason::ReassignableBinding)),
+                        );
+                    }
+                }
+                drop(self.function_tables.insert(key, entries));
+            }
+            None => drop(self.function_tables.remove(&key)),
+        }
+    }
+
+    /// The values the file stores into the container `name` after building it: the
+    /// right-hand side of each `name[key] = value` and each argument (or keyword value) of
+    /// `name.update(..)`, `.setdefault(..)`, `.append(..)`, `.extend(..)`, `.add(..)` and
+    /// `.insert(..)`, as written (`""` for one that is no plain name).
+    fn table_stores(&self, name: &str) -> Vec<&str> {
+        const STORING: &[&str] = &["update", "setdefault", "append", "extend", "add", "insert"];
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let plain = |text: &'_ str| -> bool { !text.is_empty() && text.chars().all(is_word) };
+        let mut stored = Vec::new();
+        for (idx, _) in self.src.match_indices(name) {
+            let before = self
+                .src
+                .get(..idx)
+                .and_then(|head| head.chars().next_back());
+            if before.is_some_and(|ch| is_word(ch) || ch == '.') {
+                continue;
+            }
+            let after = self
+                .src
+                .get(idx.saturating_add(name.len())..)
+                .unwrap_or_default();
+            if let Some(rest) = after.strip_prefix('[') {
+                // `name[key] = value` (not `==`, and not the literal's own annotation).
+                let Some(close) = rest.find(']') else {
+                    continue;
+                };
+                let tail = rest.get(close.saturating_add(1)..).unwrap_or_default();
+                let Some(value) = tail
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix('=')
+                    .filter(|value| !value.starts_with('='))
+                else {
+                    continue;
+                };
+                let line = value.lines().next().unwrap_or_default().trim();
+                stored.push(if plain(line) { line } else { "" });
+            } else if let Some(rest) = after.strip_prefix('.')
+                && let Some((method, args)) = rest.split_once('(')
+                && STORING.contains(&method)
+            {
+                let inner = args.split(')').next().unwrap_or_default();
+                for arg in split_top_level(inner, ',') {
+                    let value = arg.rsplit('=').next().unwrap_or(arg).trim();
+                    stored.push(if plain(value) { value } else { "" });
+                }
+            } else {
+                // A read of the table.
+            }
+        }
+        stored
+    }
+
+    /// The functions a dict, list, tuple or set literal holds as values, an opaque
+    /// `<closure>` standing for any value that is not a known function; `None` when it holds
+    /// no function at all (or is no such literal).
+    fn function_table_entries(&self, table: AstNode<'_>) -> Option<Vec<BindingSource>> {
+        let ks = kinds();
+        let kind_id = table.kind_id();
+        let mut values = Vec::new();
+        if kind_id == ks.dictionary {
+            for_each_named_child(table, |pair| {
+                if pair.kind_id() == ks.pair
+                    && let Some(value) = pair.child_by_field_id(fields().value)
+                {
+                    values.push(value);
+                }
+            });
+        } else if kind_id == ks.list || kind_id == ks.tuple || kind_id == ks.set {
+            values = collect_named_children(table);
+        } else {
+            return None;
+        }
+        let mut entries: Vec<BindingSource> = Vec::new();
+        let mut opaque = false;
+        for value in values.into_iter().take(MAX_TABLE_TARGETS) {
+            match self.callable_value(unwrap_parens(value)) {
+                Some(source) if !entries.contains(&source) => entries.push(source),
+                Some(_) => {}
+                None => opaque = true,
+            }
+        }
+        let closure = BindingSource::FunctionValue {
+            target: "<closure>".to_owned(),
+        };
+        if entries.iter().all(|entry| *entry == closure) {
+            return None;
+        }
+        if opaque && !entries.contains(&closure) {
+            entries.push(closure);
+        }
+        Some(entries)
+    }
+
+    /// Unwraps `functools.partial(target, ...)` (nested `partial(...)` included) to `target`.
+    fn partial_target<'tree>(&self, mut call: AstNode<'tree>) -> Option<AstNode<'tree>> {
+        let ks = kinds();
+        let fs = fields();
+        let mut out = None;
+        for _ in 0_u8..8_u8 {
+            if call.kind_id() != ks.call {
+                break;
+            }
+            let (func_opt, args_opt) = two_fields(call, fs.function, fs.arguments);
+            let func = func_opt.map(unwrap_parens)?;
+            if self.imported_name(self.text(func)).as_deref() != Some("functools.partial") {
+                break;
+            }
+            let args = collect_non_comment_children(args_opt?);
+            let target = args
+                .first()
+                .copied()
+                .filter(|arg| {
+                    let arg_kind = arg.kind_id();
+                    arg_kind != ks.keyword_argument
+                        && arg_kind != ks.list_splat
+                        && arg_kind != ks.dictionary_splat
+                })
+                .map(unwrap_parens)?;
+            out = Some(target);
+            call = target;
+        }
+        out
+    }
+
+    /// Returns the `FunctionValue` entries of a same-file function table expression:
+    /// a literal table, a table identifier, `table[key]`, or `table.get(k[, d])` /
+    /// `table.pop(k[, d])` / `table.setdefault(k, d)`.
+    fn table_entries_for_expr(&self, expr: AstNode<'_>) -> Option<Vec<BindingSource>> {
+        let ks = kinds();
+        let fs = fields();
+        let node = unwrap_parens(expr);
+        if let Some(entries) = self.function_table_entries(node) {
+            return Some(entries);
+        }
+        if node.kind_id() == ks.identifier {
+            return self.lookup_function_table(self.text(node));
+        }
+        if node.kind_id() == ks.subscript
+            && self.parametrized_class(node).is_none()
+            && let Some(value) = node.child_by_field_id(fs.value)
+        {
+            return self.table_entries_for_expr(value);
+        }
+        if node.kind_id() == ks.call
+            && let (Some(func), Some(args)) = two_fields(node, fs.function, fs.arguments)
+            && func.kind_id() == ks.attribute
+            && let (Some(obj), Some(attr)) = two_fields(func, fs.object, fs.attribute)
+            && matches!(self.text(attr), "get" | "pop" | "setdefault")
+        {
+            let target_obj = unwrap_parens(obj);
+            let mut entries = if target_obj.kind_id() == ks.identifier {
+                self.lookup_function_table(self.text(target_obj))?
+            } else {
+                self.function_table_entries(target_obj)?
+            };
+            if let Some(extra) = self.table_default_callable(args)
+                && !entries.contains(&extra)
+            {
+                entries.push(extra);
+            }
+            return Some(entries);
+        }
+        None
+    }
+
+    /// Extracts an optional `default` fallback callable from `.get(k[, d])` / `.pop(k[, d])` /
+    /// `.setdefault(k, d)`.
+    fn table_default_callable(&self, args: AstNode<'_>) -> Option<BindingSource> {
+        let ks = kinds();
+        let fs = fields();
+        let arg_nodes = collect_non_comment_children(args);
+        let default_arg = arg_nodes
+            .iter()
+            .find(|arg| {
+                arg.kind_id() == ks.keyword_argument
+                    && arg
+                        .child_by_field_id(fs.name)
+                        .is_some_and(|n| self.text(n) == "default")
+            })
+            .and_then(|kw| kw.child_by_field_id(fs.value))
+            .or_else(|| {
+                arg_nodes
+                    .get(1)
+                    .copied()
+                    .filter(|arg| arg.kind_id() != ks.keyword_argument)
+            })?;
+        let val = unwrap_parens(default_arg);
+        if val.kind_id() == ks.none_kw {
+            return None;
+        }
+        Some(
+            self.callable_value(val)
+                .unwrap_or_else(|| BindingSource::FunctionValue {
+                    target: "<closure>".to_owned(),
+                }),
+        )
+    }
+
+    /// Returns `(imported_table_expr, default_extra)` when `expr` reads from an imported
+    /// workspace symbol or module attribute via `.get(...)`, `.pop(...)`, `.setdefault(...)`,
+    /// or `[...]`.
+    fn imported_table_read(&self, expr: AstNode<'_>) -> Option<(String, Option<BindingSource>)> {
+        let ks = kinds();
+        let fs = fields();
+        let node = unwrap_parens(expr);
+        let (table_node, default_extra) = if node.kind_id() == ks.call
+            && let (Some(func), Some(args)) = two_fields(node, fs.function, fs.arguments)
+            && func.kind_id() == ks.attribute
+            && let (Some(obj), Some(attr)) = two_fields(func, fs.object, fs.attribute)
+            && matches!(self.text(attr), "get" | "pop" | "setdefault")
+        {
+            (unwrap_parens(obj), self.table_default_callable(args))
+        } else if node.kind_id() == ks.subscript && self.parametrized_class(node).is_none() {
+            let mut is_slice = false;
+            for_each_named_child(node, |child| {
+                if child.kind_id() == ks.slice {
+                    is_slice = true;
+                }
+            });
+            if is_slice {
+                return None;
+            }
+            (unwrap_parens(node.child_by_field_id(fs.value)?), None)
+        } else {
+            return None;
+        };
+        if self.table_entries_for_expr(table_node).is_some() {
+            return None;
+        }
+        let table_expr = if table_node.kind_id() == ks.identifier {
+            let ident = self.text(table_node);
+            if self.local(ident).is_some()
+                || self.module_defs.contains(ident)
+                || self.imported_classes.contains(ident)
+            {
+                return None;
+            }
+            let is_workspace_import = self.project_imported_names.contains(ident)
+                || (self.imported_names.contains(ident)
+                    && self.imported_name(ident).is_some_and(|qual| {
+                        !is_stdlib_module(qual.split('.').next().unwrap_or(""))
+                    }));
+            is_workspace_import.then(|| ident.to_owned())?
+        } else if table_node.kind_id() == ks.attribute {
+            let text = self.receiver_text(table_node);
+            let root = text.split('.').next().unwrap_or("");
+            if self.local(root).is_some() || self.module_defs.contains(root) {
+                return None;
+            }
+            let is_workspace_mod = (self.project_imported_names.contains(root)
+                || self.imported_module_paths.contains_key(root))
+                && self
+                    .imported_name(&text)
+                    .is_some_and(|qual| !is_stdlib_module(qual.split('.').next().unwrap_or("")));
+            is_workspace_mod.then_some(text)?
+        } else {
+            return None;
+        };
+        Some((table_expr, default_extra))
+    }
+
+    /// Looks up `name` in the current scope's or module's `function_tables`.
+    fn lookup_function_table(&self, name: &str) -> Option<Vec<BindingSource>> {
+        let local = self.scope().map(|scope| scope.callable);
+        self.function_tables
+            .get(&(local, name.to_owned()))
+            .or_else(|| {
+                (local.is_none() || self.local(name).is_none())
+                    .then(|| self.function_tables.get(&(None, name.to_owned())))
+                    .flatten()
+            })
+            .cloned()
+    }
+
+    /// Lowers `table[key](..)`: a call of each function a statically visible dispatch table
+    /// holds (each only possibly the one called), else a call of the element's `__call__`
+    /// on the subscript, which the core types from the container (or reports unresolved).
+    fn emit_subscript_callee(
+        &mut self,
+        subscript: AstNode<'_>,
+        span: Span,
+        arg_count: Option<u32>,
+    ) {
+        let Some(callable_idx) = self.call_owner() else {
+            return;
+        };
+        if let Some(class) = self.parametrized_class(subscript) {
+            // `Box[int](..)` / `Context[dict](..)`: a parametrized class is constructed.
+            self.emit_constructor(&class, span, arg_count);
+            return;
+        }
+        // A table written in place (`[on_a, on_b][i]()`, `{"a": on_a}[key]()`).
+        let found_entries = subscript
+            .child_by_field_id(fields().value)
+            .and_then(|value| self.table_entries_for_expr(value));
+        if let Some(entries) = found_entries {
+            let slot = format!("__table_{}", subscript.start_byte());
+            let several = entries.len() > 1;
+            for source in entries {
+                self.hir.bindings.push(
+                    Binding::new(slot.clone(), source, Some(callable_idx), span, span)
+                        .with_possible(several.then_some(PossibleReason::ReassignableBinding)),
+                );
+            }
+            let call = CallSite::new(slot, None, Vec::new(), Some(callable_idx), span);
+            self.hir.calls.push(with_arg_count(call, arg_count));
+            return;
+        }
+        if let Some((table_expr, _)) = self.imported_table_read(subscript) {
+            let receiver = self.receiver_text(subscript);
+            self.hir.bindings.push(Binding::new(
+                receiver.clone(),
+                BindingSource::FieldAccess {
+                    expr: format!("{FN_TABLE_READ_PREFIX}{table_expr}"),
+                },
+                Some(callable_idx),
+                span,
+                span,
+            ));
+            let call = CallSite::new(receiver, None, Vec::new(), Some(callable_idx), span);
+            self.hir.calls.push(with_arg_count(call, arg_count));
+            return;
+        }
+        let receiver = self.receiver_text(subscript);
+        self.emit_dunder_call(&receiver, callable_idx, span, arg_count);
+    }
+
+    /// Lowers `make()(..)`: what `make()` returns is called, through a local bound to the
+    /// inner call (a function `make` returns is reached as for `f = make(); f()`).
+    fn emit_call_result_callee(&mut self, inner: AstNode<'_>, span: Span, arg_count: Option<u32>) {
+        let Some(callable_idx) = self.call_owner() else {
+            return;
+        };
+        if let Some(target) = self.partial_target(inner) {
+            self.emit_callee(target, span, None, None);
+            return;
+        }
+        if let Some(arg) = self.type_of_arg(inner)
+            && let Some(owner) = self.receiver_class(arg).map(|ctx| ctx.name.clone())
+        {
+            self.emit_constructor(&owner, span, arg_count);
+            return;
+        }
+        if let Some(entries) = self.table_entries_for_expr(inner) {
+            let slot = format!("__table_{}", inner.start_byte());
+            let several = entries.len() > 1;
+            for source in entries {
+                self.hir.bindings.push(
+                    Binding::new(slot.clone(), source, Some(callable_idx), span, span)
+                        .with_possible(several.then_some(PossibleReason::ReassignableBinding)),
+                );
+            }
+            let call = CallSite::new(slot, None, Vec::new(), Some(callable_idx), span);
+            self.hir.calls.push(with_arg_count(call, arg_count));
+            return;
+        }
+        // The slot is the inner call as written, so a report names the source
+        // (`getattr(self, name)()`), and is bound where that call is made.
+        let slot = self.receiver_text(inner);
+        let made = inner.span();
+        let scope_span = self.scope().map_or(span, |scope| scope.span);
+        if let Some((fixture_name, _)) = self.getfixturevalue_arg(inner) {
+            self.hir.bindings.push(Binding::new(
+                slot.clone(),
+                BindingSource::CallReturn {
+                    expr: format!("{FIXTURE_MARKER}.{fixture_name}()"),
+                    return_index: 0,
+                },
+                Some(callable_idx),
+                scope_span,
+                made,
+            ));
+            let outer = Span::new(made.end_line, span.end_line, made.end_byte, span.end_byte);
+            let call = CallSite::new(slot, None, Vec::new(), Some(callable_idx), outer);
+            self.hir.calls.push(with_arg_count(call, arg_count));
+            return;
+        }
+        if let Some(BindingSource::ExplicitType { type_name }) = self.classify_rhs(inner) {
+            // `Validator(..)(value)`: the instance's `__call__` runs.
+            self.push_local(
+                callable_idx,
+                slot.clone(),
+                BindingSource::ExplicitType { type_name },
+                scope_span,
+                made,
+            );
+            self.emit_dunder_call(&slot, callable_idx, span, arg_count);
+            return;
+        }
+        if let Some((table_expr, default_extra)) = self.imported_table_read(inner) {
+            self.hir.bindings.push(Binding::new(
+                slot.clone(),
+                BindingSource::FieldAccess {
+                    expr: format!("{FN_TABLE_READ_PREFIX}{table_expr}"),
+                },
+                Some(callable_idx),
+                scope_span,
+                made,
+            ));
+            if let Some(extra) = default_extra {
+                self.hir.bindings.push(
+                    Binding::new(slot.clone(), extra, Some(callable_idx), scope_span, made)
+                        .with_possible(Some(PossibleReason::ReassignableBinding)),
+                );
+            }
+        }
+        let expr = self.receiver_text(inner);
+        self.hir.bindings.push(Binding::new(
+            slot.clone(),
+            BindingSource::CallReturn {
+                expr,
+                return_index: 0,
+            },
+            Some(callable_idx),
+            scope_span,
+            made,
+        ));
+        // The outer call runs once the inner one returned: it starts where that call ends.
+        let outer = Span::new(made.end_line, span.end_line, made.end_byte, span.end_byte);
+        let call = CallSite::new(slot, None, Vec::new(), Some(callable_idx), outer);
+        self.hir.calls.push(with_arg_count(call, arg_count));
     }
 
     /// Emits a bare call `name()`, rewriting nested defs and skipping dynamic locals.
@@ -4731,7 +8593,7 @@ impl Lowerer<'_> {
         args_span: Option<Span>,
         arg_count: Option<u32>,
     ) {
-        let Some(callable_idx) = self.scope().map(|scope| scope.callable) else {
+        let Some(callable_idx) = self.call_owner() else {
             return;
         };
         let class_receiver = self
@@ -4776,10 +8638,7 @@ impl Lowerer<'_> {
                 .is_some_and(|scope| scope.class_objects.contains(name));
             if !class_object && is_instance_type(&type_name) {
                 self.emit_dunder_call(name, callable_idx, span, arg_count);
-            } else if class_object
-                && self.constructible(&type_name)
-                && !self.typed_by_type_var(name)
-            {
+            } else if class_object && self.constructible(&type_name) {
                 // `kind()` for a `kind: type[Session]` parameter constructs a Session.
                 self.emit_constructor(&type_name, span, arg_count);
             } else {
@@ -4989,7 +8848,7 @@ impl Lowerer<'_> {
         arg_count: Option<u32>,
     ) {
         let ks = kinds();
-        let Some(callable_idx) = self.scope().map(|scope| scope.callable) else {
+        let Some(callable_idx) = self.call_owner() else {
             return;
         };
         let obj_kind = object.kind_id();
@@ -4998,7 +8857,8 @@ impl Lowerer<'_> {
                 .child_by_field_id(fields().function)
                 .is_some_and(|func| self.text(func) == "super")
         {
-            let Some(super_qual) = self.super_qualifier(object, callable_idx, span, args_span)
+            let Some(super_qual) =
+                self.super_qualifier(object, (callable_idx, &attr), span, args_span)
             else {
                 return;
             };
@@ -5071,6 +8931,7 @@ impl Lowerer<'_> {
                     (slot.to_owned(), false)
                 } else {
                     self.shadow_imported_class(object, span, args_span);
+                    self.bind_derived_receiver(object, &text, callable_idx, span, args_span);
                     (text, false)
                 }
             }
@@ -5078,6 +8939,54 @@ impl Lowerer<'_> {
         let call = CallSite::new(attr, Some(qualifier), Vec::new(), Some(callable_idx), span)
             .with_non_virtual(is_super);
         self.hir.calls.push(with_arg_count(call, arg_count));
+    }
+
+    /// Types a receiver whose value the core cannot read from its text `text`: an element a
+    /// builtin hands out (`next(gen()).go()`, `max(xs).go()`) and an awaited call
+    /// (`(await load()).go()`, the coroutine's declared result). The receiver keeps its
+    /// source text and is bound, for this call only, to what it reads.
+    fn bind_derived_receiver(
+        &mut self,
+        object: AstNode<'_>,
+        text: &str,
+        callable_idx: usize,
+        call_span: Span,
+        args_span: Option<Span>,
+    ) {
+        let ks = kinds();
+        let value = unwrap_parens(object);
+        let derived = if value.kind_id() == ks.await_expr {
+            value
+                .named_child(0)
+                .filter(|awaited| awaited.kind_id() == ks.call)
+                .and_then(|awaited| self.classify_call_rhs(awaited))
+        } else if value.kind_id() == ks.call {
+            self.getfixturevalue_arg(value)
+                .map(|(fixture_name, _)| BindingSource::CallReturn {
+                    expr: format!("{FIXTURE_MARKER}.{fixture_name}()"),
+                    return_index: 0,
+                })
+                .or_else(|| {
+                    self.element_of_call(value)
+                        .map(|collection| BindingSource::CollectionElem {
+                            collection: self.text(collection).to_owned(),
+                        })
+                })
+        } else {
+            None
+        };
+        let Some(source) = derived else {
+            return;
+        };
+        let mut binding = Binding::new(
+            text.to_owned(),
+            source,
+            Some(callable_idx),
+            call_span,
+            call_span,
+        );
+        binding.exclusive_with.extend(args_span);
+        self.hir.bindings.push(binding);
     }
 
     /// Emits a 0-arg property getter read plus `__call__` when a same-file `@property`
@@ -5100,11 +9009,18 @@ impl Lowerer<'_> {
         )
         .with_property_access(true);
         self.hir.calls.push(with_arg_count(prop, Some(0)));
-        if self
+        if let Some(target_cls) = self
+            .receiver_class(object)
+            .and_then(|ctx| self.class_object_field_target(ctx, attr))
+        {
+            self.emit_constructor(&target_cls, span, arg_count);
+        } else if self
             .field_type(attr)
             .is_some_and(|ty| is_instance_type(&ty))
         {
             self.emit_dunder_call(&format!("{obj_text}.{attr}"), callable_idx, span, arg_count);
+        } else {
+            // Non-callable property.
         }
     }
 
@@ -5175,12 +9091,14 @@ impl Lowerer<'_> {
     }
 
     /// Returns the concrete class name for synthetic method receivers: `self.__class__`,
-    /// `self.__class__(...)`, `cls_obj(...)`, `cast(T, expr)`, or `type(self)`.
+    /// `self.__class__(...)`, `cls_obj(...)`, `cast(T, expr)`, `type(self)`,
+    /// `list[Foo]()`, or `partial(Cls, ...)()`.
     fn synthetic_receiver_type(&self, object: AstNode<'_>) -> Option<String> {
         let ks = kinds();
-        let obj_kind = object.kind_id();
+        let recv = unwrap_parens(object);
+        let obj_kind = recv.kind_id();
         if obj_kind == ks.attribute {
-            let (inner_obj, inner_attr) = two_fields(object, fields().object, fields().attribute);
+            let (inner_obj, inner_attr) = two_fields(recv, fields().object, fields().attribute);
             if self.text(inner_attr?) == "__class__" {
                 return self.receiver_class(inner_obj?).map(|ctx| ctx.name.clone());
             }
@@ -5189,42 +9107,99 @@ impl Lowerer<'_> {
         if obj_kind != ks.call {
             return None;
         }
-        self.self_class_call_type(object)
-            .or_else(|| self.local_class_object_call_type(object))
-            .or_else(|| self.class_object_call_type(object))
-            .or_else(|| self.cast_type(object))
+        self.self_class_call_type(recv)
+            .or_else(|| self.local_class_call_type(recv))
+            .or_else(|| self.local_class_object_call_type(recv))
+            .or_else(|| self.class_object_call_type(recv))
+            .or_else(|| self.cast_type(recv))
             .or_else(|| {
-                let arg = self.type_of_arg(object)?;
+                let func = unwrap_parens(recv.child_by_field_id(fields().function)?);
+                if func.kind_id() == ks.subscript {
+                    self.parametrized_class_type(func)
+                } else if func.kind_id() == ks.identifier
+                    && let Some(alias_ty) = self.type_aliases.get(self.text(func))
+                    && alias_ty.contains('[')
+                    && is_instance_type(alias_ty)
+                {
+                    Some(alias_ty.clone())
+                } else if func.kind_id() == ks.call
+                    && let Some(target) = self.partial_target(func)
+                {
+                    self.constructed_class_name(target)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let arg = self.type_of_arg(recv)?;
                 self.receiver_class(arg).map(|ctx| ctx.name.clone())
             })
     }
 
-    /// Returns `(root_type, ".a.b")` when `object` is an attribute chain rooted at a synthetic
-    /// receiver such as `cast(T, expr).attr.sub` or `self.__class__().attr`.
+    /// Returns `(root_type, ".a.b")` when `object` is an attribute/subscript/method-call chain
+    /// rooted at a synthetic receiver such as `cast(T, expr).attr.sub`, `self.__class__().attr`,
+    /// `list[Foo]()[0]`, or `Box[Foo]().get()`.
     fn synthetic_chain_receiver_type(&self, object: AstNode<'_>) -> Option<(String, String)> {
         let ks = kinds();
         let fs = fields();
         let mut cur = unwrap_parens(object);
-        let mut segments = Vec::new();
-        while cur.kind_id() == ks.attribute {
-            let (Some(inner_obj), Some(inner_attr)) = two_fields(cur, fs.object, fs.attribute)
-            else {
+        let mut segments: Vec<String> = Vec::new();
+        loop {
+            let cur_kind = cur.kind_id();
+            let (step, next) = if cur_kind == ks.attribute {
+                let (Some(inner_obj), Some(inner_attr)) = two_fields(cur, fs.object, fs.attribute)
+                else {
+                    return None;
+                };
+                (
+                    format!(".{}", self.text(inner_attr)),
+                    unwrap_parens(inner_obj),
+                )
+            } else if cur_kind == ks.subscript {
+                let val = cur.child_by_field_id(fs.value)?;
+                let mut is_slice = false;
+                let mut key_node = None;
+                for_each_named_child(cur, |child| {
+                    if !child.same_range(val) {
+                        if child.kind_id() == ks.slice {
+                            is_slice = true;
+                        } else if key_node.is_none() {
+                            key_node = Some(child);
+                        } else {
+                            // Extra subscript child.
+                        }
+                    }
+                });
+                if is_slice {
+                    return None;
+                }
+                let index_tok = key_node
+                    .filter(|key| key.kind_id() == ks.integer)
+                    .map_or_else(|| "[0]".to_owned(), |key| format!("[{}]", self.text(key)));
+                (index_tok, unwrap_parens(val))
+            } else if cur_kind == ks.call {
+                let func = cur.child_by_field_id(fs.function).map(unwrap_parens)?;
+                if func.kind_id() != ks.attribute {
+                    return None;
+                }
+                let (Some(inner_obj), Some(inner_attr)) = two_fields(func, fs.object, fs.attribute)
+                else {
+                    return None;
+                };
+                (
+                    format!(".{}()", self.text(inner_attr)),
+                    unwrap_parens(inner_obj),
+                )
+            } else {
                 return None;
             };
-            segments.push(self.text(inner_attr));
-            let next = unwrap_parens(inner_obj);
+            segments.push(step);
             if let Some(ty) = self.synthetic_receiver_type(next) {
                 segments.reverse();
-                let mut suffix = String::new();
-                for seg in segments {
-                    suffix.push('.');
-                    suffix.push_str(seg);
-                }
-                return Some((ty, suffix));
+                return Some((ty, segments.concat()));
             }
             cur = next;
         }
-        None
     }
 
     /// Returns the enclosing class field type for a bare identifier receiver inside a method
@@ -5253,16 +9228,17 @@ impl Lowerer<'_> {
     fn super_qualifier(
         &mut self,
         object: AstNode<'_>,
-        callable_idx: usize,
+        site: (usize, &str),
         span: Span,
         args_span: Option<Span>,
     ) -> Option<String> {
         let fs = fields();
+        let (callable_idx, _) = site;
         let has_super = self.scope().is_some_and(|scope| scope.has_super);
         let args = object.child_by_field_id(fs.arguments);
         let first_arg = args.and_then(|list| list.named_child(0));
         let Some(cls_arg) = first_arg else {
-            return has_super.then(|| "super()".to_owned());
+            return Some(self.zero_arg_super(has_super, site, span, args_span));
         };
         let cls_text = self.text(cls_arg).to_owned();
         let cls_last = last_segment(&cls_text);
@@ -5273,10 +9249,10 @@ impl Lowerer<'_> {
             .find_map(|scope| scope.class_ctx.as_ref())
             .cloned()
         else {
-            return has_super.then(|| "super()".to_owned());
+            return Some(self.zero_arg_super(has_super, site, span, args_span));
         };
         if cls_text == ctx.name || cls_last == last_segment(&ctx.name) {
-            return has_super.then(|| "super()".to_owned());
+            return Some(self.zero_arg_super(has_super, site, span, args_span));
         }
         if let Some(pos) = ctx
             .super_bases
@@ -5285,7 +9261,8 @@ impl Lowerer<'_> {
         {
             let remaining = ctx.super_bases.get(pos.saturating_add(1)..)?;
             let target_type = match remaining.len() {
-                0 => return None,
+                // Past the last workspace base: the builtin the class extends, or `object`.
+                0 => super_floor(ctx.builtin_base.as_deref(), site.1),
                 1 => remaining.first()?.clone(),
                 _ => {
                     let synth_name = format!("{}.__super_after_{pos}__", ctx.name);
@@ -5322,6 +9299,47 @@ impl Lowerer<'_> {
             return Some(slot);
         }
         has_super.then(|| "super()".to_owned())
+    }
+
+    /// The receiver of `super().m()` in the current class: `super()` (bound to the next
+    /// base in [`Self::bind_signature`]) when the class lists bases. A class that lists
+    /// none (a cooperative mixin) reaches the class after it in the MRO of whatever class
+    /// mixes it in: one of the bases this file's subclasses list after it, or a class the
+    /// file cannot see (`object` standing for it), so each is only possibly the target.
+    fn zero_arg_super(
+        &mut self,
+        has_super: bool,
+        (callable_idx, method): (usize, &str),
+        span: Span,
+        args_span: Option<Span>,
+    ) -> String {
+        let slot = "super()".to_owned();
+        if has_super {
+            return slot;
+        }
+        let Some((class, builtin_base)) = self
+            .scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.class_ctx.as_ref())
+            .map(|ctx| (ctx.name.clone(), ctx.builtin_base.clone()))
+        else {
+            return slot;
+        };
+        let mut next = self.mixin_next_bases(last_segment(&class));
+        next.push(super_floor(builtin_base.as_deref(), method));
+        let mut binding = Binding::new(
+            slot.clone(),
+            BindingSource::ExplicitType {
+                type_name: next.join(" | "),
+            },
+            Some(callable_idx),
+            span,
+            span,
+        );
+        binding.exclusive_with.extend(args_span);
+        self.hir.bindings.push(binding);
+        slot
     }
 
     /// Emits a call through an instance attribute bound to one or more known callables
@@ -5439,69 +9457,179 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Emits callback references for function-valued identifier arguments (`Depends(dep)`).
-    fn callback_args(&mut self, args: AstNode<'_>) {
+    /// Emits callback/class-value references for arguments (`Depends(dep)`, `register(cls=Foo)`).
+    fn callback_args(&mut self, args: AstNode<'_>, skip_first: bool) {
+        if self.in_type_use > 0 {
+            return;
+        }
         let ks = kinds();
         let fs = fields();
+        let mut first = true;
         for_each_named_child(args, |arg| {
             let kind_id = arg.kind_id();
-            let value = if kind_id == ks.identifier {
-                Some(arg)
-            } else if kind_id == ks.attribute {
-                self.bound_method_reference(arg);
-                None
-            } else if kind_id == ks.keyword_argument {
-                let (name_opt, kwarg) = two_fields(arg, fs.name, fs.value);
-                let is_callback_key = name_opt
-                    .is_some_and(|name_node| CALLBACK_KWARGS.contains(&self.text(name_node)));
-                kwarg.and_then(|val| {
-                    let val_kind = val.kind_id();
-                    if val_kind == ks.attribute {
-                        // `send(self, _async_wrapper=self.ensure_sync)`.
-                        self.bound_method_reference(val);
-                        None
-                    } else if val_kind == ks.identifier && is_callback_key {
-                        Some(val)
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
-            let Some(ident) = value else {
+            if kind_id == ks.comment {
                 return;
+            }
+            if first {
+                first = false;
+                if skip_first {
+                    return;
+                }
+            }
+            let value = if kind_id == ks.keyword_argument {
+                two_fields(arg, fs.name, fs.value).1
+            } else {
+                Some(arg)
             };
-            let name = self.text(ident).to_owned();
-            let target = self.nested_def(&name).or_else(|| {
-                // A function of this file passed as a value (`app.teardown_appcontext(close_db)`).
-                (!self.shadows_module_def(&name, ident.start_byte_u32())
-                    && self.module_defs.contains(&name)
-                    && !self.module_classes.contains(&name)
-                    && !is_camel_case(&name))
-                .then_some(name)
-            });
-            if let Some(callee) = target {
-                self.emit_reference(callee, ident.span());
+            if let Some(val) = value {
+                self.emit_value_ref(val);
             }
         });
     }
 
+    /// Emits a `function_ref` when `expr` (not inside a type-use position) names a visible
+    /// function, class, bound method, or module/class attribute.
+    fn emit_value_ref(&mut self, expr: AstNode<'_>) {
+        if self.in_type_use > 0 {
+            return;
+        }
+        let Some(callable_idx) = self.call_owner() else {
+            return;
+        };
+        self.emit_value_ref_for(expr, callable_idx, false);
+    }
+
+    /// Worker for [`Self::emit_value_ref`] and [`Self::scan_dependency_calls`] emitting from
+    /// `callable_idx`.
+    fn emit_value_ref_for(
+        &mut self,
+        expr: AstNode<'_>,
+        callable_idx: usize,
+        include_imported_fn: bool,
+    ) {
+        let ks = kinds();
+        let fs = fields();
+        let val = unwrap_parens(expr);
+        let kind_id = val.kind_id();
+        if kind_id == ks.identifier {
+            let name = self.text(val);
+            let nested = if self
+                .scopes
+                .last()
+                .is_some_and(|scope| val.start_byte_u32() < scope.body_start)
+            {
+                let outer_end = self.scopes.len().saturating_sub(1);
+                self.scopes
+                    .get(..outer_end)
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .find_map(|scope| scope.nested.get(name).cloned())
+            } else {
+                self.nested_def(name)
+            };
+            let target = nested.or_else(|| {
+                if self.shadows_module_def(name, val.start_byte_u32()) {
+                    return None;
+                }
+                let known_module_def = self.module_defs.contains(name);
+                let known_imported_class = self.imported_classes.contains(name);
+                let known_imported_fn = (include_imported_fn || !self.used_as_module(name))
+                    && self.imported_names.contains(name)
+                    && !self.used_as_module(name)
+                    && !is_all_caps_constant(name);
+                let skip_builtin =
+                    !known_module_def && (TYPING_NAMES.contains(&name) || is_builtin_name(name));
+                (!skip_builtin && (known_module_def || known_imported_class || known_imported_fn))
+                    .then(|| name.to_owned())
+            });
+            if let Some(callee) = target {
+                self.hir.calls.push(
+                    CallSite::new(callee, None, Vec::new(), Some(callable_idx), val.span())
+                        .with_function_reference(true),
+                );
+            }
+        } else if kind_id == ks.attribute {
+            if self.bound_method_reference(val) {
+                return;
+            }
+            if let (Some(raw_obj), Some(attr)) = two_fields(val, fs.object, fs.attribute) {
+                let obj = unwrap_parens(raw_obj);
+                let attr_name = self.text(attr).to_owned();
+                if is_all_caps_constant(&attr_name) {
+                    return;
+                }
+                let is_class_attr = obj.kind_id() == ks.identifier && {
+                    let obj_name = self.text(obj);
+                    !self.shadows_module_def(obj_name, obj.start_byte_u32())
+                        && (self.module_classes.contains(obj_name)
+                            || self.imported_classes.contains(obj_name))
+                };
+                if is_class_attr || self.is_module_ref_base(obj) {
+                    self.register_module_chain_imports(val);
+                    let qualifier = self.receiver_text(obj);
+                    self.hir.calls.push(
+                        CallSite::new(
+                            attr_name,
+                            Some(qualifier),
+                            Vec::new(),
+                            Some(callable_idx),
+                            val.span(),
+                        )
+                        .with_function_reference(true),
+                    );
+                }
+            }
+        } else {
+            // Other expression kinds are not bare value references.
+        }
+    }
+
+    /// Returns `true` when `obj` is a dotted module path rooted at an imported module.
+    fn is_module_ref_base(&self, obj: AstNode<'_>) -> bool {
+        let Some(parts) = self.dotted_ident_parts(obj) else {
+            return false;
+        };
+        let Some(&first) = parts.first() else {
+            return false;
+        };
+        if self.local(first).is_some()
+            || self
+                .scope()
+                .is_some_and(|scope| scope.param_types.contains_key(first))
+        {
+            return false;
+        }
+        self.imported_module_paths.contains_key(first)
+            || self
+                .scope()
+                .is_some_and(|scope| scope.local_module_aliases.contains_key(first))
+            || self.hir.imports.iter().any(|imp| {
+                !imp.is_glob
+                    && imp.symbol.is_none()
+                    && imp
+                        .alias
+                        .as_deref()
+                        .unwrap_or_else(|| imp.path.split('.').next().unwrap_or(&imp.path))
+                        == first
+            })
+    }
+
     /// Emits a method reference for a bound-method argument (`register(self.on_event)`) naming a
     /// method of the enclosing class.
-    fn bound_method_reference(&mut self, arg: AstNode<'_>) {
+    fn bound_method_reference(&mut self, arg: AstNode<'_>) -> bool {
         let ks = kinds();
         let fs = fields();
         let (Some(object), Some(attr_node)) = two_fields(arg, fs.object, fs.attribute) else {
-            return;
+            return false;
         };
         let Some(scope) = self.scope() else {
-            return;
+            return false;
         };
         let callable_idx = scope.callable;
         if object.kind_id() != ks.identifier || scope.receiver.as_deref() != Some(self.text(object))
         {
-            return;
+            return false;
         }
         let attr = self.text(attr_node);
         let is_method = self
@@ -5521,21 +9649,38 @@ impl Lowerer<'_> {
                 )
                 .with_function_reference(true),
             );
+            true
+        } else {
+            false
         }
     }
 
-    /// Emits a bare reference to a known function (a callback edge).
-    fn emit_reference(&mut self, callee: String, span: Span) {
-        let Some(callable_idx) = self.scope().map(|scope| scope.callable) else {
-            return;
-        };
-        self.hir.calls.push(CallSite::new(
-            callee,
-            None,
-            Vec::new(),
-            Some(callable_idx),
-            span,
-        ));
+    /// Returns the class name when `expr` names a constructible class (`Foo` or `mod.Foo`).
+    fn constructed_class_name(&self, expr: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let target = unwrap_parens(expr);
+        if target.kind_id() == ks.identifier {
+            let text = self.text(target);
+            if self.shadows_module_def(text, target.start_byte_u32()) {
+                return None;
+            }
+            if let Some(qualified) = self.nested_def(text)
+                && self.hir.types.iter().any(|decl| decl.name == qualified)
+            {
+                return Some(qualified);
+            }
+            let is_known = self.module_classes.contains(text)
+                || self.imported_classes.contains(text)
+                || is_camel_case(text)
+                || is_acronym_class(text);
+            (is_known && self.constructible(text)).then(|| text.to_owned())
+        } else if target.kind_id() == ks.attribute {
+            let text = self.receiver_text(target);
+            let last = last_segment(&text);
+            (is_camel_case(last) || is_acronym_class(last)).then_some(text)
+        } else {
+            None
+        }
     }
 
     /// Lowers an assignment inside a function body given its pre-extracted fields.
@@ -5564,75 +9709,9 @@ impl Lowerer<'_> {
         let left_kind = left.kind_id();
         if left_kind == ks.identifier {
             let name = self.text(left).to_owned();
-            if name == "_" {
-                return;
+            if name != "_" {
+                self.local_assignment(name, annotation, right, node.span());
             }
-            if let Some(rhs) = right {
-                self.register_module_chain_imports(rhs);
-            }
-            if annotation.is_none()
-                && let Some(rhs) = right
-                && self.try_bind_local_module_chain(&name, rhs)
-            {
-                return;
-            }
-            if let Some(scope) = self.scopes.last_mut() {
-                drop(scope.local_module_aliases.remove(&name));
-                drop(scope.local_symbol_aliases.remove(&name));
-            }
-            if annotation.is_none()
-                && let Some(rhs) = right
-                && let Some(class_name) = self.aliased_class_object(rhs)
-            {
-                self.bind_class_object_local(name, class_name, node.span());
-                return;
-            }
-            let alternatives = right
-                .filter(|_| annotation.is_none())
-                .map_or_else(Vec::new, |value| self.function_alternatives(value));
-            if !alternatives.is_empty() {
-                if let Some(scope) = self.scopes.last_mut()
-                    && scope.class_objects.remove(&name)
-                {
-                    drop(scope.param_types.remove(&name));
-                }
-                let node_span = node.span();
-                for source in alternatives {
-                    self.bind_local(&name, Some(source), node_span);
-                }
-                return;
-            }
-            let has_annotation = annotation.is_some();
-            let source = annotation.map_or_else(
-                || self.classify_opt(right),
-                |text| {
-                    let expanded = self.param_type(&text);
-                    (!is_dynamic_annotation(&expanded)).then_some(BindingSource::ExplicitType {
-                        type_name: expanded,
-                    })
-                },
-            );
-            if !has_annotation && self.preserves_typed_self_subscript(&name, source.as_ref(), right)
-            {
-                return;
-            }
-            let final_source = self.wrap_self_subscript_alias(&name, has_annotation, source);
-            if let Some(scope) = self.scopes.last_mut()
-                && scope.class_objects.remove(&name)
-            {
-                drop(scope.param_types.remove(&name));
-            }
-            if let (Some(BindingSource::ExplicitType { type_name }), Some(scope)) =
-                (final_source.as_ref(), self.scopes.last_mut())
-            {
-                // `conv = Converter(...)` then `self._converter = conv` types the field.
-                drop(scope.param_types.insert(name.clone(), type_name.clone()));
-            }
-            let node_span = node.span();
-            if !has_annotation && let Some(rhs) = right {
-                self.record_unannotated_rhs_meta(&name, rhs, final_source.is_none(), node_span);
-            }
-            self.bind_local(&name, final_source, node_span);
         } else if left_kind == ks.attribute {
             self.attribute_assignment(left, annotation, right);
         } else if left_kind == ks.pattern_list
@@ -5642,6 +9721,124 @@ impl Lowerer<'_> {
             self.bind_pattern(left, right, node.span());
         } else {
             // Other assignment target (e.g. subscript).
+        }
+    }
+
+    /// Lowers a simple identifier local assignment `name [: T] = right` inside a function body.
+    fn local_assignment(
+        &mut self,
+        name: String,
+        annotation: Option<String>,
+        right: Option<AstNode<'_>>,
+        node_span: Span,
+    ) {
+        if let Some(rhs) = right {
+            self.register_module_chain_imports(rhs);
+        }
+        if annotation.is_none()
+            && let Some(rhs) = right
+            && self.try_bind_local_module_chain(&name, rhs)
+        {
+            return;
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            drop(scope.local_module_aliases.remove(&name));
+            drop(scope.local_symbol_aliases.remove(&name));
+        }
+        self.record_function_table(&name, right, node_span);
+        if annotation.is_none()
+            && let Some(rhs) = right
+            && let Some(class_name) = self.aliased_class_object(rhs)
+        {
+            self.bind_class_object_local(name, class_name, node_span);
+            return;
+        }
+        let alternatives = right
+            .filter(|_| annotation.is_none())
+            .map_or_else(Vec::new, |value| self.function_alternatives(value));
+        if !alternatives.is_empty() {
+            if let Some(scope) = self.scopes.last_mut()
+                && scope.class_objects.remove(&name)
+            {
+                drop(scope.param_types.remove(&name));
+            }
+            for source in alternatives {
+                self.bind_local(&name, Some(source), node_span);
+            }
+            return;
+        }
+        let imported_table = right
+            .filter(|_| annotation.is_none())
+            .and_then(|rhs| self.imported_table_read(rhs));
+        let has_annotation = annotation.is_some();
+        let source = annotation.map_or_else(
+            || self.classify_opt(right),
+            |text| {
+                let expanded = self.param_type(&text);
+                (!is_dynamic_annotation(&expanded)).then_some(BindingSource::ExplicitType {
+                    type_name: expanded,
+                })
+            },
+        );
+        if !has_annotation && self.preserves_typed_self_subscript(&name, source.as_ref(), right) {
+            return;
+        }
+        let final_source = self.wrap_self_subscript_alias(&name, has_annotation, source);
+        if let Some(scope) = self.scopes.last_mut()
+            && scope.class_objects.remove(&name)
+        {
+            drop(scope.param_types.remove(&name));
+        }
+        if let (Some(BindingSource::ExplicitType { type_name }), Some(scope)) =
+            (final_source.as_ref(), self.scopes.last_mut())
+        {
+            // `conv = Converter(...)` then `self._converter = conv` types the field.
+            drop(scope.param_types.insert(name.clone(), type_name.clone()));
+        }
+        if !has_annotation && let Some(rhs) = right {
+            self.record_unannotated_rhs_meta(&name, rhs, final_source.is_none(), node_span);
+        }
+        if let Some((table_expr, default_extra)) = imported_table {
+            self.emit_local_imported_table_read(&name, &table_expr, default_extra, node_span);
+            self.bind_local(&name, final_source, node_span);
+            self.mark_local(&name, true);
+        } else {
+            self.bind_local(&name, final_source, node_span);
+        }
+    }
+
+    /// Emits `#fn_table_read:` and optional fallback callable bindings for a local variable.
+    fn emit_local_imported_table_read(
+        &mut self,
+        name: &str,
+        table_expr: &str,
+        default_extra: Option<BindingSource>,
+        node_span: Span,
+    ) {
+        if let Some((scope_callable, scope_span)) =
+            self.scope().map(|scope| (scope.callable, scope.span))
+        {
+            self.hir.bindings.push(Binding::new(
+                name.to_owned(),
+                BindingSource::FieldAccess {
+                    expr: format!("{FN_TABLE_READ_PREFIX}{table_expr}"),
+                },
+                Some(scope_callable),
+                scope_span,
+                node_span,
+            ));
+            if let Some(extra) = default_extra {
+                self.hir.bindings.push(
+                    Binding::new(
+                        name.to_owned(),
+                        extra,
+                        Some(scope_callable),
+                        scope_span,
+                        node_span,
+                    )
+                    .with_possible(Some(PossibleReason::ReassignableBinding)),
+                );
+            }
         }
     }
 
@@ -5685,17 +9882,18 @@ impl Lowerer<'_> {
         }
         let chain_binding = self.dotted_ident_parts(rhs).and_then(|parts| {
             let (path, sym, consumed) = self.module_chain_spec(&parts)?;
+            let written = parts.get(..consumed)?.join(".");
             if consumed == parts.len() {
-                Some((path, sym, None))
+                Some((path, sym, None, written))
             } else if consumed.saturating_add(1) == parts.len() {
                 let tail = (*parts.get(consumed)?).to_owned();
-                Some((path, sym, Some(tail)))
+                Some((path, sym, Some(tail), written))
             } else {
                 None
             }
         });
-        if let Some((path, sym, tail_sym)) = chain_binding {
-            let alias = self.ensure_synthetic_module_import(path, sym, rhs.span());
+        if let Some((path, sym, tail_sym, written)) = chain_binding {
+            let alias = self.ensure_synthetic_module_import(path, sym, &written, rhs.span());
             if let Some(tail) = tail_sym {
                 if let Some(scope) = self.scopes.last_mut() {
                     drop(scope.local_module_aliases.remove(name));
@@ -5902,6 +10100,12 @@ impl Lowerer<'_> {
         }
         let call = right.and_then(unwrap_call_expr);
         let Some(call_node) = call.filter(|node| self.element_of_call(*node).is_none()) else {
+            if call.is_none()
+                && let Some(rhs_node) = right.map(unwrap_parens)
+                && self.bind_indexed_sequence_pattern(pattern, rhs_node, span)
+            {
+                return;
+            }
             self.mark_pattern(pattern);
             return;
         };
@@ -5959,6 +10163,51 @@ impl Lowerer<'_> {
             }
             idx = idx.saturating_add(1);
         });
+    }
+
+    /// Binds `a, b = rhs` to `rhs[0]`, `rhs[1]` when `rhs` is a variable, attribute, or
+    /// subscript expression.
+    fn bind_indexed_sequence_pattern(
+        &mut self,
+        pattern: AstNode<'_>,
+        rhs_node: AstNode<'_>,
+        span: Span,
+    ) -> bool {
+        let ks = kinds();
+        let kind_id = rhs_node.kind_id();
+        if kind_id != ks.identifier && kind_id != ks.attribute && kind_id != ks.subscript {
+            return false;
+        }
+        let rhs_text = self.receiver_text(rhs_node);
+        let children = collect_named_children(pattern);
+        let splat_pos = children
+            .iter()
+            .position(|child| child.kind_id() == ks.list_splat_pattern);
+        for (idx, child) in children.into_iter().enumerate() {
+            if child.kind_id() == ks.identifier && splat_pos.is_none_or(|sp| idx < sp) {
+                let name = self.text(child).to_owned();
+                if name != "_" {
+                    let has_explicit = self.scope().is_some_and(|scope| {
+                        scope
+                            .param_types
+                            .get(&name)
+                            .is_some_and(|ty| !is_dynamic_annotation(ty))
+                    });
+                    if !has_explicit {
+                        self.bind_local(
+                            &name,
+                            Some(BindingSource::Alias {
+                                target: format!("{rhs_text}[{idx}]"),
+                            }),
+                            span,
+                        );
+                    }
+                }
+            } else {
+                self.mark_pattern(child);
+            }
+        }
+        true
     }
 
     /// Returns the receiver expression `<map>` for a `<map>.popitem(...)` call.
@@ -6147,8 +10396,104 @@ impl Lowerer<'_> {
             drop(self.value_attrs.insert(key, next));
         }
         if let Some(text) = type_text {
-            self.add_field(type_idx, &attr, &text, left_span);
+            if annotation_absent {
+                self.add_or_widen_field(type_idx, &attr, &text, left_span);
+            } else {
+                self.declare_field(type_idx, &attr, &text, left_span);
+            }
         }
+    }
+
+    /// Declares the field `name: annotation`. An annotation wins over whatever unannotated
+    /// assignments inferred for the attribute before it.
+    fn declare_field(&mut self, type_idx: usize, name: &str, annotation: &str, span: Span) {
+        if self.inferred_fields.remove(&(type_idx, name.to_owned()))
+            && let Some(decl) = self.hir.types.get_mut(type_idx)
+        {
+            let nested = format!("{name}[");
+            decl.fields.retain(|field| {
+                field
+                    .name
+                    .as_deref()
+                    .is_none_or(|known| known != name && !known.starts_with(&nested))
+            });
+        }
+        self.add_field(type_idx, name, annotation, span);
+    }
+
+    /// The type unannotated assignments gave the attribute `name` in the nearest base class
+    /// of this file that has one (`class Base: repo = NullRepo()`).
+    fn inherited_inferred_field(&self, type_idx: usize, name: &str, depth: u8) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let class = &self.hir.types.get(type_idx)?.name;
+        let (_, bases) = self
+            .class_base_lists
+            .iter()
+            .find(|(declared, _)| declared == class)?;
+        bases.iter().find_map(|base| {
+            let base_idx = self
+                .hir
+                .types
+                .iter()
+                .position(|decl| decl.name == type_head(base))?;
+            if self.inferred_fields.contains(&(base_idx, name.to_owned())) {
+                return self
+                    .hir
+                    .types
+                    .get(base_idx)?
+                    .fields
+                    .iter()
+                    .find(|field| field.name.as_deref() == Some(name))
+                    .map(|field| field.type_name.clone());
+            }
+            self.inherited_inferred_field(base_idx, name, depth.saturating_add(1))
+        })
+    }
+
+    /// Records an unannotated `self.attr = value` of type `text`: the field's type when it
+    /// has none yet; otherwise, when only such assignments typed it, a union with what they
+    /// gave (`if remote: self.store = S3Store() else: self.store = LocalStore()` types
+    /// `store` as `S3Store | LocalStore`), since the attribute may hold any of them. A field an
+    /// annotation declares keeps its declared type.
+    fn add_or_widen_field(&mut self, type_idx: usize, name: &str, text: &str, span: Span) {
+        let key = (type_idx, name.to_owned());
+        let Some(decl) = self.hir.types.get_mut(type_idx) else {
+            return;
+        };
+        let Some(existing) = decl
+            .fields
+            .iter_mut()
+            .find(|field| field.name.as_deref() == Some(name))
+        else {
+            // What a base class of this file gave the attribute is held until this
+            // assignment runs, so it stays an alternative.
+            let inherited = self.inherited_inferred_field(type_idx, name, 0);
+            let added = clean_annotation(text).unwrap_or_else(|| text.trim().to_owned());
+            let widened = match inherited {
+                Some(base) if !base.split('|').any(|member| member.trim() == added) => {
+                    format!("{base} | {added}")
+                }
+                Some(_) | None => text.to_owned(),
+            };
+            self.add_field(type_idx, name, &widened, span);
+            let _: bool = self.inferred_fields.insert(key);
+            return;
+        };
+        if !self.inferred_fields.contains(&key) {
+            return;
+        }
+        let added = clean_annotation(text).unwrap_or_else(|| text.trim().to_owned());
+        if added.is_empty()
+            || existing
+                .type_name
+                .split('|')
+                .any(|member| member.trim() == added)
+        {
+            return;
+        }
+        existing.type_name = format!("{} | {added}", existing.type_name);
     }
 
     /// Returns `true` if `rhs` is a method call whose receiver chain reads `.<attr>`
@@ -6158,6 +10503,15 @@ impl Lowerer<'_> {
         let fs = fields();
         if rhs.kind_id() != ks.call {
             return false;
+        }
+        // `self.field = copy.deepcopy(self.field)` keeps what the field holds.
+        if let Some(copied) = self.copy_of_arg(rhs).map(unwrap_parens)
+            && copied.kind_id() == ks.attribute
+            && copied
+                .child_by_field_id(fs.attribute)
+                .is_some_and(|name| self.text(name) == attr)
+        {
+            return true;
         }
         let Some(func) = rhs.child_by_field_id(fs.function) else {
             return false;
@@ -6272,6 +10626,7 @@ impl Lowerer<'_> {
         if kind_id == ks.call {
             self.local_class_object_call_type(rhs)
                 .or_else(|| self.class_object_call_type(rhs))
+                .or_else(|| self.factory_container_type(rhs))
                 .or_else(|| self.constructor_type(rhs))
                 .or_else(|| self.cast_type(rhs))
                 .or_else(|| self.class_receiver_call_type(rhs))
@@ -6393,6 +10748,15 @@ impl Lowerer<'_> {
     /// Returns the class name when `rhs` is an unshadowed identifier naming a class declared
     /// in or imported into this file (`_Align = Align`, `_Text = Text`).
     fn aliased_class_object(&self, rhs: AstNode<'_>) -> Option<String> {
+        if rhs.kind_id() == kinds().subscript {
+            // `IntBox = Box[int]`: the parametrized class is still the class (a local
+            // class object is constructed by its bare name).
+            return self.parametrized_class(rhs).filter(|class| {
+                !crate::is_builtin_type_name(class)
+                    && builtin_container(last_segment(class)).is_none()
+                    && self.constructible(class)
+            });
+        }
         if rhs.kind_id() != kinds().identifier {
             return None;
         }
@@ -6492,7 +10856,6 @@ impl Lowerer<'_> {
             }
             if scope.class_objects.contains(name)
                 && let Some(ty) = scope.param_types.get(name)
-                && !self.typed_by_type_var(name)
             {
                 return Some(ty.clone());
             }
@@ -6564,26 +10927,10 @@ impl Lowerer<'_> {
             .find_map(|outer| outer.class_ctx.as_deref())
     }
 
-    /// Whether `name` is a parameter annotated with a `TypeVar` (`cls: type[T]` holds any
-    /// class the bound admits), in the innermost enclosing callable that declares it.
-    fn typed_by_type_var(&self, name: &str) -> bool {
-        self.scopes
-            .iter()
-            .rev()
-            .filter_map(|scope| self.hir.callables.get(scope.callable))
-            .find_map(|callable| {
-                callable
-                    .params
-                    .iter()
-                    .find(|param| param.name.as_deref() == Some(name))
-            })
-            .is_some_and(|param| self.type_vars.contains_key(&param.type_name))
-    }
-
     /// Emits the constructor call `class(...)` (`mod.Class(...)` for a dotted module path,
     /// keeping nested class names like `Outer.Inner` bare).
     fn emit_constructor(&mut self, class: &str, span: Span, arg_count: Option<u32>) {
-        let Some(callable_idx) = self.scope().map(|scope| scope.callable) else {
+        let Some(callable_idx) = self.call_owner() else {
             return;
         };
         let is_nested = self.nested_class_names.contains(class)
@@ -6701,12 +11048,14 @@ impl Lowerer<'_> {
                         && callable.owner_type.as_deref() == deferred.owner.as_deref()
                 })
                 .and_then(|callable| callable.return_types.first())
-                .filter(|ret| {
-                    !is_dynamic_annotation(ret)
-                        && !ret.starts_with("func(")
-                        && !is_self_annotation(ret)
+                .filter(|ret| !is_dynamic_annotation(ret) && !ret.starts_with("func("))
+                .and_then(|ret| {
+                    if is_self_annotation(ret) {
+                        deferred.owner.clone()
+                    } else {
+                        Some(ret.clone())
+                    }
                 })
-                .cloned()
             else {
                 continue;
             };
@@ -6720,6 +11069,84 @@ impl Lowerer<'_> {
                 deferred.span,
             );
         }
+    }
+
+    /// The dotted name `written` names once the file's imports are read through (`dd` ->
+    /// `collections.defaultdict` under `from collections import defaultdict as dd`, `c.deque`
+    /// -> `collections.deque` under `import collections as c`). `None` when its first segment
+    /// is not an imported name, or a definition or local of that name hides the import.
+    fn imported_name(&self, written: &str) -> Option<String> {
+        let (root, rest) = written
+            .split_once('.')
+            .map_or((written, None), |(head, tail)| (head, Some(tail)));
+        if self.module_defs.contains(root)
+            || self.scopes.iter().any(|scope| {
+                scope.locals.contains_key(root)
+                    || scope.param_types.contains_key(root)
+                    || scope.nested.contains_key(root)
+            })
+        {
+            return None;
+        }
+        let import = self.hir.imports.iter().rev().find(|import| {
+            !import.is_glob
+                && import
+                    .alias
+                    .as_deref()
+                    .or(import.symbol.as_deref())
+                    .unwrap_or(&import.path)
+                    == root
+        })?;
+        let mut name = import.path.clone();
+        for part in import.symbol.as_deref().into_iter().chain(rest) {
+            name.push('.');
+            name.push_str(part);
+        }
+        Some(name)
+    }
+
+    /// The type of the container a factory call builds: a `collections.defaultdict(F)` holds
+    /// what `F()` makes, so it is a `dict[Any, F]` when `F` names a class (a builtin, one this
+    /// file declares, a `CamelCase` name, or a `lambda` constructing one), and a `dict` of
+    /// unknown values otherwise. `None` for any other call.
+    fn factory_container_type(&self, call: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        let func = call.child_by_field_id(fs.function)?;
+        if func.kind_id() != ks.identifier && func.kind_id() != ks.attribute {
+            return None;
+        }
+        if self.imported_name(self.text(func))? != "collections.defaultdict" {
+            return None;
+        }
+        let factory = call
+            .child_by_field_id(fs.arguments)
+            .and_then(|args| args.named_child(0))
+            .map(unwrap_parens);
+        let made = factory.and_then(|arg| {
+            let kind_id = arg.kind_id();
+            if kind_id == ks.lambda {
+                let body = unwrap_parens(arg.child_by_field_id(fs.body)?);
+                return (body.kind_id() == ks.call)
+                    .then(|| {
+                        self.factory_container_type(body)
+                            .or_else(|| self.constructor_type(body))
+                    })
+                    .flatten();
+            }
+            if kind_id != ks.identifier && kind_id != ks.attribute {
+                return None;
+            }
+            let text = self.text(arg);
+            let last = last_segment(text);
+            let builtin = crate::is_builtin_type_name(text) && self.imported_name(text).is_none();
+            (builtin
+                || self.module_classes.contains(text)
+                || is_camel_case(last)
+                || is_acronym_class(last))
+            .then(|| text.to_owned())
+        });
+        Some(format!("dict[Any, {}]", made.as_deref().unwrap_or("Any")))
     }
 
     /// Returns the class name of a `CamelCase(...)` constructor call.
@@ -6736,7 +11163,7 @@ impl Lowerer<'_> {
             return None;
         }
         if func_kind == ks.identifier && self.nested_def(text).is_some() {
-            return None;
+            return self.local_class_call_type(call);
         }
         // An import alias stays as written: the core resolves `HTTPBaseModel` through
         // `import HTTPBase as HTTPBaseModel`, while the bare symbol could name a different
@@ -6752,6 +11179,11 @@ impl Lowerer<'_> {
         let ks = kinds();
         let fs = fields();
         let kind_id = expr.kind_id();
+        if let Some(entries) = self.table_entries_for_expr(expr)
+            && (kind_id == ks.call || kind_id == ks.subscript)
+        {
+            return entries;
+        }
         if kind_id == ks.parenthesized_expression {
             expr.named_child(0)
                 .map_or_else(Vec::new, |inner| self.function_alternatives(inner))
@@ -6845,6 +11277,29 @@ impl Lowerer<'_> {
         }
         if let Some(source @ BindingSource::FunctionValue { target: _ }) = self.classify_rhs(expr) {
             return Some(source);
+        }
+        if expr.kind_id() == ks.attribute
+            && let Some((obj_opt, attr_opt)) = Some(two_fields(expr, fs.object, fs.attribute))
+            && let (Some(obj), Some(attr)) = (obj_opt, attr_opt)
+        {
+            let text = self.receiver_text(expr);
+            let root = self
+                .text(unwrap_parens(obj))
+                .split('.')
+                .next()
+                .unwrap_or("");
+            let attr_name = self.text(attr);
+            if self.local(root).is_none()
+                && !self.module_defs.contains(root)
+                && !is_camel_case(attr_name)
+                && !is_acronym_class(attr_name)
+                && !is_all_caps_constant(attr_name)
+                && self
+                    .imported_name(&text)
+                    .is_some_and(|qual| !is_stdlib_module(qual.split('.').next().unwrap_or("")))
+            {
+                return Some(BindingSource::FunctionValue { target: text });
+            }
         }
         let scope = self.scope()?;
         let kind_id = expr.kind_id();
@@ -7181,18 +11636,32 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Returns a deduplicated dotless synthetic import alias (`__mod_0`) for `(path, symbol)`.
+    /// Returns a deduplicated dotless synthetic import alias for `(path, symbol)`: the chain
+    /// as `written` in the source with `__` for each `.` (`pkg__sub` for `pkg.sub`), which the
+    /// core spells back as the source text when it reports a call through it.
     fn ensure_synthetic_module_import(
         &mut self,
         path: String,
         symbol: Option<String>,
+        written: &str,
         span: Span,
     ) -> String {
         let key = (path.clone(), symbol.clone());
         if let Some(existing) = self.synthetic_module_imports.get(&key) {
             return existing.clone();
         }
-        let alias = format!("__mod_{}", self.synthetic_module_imports.len());
+        let spelled = written.replace('.', "__");
+        let taken = |alias: &str| {
+            self.synthetic_module_imports
+                .values()
+                .any(|used| used == alias)
+        };
+        // A one-name chain is spelled like the name itself, which the file may bind.
+        let alias = if taken(&spelled) || !written.contains('.') {
+            format!("{spelled}__{}", self.synthetic_module_imports.len())
+        } else {
+            spelled
+        };
         self.hir
             .imports
             .push(Import::new(path, symbol, Some(alias.clone()), false, span));
@@ -7240,6 +11709,20 @@ impl Lowerer<'_> {
             return None;
         }
         let mod_path = self.imported_module_paths.get(root)?;
+        // `import a.b.c` loads the submodule `a.b.c`: the chain `a.b.c` names that module
+        // (whatever `a/b/__init__.py` declares), the longest such imported prefix winning.
+        for len in (2..=parts.len()).rev() {
+            let tail = parts.get(1..len)?.join(".");
+            let full = join_module_path(mod_path, &tail);
+            if self
+                .hir
+                .imports
+                .iter()
+                .any(|imp| imp.path == full && imp.symbol.is_none() && !imp.is_glob)
+            {
+                return Some((full, None, len));
+            }
+        }
         let seg1 = *parts.get(1)?;
         if is_camel_case(seg1) || is_acronym_class(seg1) || seg1.starts_with('_') {
             return None;
@@ -7278,8 +11761,9 @@ impl Lowerer<'_> {
         let kind_id = node.kind_id();
         if kind_id == ks.attribute {
             if let Some(parts) = self.dotted_ident_parts(node) {
-                if let Some((path, sym, _)) = self.module_chain_spec(&parts) {
-                    drop(self.ensure_synthetic_module_import(path, sym, node.span()));
+                if let Some((path, sym, consumed)) = self.module_chain_spec(&parts) {
+                    let written = parts.get(..consumed).unwrap_or(&parts).join(".");
+                    drop(self.ensure_synthetic_module_import(path, sym, &written, node.span()));
                 }
             } else if let Some(obj) = node.child_by_field_id(fs.object) {
                 self.register_module_chain_imports(obj);
@@ -7446,37 +11930,39 @@ impl Lowerer<'_> {
         }
         let key = key_node.filter(|node| node.kind_id() == ks.string)?;
         let ident = self.text(val);
-        let is_typed_dict = self
-            .scope()
-            .and_then(|scope| scope.param_types.get(ident))
-            .is_some_and(|ty| self.typed_dict_classes.contains(type_head(ty)))
-            || self.scope().is_some_and(|scope| {
-                self.hir
-                    .bindings
-                    .iter()
-                    .rev()
-                    .find(|binding| {
-                        binding.enclosing_callable == Some(scope.callable) && binding.name == ident
-                    })
-                    .is_some_and(|binding| {
-                        if let BindingSource::CallReturn {
-                            expr,
-                            return_index: _,
-                        } = &binding.source
-                        {
-                            let callee = expr
-                                .split('(')
-                                .next()
-                                .unwrap_or(expr)
-                                .rsplit('.')
-                                .next()
-                                .unwrap_or("");
-                            self.typed_dict_returning_methods.contains_key(callee)
-                        } else {
-                            false
-                        }
-                    })
-            });
+        let is_typed_dict = self.scope().is_some_and(|scope| {
+            scope.unpacked_params.contains(ident)
+                || scope
+                    .param_types
+                    .get(ident)
+                    .is_some_and(|ty| self.typed_dict_classes.contains(type_head(ty)))
+        }) || self.scope().is_some_and(|scope| {
+            self.hir
+                .bindings
+                .iter()
+                .rev()
+                .find(|binding| {
+                    binding.enclosing_callable == Some(scope.callable) && binding.name == ident
+                })
+                .is_some_and(|binding| {
+                    if let BindingSource::CallReturn {
+                        expr,
+                        return_index: _,
+                    } = &binding.source
+                    {
+                        let callee = expr
+                            .split('(')
+                            .next()
+                            .unwrap_or(expr)
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or("");
+                        self.typed_dict_returning_methods.contains_key(callee)
+                    } else {
+                        false
+                    }
+                })
+        });
         if !is_typed_dict {
             return None;
         }
@@ -7516,10 +12002,13 @@ impl Lowerer<'_> {
             if !is_slice && let Some(val) = value_opt {
                 if val.kind_id() == ks.identifier
                     && let Some(key) = key_node.filter(|knode| knode.kind_id() == ks.string)
-                    && let Some(ty) = self
-                        .scope()
-                        .and_then(|scope| scope.param_types.get(self.text(val)))
-                    && self.typed_dict_classes.contains(type_head(ty))
+                    && let Some(scope) = self.scope()
+                    && let ident = self.text(val)
+                    && (scope.unpacked_params.contains(ident)
+                        || scope
+                            .param_types
+                            .get(ident)
+                            .is_some_and(|ty| self.typed_dict_classes.contains(type_head(ty))))
                 {
                     let key_name = unquote(self.text(key));
                     if !key_name.is_empty()
@@ -7536,9 +12025,52 @@ impl Lowerer<'_> {
         self.receiver_text(node)
     }
 
+    /// Classifies `functools.partial(target, ...)` and `partial(Class, ...)()` calls.
+    fn classify_partial_call(&self, expr: AstNode<'_>) -> Option<BindingSource> {
+        if let Some(target) = self.partial_target(expr) {
+            if let Some(source) = self.bound_method_value(target) {
+                return Some(source);
+            }
+            if let Some(source @ BindingSource::FunctionValue { target: _ }) =
+                self.classify_rhs(target)
+            {
+                return Some(source);
+            }
+            if let Some(cls_name) = self.constructed_class_name(target) {
+                return Some(BindingSource::FunctionValue { target: cls_name });
+            }
+            return self.classify_rhs(target);
+        }
+        let inner = expr
+            .child_by_field_id(fields().function)
+            .map(unwrap_parens)
+            .and_then(|func| self.partial_target(func))?;
+        self.constructed_class_name(inner)
+            .map(|cls_name| BindingSource::ExplicitType {
+                type_name: cls_name,
+            })
+    }
+
     /// Classifies a call expression right-hand side into a [`BindingSource`].
     fn classify_call_rhs(&self, expr: AstNode<'_>) -> Option<BindingSource> {
         let ks = kinds();
+        if let Some(class) = expr
+            .child_by_field_id(fields().function)
+            .map(unwrap_parens)
+            .filter(|func| func.kind_id() == ks.subscript)
+            .and_then(|func| self.parametrized_class_type(func))
+        {
+            return Some(BindingSource::ExplicitType { type_name: class });
+        }
+        if let Some((fixture_name, _)) = self.getfixturevalue_arg(expr) {
+            return Some(BindingSource::CallReturn {
+                expr: format!("{FIXTURE_MARKER}.{fixture_name}()"),
+                return_index: 0,
+            });
+        }
+        if let Some(partial_source) = self.classify_partial_call(expr) {
+            return Some(partial_source);
+        }
         if let Some((arg, is_ref)) = self.weakref_target(expr) {
             return self.classify_weakref(arg, is_ref);
         }
@@ -7572,6 +12104,7 @@ impl Lowerer<'_> {
             self.self_class_call_type(expr)
                 .or_else(|| self.local_class_object_call_type(expr))
                 .or_else(|| self.class_object_call_type(expr))
+                .or_else(|| self.factory_container_type(expr))
                 .or_else(|| self.constructor_type(expr))
                 .or_else(|| self.cast_type(expr))
                 .or_else(|| self.class_receiver_call_type(expr))
@@ -7616,6 +12149,19 @@ impl Lowerer<'_> {
             self.classify_call_rhs(expr)
         } else if kind_id == ks.list {
             self.homogeneous_list_type(expr)
+                .or_else(|| Some(literal_type("list")))
+        } else if let Some((_, name)) = [
+            (ks.string, "str"),
+            (ks.dictionary, "dict"),
+            (ks.set, "set"),
+            (ks.integer, "int"),
+            (ks.float, "float"),
+        ]
+        .into_iter()
+        .find(|&(kind, _)| kind == kind_id)
+        {
+            // A literal's value is a builtin: its methods are the language's own.
+            Some(literal_type(name))
         } else if kind_id == ks.list_comprehension
             || kind_id == ks.set_comprehension
             || kind_id == ks.generator_expression
@@ -7627,6 +12173,7 @@ impl Lowerer<'_> {
             self.path_join_base(expr)
                 .and_then(|lhs| self.classify_rhs(lhs))
                 .filter(|source| !matches!(source, BindingSource::FunctionValue { target: _ }))
+                .or_else(|| self.operator_result(expr))
         } else if kind_id == ks.boolean_operator {
             self.classify_or(expr)
         } else if kind_id == ks.await_expr || kind_id == ks.parenthesized_expression {
@@ -7973,12 +12520,16 @@ impl Lowerer<'_> {
         }
         let iter_node = self.iterated(right);
         self.register_module_chain_imports(iter_node);
-        if let Some((root_ty, suffix)) = self.synthetic_chain_receiver_type(iter_node)
+        let synthetic = self
+            .synthetic_receiver_type(iter_node)
+            .map(|ty| (ty, String::new()))
+            .or_else(|| self.synthetic_chain_receiver_type(iter_node));
+        if let Some((root_ty, suffix)) = synthetic
             && let Some(callable_idx) = self.scope().map(|scope| scope.callable)
         {
-            let slot = "__cast_iter";
+            let slot = format!("__cast_iter_{}", iter_node.start_byte());
             self.hir.bindings.push(Binding::new(
-                slot.to_owned(),
+                slot.clone(),
                 BindingSource::ExplicitType { type_name: root_ty },
                 Some(callable_idx),
                 span,
@@ -8748,18 +13299,74 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Binds `with expr as name`.
+    /// Lowers one `with` item (`with expr as name` / `with expr`): the statement calls the
+    /// context manager's `__enter__` and `__exit__` (`__aenter__` / `__aexit__` under
+    /// `async with`), and `name` is bound to what `__enter__` returns.
+    ///
+    /// Only a context manager of a known class (a constructor call, or a variable or
+    /// attribute holding an instance) is lowered that way. A call of a function
+    /// (`with session_scope() as s`, `with open(p) as f`) may be an `@contextmanager`
+    /// generator, whose return type the extractor records as the value it yields: its
+    /// `__enter__` is library code, and `name` is bound to the call's return as before.
     fn with_binding(&mut self, node: AstNode<'_>) {
         let ks = kinds();
         let fs = fields();
         let Some(value) = node.child_by_field_id(fs.value) else {
             return;
         };
-        if value.kind_id() != ks.as_pattern {
-            return;
-        }
-        let (Some(expr), Some(alias)) = (value.named_child(0), value.child_by_field_id(fs.alias))
-        else {
+        let (expr, alias_opt) = if value.kind_id() == ks.as_pattern {
+            let (Some(expr), Some(alias)) =
+                (value.named_child(0), value.child_by_field_id(fs.alias))
+            else {
+                return;
+            };
+            (expr, Some(alias))
+        } else {
+            (value, None)
+        };
+        let source = self.classify_rhs(expr);
+        let manager = unwrap_parens(expr);
+        let manager_kind = manager.kind_id();
+        let instance = if manager_kind == ks.call {
+            matches!(source, Some(BindingSource::ExplicitType { type_name: _ }))
+        } else {
+            (manager_kind == ks.identifier || manager_kind == ks.attribute)
+                && !matches!(source, Some(BindingSource::FunctionValue { target: _ }))
+                && self.local(self.text(manager)) != Some(true)
+        };
+        let (enter, exit) = if self.async_with {
+            ("__aenter__", "__aexit__")
+        } else {
+            ("__enter__", "__exit__")
+        };
+        let entered = instance.then(|| {
+            let receiver = if let Some(BindingSource::ExplicitType { type_name }) = &source
+                && let Some((callable_idx, scope_span)) =
+                    self.scope().map(|scope| (scope.callable, scope.span))
+            {
+                // The constructed manager, held where `__enter__` runs on it.
+                let slot = format!("__with_{}", manager.start_byte());
+                self.push_local(
+                    callable_idx,
+                    slot.clone(),
+                    BindingSource::ExplicitType {
+                        type_name: type_name.clone(),
+                    },
+                    scope_span,
+                    manager.span(),
+                );
+                slot
+            } else {
+                self.receiver_text(manager)
+            };
+            self.emit_method(manager, enter.to_owned(), manager.span(), None, Some(0));
+            self.emit_method(manager, exit.to_owned(), manager.span(), None, Some(3));
+            BindingSource::CallReturn {
+                expr: format!("{receiver}.{enter}()"),
+                return_index: 0,
+            }
+        });
+        let Some(alias) = alias_opt else {
             return;
         };
         let target = alias.named_child(0).unwrap_or(alias);
@@ -8768,8 +13375,7 @@ impl Lowerer<'_> {
             return;
         }
         let name = self.text(target).to_owned();
-        let source = self.classify_rhs(expr);
-        self.bind_local(&name, source, node.span());
+        self.bind_local(&name, entered.or(source), node.span());
     }
 
     /// Binds `except E as e`.
@@ -9063,14 +13669,27 @@ fn is_property(decorator_names: &[String]) -> bool {
         .any(|name| name == "setter" || is_property_getter_decorator(name))
 }
 
+/// Whether the decorators make the function a pytest fixture (`@pytest.fixture`,
+/// `@pytest_asyncio.fixture(scope="module")`).
+fn is_fixture(decorator_names: &[String]) -> bool {
+    decorator_names.iter().any(|name| name == "fixture")
+}
+
 /// The type an `@(async)contextmanager` generator declared `Iterator[T]` /
 /// `Generator[T, ...]` (or their async forms) hands to `with f() as x`: the yielded `T`.
 /// The call returns a context manager, but its value is only ever entered, and `x` is what
-/// a receiver names.
-fn context_manager_return(decorator_names: &[String], declared: &str) -> Option<String> {
-    if !decorator_names
-        .iter()
-        .any(|name| name == "contextmanager" || name == "asynccontextmanager")
+/// a receiver names. A generator `@pytest.fixture` likewise: pytest alone calls it, and a
+/// parameter of its name holds what it yields.
+fn context_manager_return(
+    decorator_names: &[String],
+    is_fixture_fn: bool,
+    declared: &str,
+) -> Option<String> {
+    if !is_fixture_fn
+        && !is_fixture(decorator_names)
+        && !decorator_names
+            .iter()
+            .any(|name| name == "contextmanager" || name == "asynccontextmanager")
     {
         return None;
     }
@@ -9126,6 +13745,8 @@ struct Arity {
     optional: u32,
     /// Parameters annotated as class objects (`type[T]`): calling one constructs `T`.
     class_objects: FxHashSet<String>,
+    /// `**kw: Unpack[TD]` parameters whose string-key subscripts read `TD` fields.
+    unpacked_params: FxHashSet<String>,
     /// Typed variadic parameters (`*args: T` -> `list[T]`, `**kwargs: T` -> `dict[str, T]`).
     variadic_params: Vec<(String, String)>,
 }
@@ -9158,6 +13779,12 @@ fn arg_count(args: AstNode<'_>) -> Option<u32> {
 /// Converts a dotted module path to slash form (`a.b.c` -> `a/b/c`).
 fn slash_path(dotted: &str) -> String {
     dotted.replace('.', "/")
+}
+
+/// Whether `name` matches a generated Python gRPC servicer registration helper
+/// (`add_<Service>Servicer_to_server`).
+fn is_servicer_registrar_name(name: &str) -> bool {
+    name.starts_with("add_") && name.ends_with("_to_server")
 }
 
 /// Returns `true` for `CamelCase` names (classes by PEP 8 convention), not `ALL_CAPS`.
@@ -9383,6 +14010,221 @@ fn is_likely_imported_type_var(name: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// Whether `text` contains `word` as a whole identifier.
+fn contains_word(text: &str, word: &str) -> bool {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text.get(..at).and_then(|head| head.chars().next_back());
+        let after = text
+            .get(at.saturating_add(word.len())..)
+            .and_then(|tail| tail.chars().next());
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// The name inside the special method of a binary operator (`+` -> `add` of `__add__`,
+/// `__radd__` and `__iadd__`), or `None` for a token that is no such operator.
+fn binary_operator_method(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "+" => "add",
+        "-" => "sub",
+        "*" => "mul",
+        "/" => "truediv",
+        "//" => "floordiv",
+        "%" => "mod",
+        "**" => "pow",
+        "@" => "matmul",
+        "<<" => "lshift",
+        ">>" => "rshift",
+        "&" => "and",
+        "|" => "or",
+        "^" => "xor",
+        _ => return None,
+    })
+}
+
+/// Whether `node` is a literal of a builtin type (a number, a string, a container display),
+/// which has no workspace method an operator could run.
+fn is_literal_operand(node: AstNode<'_>) -> bool {
+    let ks = kinds();
+    let kind_id = node.kind_id();
+    kind_id == ks.integer
+        || kind_id == ks.float
+        || kind_id == ks.string
+        || kind_id == ks.list
+        || kind_id == ks.tuple
+        || kind_id == ks.dictionary
+        || kind_id == ks.set
+        || kind_id == ks.true_kw
+        || kind_id == ks.false_kw
+        || kind_id == ks.none_kw
+}
+
+/// The builtin type of an untyped splat parameter: `*args` is a `tuple`, `**kwargs` a `dict`.
+const fn splat_type(is_list: bool) -> &'static str {
+    if is_list { "tuple" } else { "dict" }
+}
+
+/// What the pattern of one `case` clause binds.
+#[derive(Default)]
+struct PatternCaptures {
+    /// The class the whole pattern tests the subject for (`Circle` in `case Circle(r=x):`
+    /// and `case Circle() as c:`), when it is one class pattern.
+    class: Option<String>,
+    /// Each captured name, with the class an `as` gives it (`Circle() as c`) and the
+    /// attribute of the subject it reads (`radius` for `r` in `Circle(radius=r)`).
+    names: Vec<(String, Option<String>, Option<String>)>,
+}
+
+/// Reads the names the head of a `case` clause (`case Circle(radius=r) as c if r > 0:`)
+/// captures. A dotted name is a value, a name before `(` a class and one before `=` an
+/// attribute; `_`, literals and the guard capture nothing.
+fn pattern_captures(head: &str) -> PatternCaptures {
+    let mut out = PatternCaptures::default();
+    let clause = head.trim().strip_prefix("case").unwrap_or(head).trim();
+    let text = clause.strip_suffix(':').unwrap_or(clause).trim();
+    // The guard starts at the first top-level ` if `.
+    let pattern = split_top_level_word(text, "if").unwrap_or(text).trim();
+    let bytes = pattern.as_bytes();
+    // The class of each open `(`, the last group closed, and the attribute a `name=` awaits.
+    let mut open: Vec<Option<String>> = Vec::new();
+    let mut closed: Option<String> = None;
+    let mut attr: Option<String> = None;
+    let mut after_as = false;
+    let mut alternatives = false;
+    // The nesting depth of the alternatives (`A() | B()`) an `as` at that depth names.
+    let mut alt_level: Option<usize> = None;
+    let mut pos = 0_usize;
+    while let Some(&byte) = bytes.get(pos) {
+        let ch = char::from(byte);
+        if ch == '"' || ch == '\'' {
+            pos = pattern
+                .get(pos.saturating_add(1)..)
+                .and_then(|rest| rest.find(ch))
+                .map_or(bytes.len(), |end| pos.saturating_add(end).saturating_add(2));
+            continue;
+        }
+        if !(ch.is_ascii_alphabetic() || ch == '_') {
+            match ch {
+                '(' | '[' | '{' => open.push(None),
+                ')' | ']' | '}' => {
+                    closed = open.pop().flatten().filter(|_| ch == ')');
+                    alt_level = alt_level.filter(|level| *level <= open.len());
+                }
+                // Alternatives and a bare sequence test the subject for no one class.
+                '|' | ',' => {
+                    alternatives |= open.is_empty();
+                    attr = None;
+                    alt_level = (ch == '|').then_some(open.len());
+                }
+                _ => {}
+            }
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        let end = pattern
+            .get(pos..)
+            .and_then(|rest| {
+                rest.find(|next: char| !(next.is_alphanumeric() || next == '_' || next == '.'))
+            })
+            .map_or(bytes.len(), |len| pos.saturating_add(len));
+        let word = pattern.get(pos..end).unwrap_or_default();
+        let next = pattern.get(end..).unwrap_or_default().trim_start();
+        pos = end;
+        if next.starts_with(['"', '\'']) {
+            // A string prefix (`b"..."`).
+            continue;
+        }
+        if word == "as" {
+            after_as = true;
+            continue;
+        }
+        if next.starts_with('(') {
+            // A class pattern: the whole pattern's class when it opens at the top level.
+            if open.is_empty() && out.class.is_none() && out.names.is_empty() {
+                out.class = Some(word.to_owned());
+            }
+            pos = pattern.len().saturating_sub(next.len()).saturating_add(1);
+            open.push(Some(word.to_owned()));
+            continue;
+        }
+        if next.starts_with('=') && !next.starts_with("==") {
+            attr = Some(word.to_owned());
+            continue;
+        }
+        if matches!(word, "_" | "None" | "True" | "False") || word.contains('.') {
+            after_as = false;
+            continue;
+        }
+        let class = if after_as && alt_level != Some(open.len()) {
+            closed.take()
+        } else {
+            None
+        };
+        // Only an attribute of the subject's own class pattern reads the subject.
+        let read = attr.take().filter(|_| open.len() == 1 && !after_as);
+        out.names.push((word.to_owned(), class, read));
+        after_as = false;
+    }
+    if alternatives {
+        out.class = None;
+        for capture in &mut out.names {
+            capture.2 = None;
+        }
+    }
+    out
+}
+
+/// The part of `text` before the first top-level occurrence of the keyword `word` (outside
+/// brackets and strings), or `None` when there is none.
+fn split_top_level_word<'text>(text: &'text str, word: &str) -> Option<&'text str> {
+    let mut depth = 0_u32;
+    let mut quote: Option<char> = None;
+    let mut prev = ' ';
+    for (idx, ch) in text.char_indices() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if matches!(ch, '(' | '[' | '{') {
+            depth = depth.saturating_add(1);
+        } else if matches!(ch, ')' | ']' | '}') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0
+            && prev.is_whitespace()
+            && text.get(idx..).is_some_and(|rest| {
+                rest.strip_prefix(word)
+                    .is_some_and(|after| after.starts_with(char::is_whitespace))
+            })
+        {
+            return text.get(..idx);
+        } else {
+            // Any other character is part of the pattern.
+        }
+        prev = ch;
+    }
+    None
+}
+
+/// The type `super().method()` reaches past a class's workspace bases: the builtin class it
+/// lists as a base (`builtins.dict`), or `builtins.object` for a method `object` declares
+/// (`__init__`), which runs no workspace code. Any other method `object` lacks belongs to a
+/// class the file cannot see (a cooperative mixin's next class), so the receiver is untyped.
+fn super_floor(builtin_base: Option<&str>, method: &str) -> String {
+    builtin_base.map_or_else(
+        || {
+            if is_object_method(method) {
+                "builtins.object".to_owned()
+            } else {
+                "object".to_owned()
+            }
+        },
+        |base| format!("builtins.{base}"),
+    )
+}
+
 /// Returns the last dotted segment (`typing.Optional` -> `Optional`).
 fn last_segment(text: &str) -> &str {
     text.rsplit('.').next().unwrap_or(text).trim()
@@ -9456,6 +14298,9 @@ fn clean_annotation(raw: &str) -> Option<String> {
             return split_top_level(inner, ',')
                 .first()
                 .and_then(|first| clean_annotation(first));
+        }
+        if head_name == "Literal" {
+            return Some(literal_annotation_type(inner));
         }
         if matches!(head_name, "tuple" | "Tuple") {
             let parts = split_top_level(inner, ',');
@@ -9635,12 +14480,53 @@ fn is_class_object_annotation(annotation: &str) -> bool {
     })
 }
 
-/// Returns whether an annotation is `Any` or `object` (also `Optional[Any]`): such a value
-/// can be anything, so a method call on it must not resolve to the `typing` module.
+/// Whether an annotation is a type qualifier written with no type (`x: Final = Cache()`,
+/// `count: ClassVar = 0`, `t.Final`): it declares nothing about the value, whose type is
+/// then inferred from what is assigned, as for an unannotated name.
+fn is_bare_qualifier(annotation: &str) -> bool {
+    let text = unquote(strip_outer_parens(unquote(annotation)));
+    is_dotted_name(text) && matches!(last_segment(text), "Final" | "ClassVar")
+}
+
+/// The type every value of a `Literal[...]` annotation has: the builtin type of its
+/// literals (`Literal["a", "b"]` -> `str`), or the enum of its members
+/// (`Literal[Color.RED]` -> `Color`). Values of several types say nothing a call could be
+/// resolved on (`object`).
+fn literal_annotation_type(inner: &str) -> String {
+    let mut found: Option<&str> = None;
+    for value in split_top_level(inner, ',') {
+        let text = value.trim();
+        let first = text.chars().next().unwrap_or(' ');
+        let ty = if text.contains(['"', '\'']) {
+            if text.starts_with(['b', 'B']) {
+                "bytes"
+            } else {
+                "str"
+            }
+        } else if matches!(text, "True" | "False") {
+            "bool"
+        } else if first.is_ascii_digit() || first == '-' {
+            "int"
+        } else if let Some((owner, _)) = text.rsplit_once('.').filter(|_| is_dotted_name(text)) {
+            owner
+        } else {
+            "object"
+        };
+        if found.is_some_and(|seen| seen != ty) {
+            return "object".to_owned();
+        }
+        found = Some(ty);
+    }
+    found.unwrap_or("object").to_owned()
+}
+
+/// Returns whether an annotation is `Any` or `object` (also `Optional[Any]`), or a bare
+/// `type` (any class object at all): such a value can be anything, so a method call on it
+/// must not resolve to the `typing` module or to the builtin class.
 fn is_dynamic_annotation(annotation: &str) -> bool {
     let cleaned = clean_annotation(annotation).unwrap_or_else(|| annotation.trim().to_owned());
     let head = cleaned.rsplit('.').next().unwrap_or(&cleaned);
-    matches!(head, "Any" | "object")
+    matches!(head, "Any" | "object" | "type" | "Type")
 }
 
 /// Builds the binding for an annotated name: the cleaned receiver type, or the raw text.
@@ -9682,10 +14568,12 @@ fn qualify_nested(annotation: &str, ctx: &ClassCtx) -> String {
 
 #[cfg(test)]
 mod tests {
-    use uhdiff_hir::edge::PossibleReason;
-    use uhdiff_hir::hir::{BindingSource, CallableKind, TypeKind, Visibility};
+    use alloc::collections::BTreeSet;
 
-    use super::{clean_annotation, element_type, file, type_references};
+    use uhdiff_hir::edge::PossibleReason;
+    use uhdiff_hir::hir::{self, BindingSource, CallableKind, TypeKind, Visibility};
+
+    use super::{FIXTURE_MARKER, clean_annotation, element_type, file, type_references};
 
     #[test]
     fn extracts_python_imports_classes_methods_bindings_and_calls() {
@@ -9947,7 +14835,8 @@ mod tests {
             .iter()
             .map(|callable| callable.name.as_str())
             .collect();
-        assert_eq!(names, ["dep", "read", "read.inner"]);
+        // `app = WebApp()` runs at import: the module's synthetic initializer holds it.
+        assert_eq!(names, ["dep", "read", "read.inner", "module-init"]);
         let calls: Vec<(Option<&str>, &str, Option<usize>)> = hir
             .calls
             .iter()
@@ -9962,11 +14851,19 @@ mod tests {
         assert_eq!(
             calls,
             [
-                (Some("app"), "get", Some(1)),
-                (None, "Depends", Some(1)),
                 (None, "dep", Some(1)),
                 (None, "read.inner", Some(1)),
+                // Calling the untyped parameter `x` is a call site of unknown target (the
+                // resolver reports it), never dropped: its default is no type.
+                (Some("x"), "__call__", Some(1)),
                 (Some("utils"), "helper", Some(2)),
+                (None, "WebApp", Some(3)),
+                // The decorator and the default run when the `def` statement does, at import.
+                (Some("app"), "get", Some(3)),
+                // `@app.get('/')` is handed `read`: a function reference of the initializer.
+                (None, "read", Some(3)),
+                (None, "Depends", Some(3)),
+                (None, "dep", Some(3)),
             ]
         );
         assert!(hir.bindings.iter().any(|binding| {
@@ -10045,6 +14942,8 @@ mod tests {
                 ("self", "name", true, Some(1)),
                 ("self", "name", true, Some(0)),
                 ("self", "_helper", false, None),
+                // `*a` iterates `a` (PY4-1).
+                ("a", "#__iter__>__next__,__getitem__", false, None),
                 ("self", "make", false, Some(2)),
             ]
         );
@@ -10158,8 +15057,22 @@ mod tests {
             .collect();
         assert_eq!(defs.len(), 1);
         assert!(defs[0].has_body);
-        assert!(hir.calls.iter().all(|call| call.callee != "build"));
-        assert!(hir.calls.iter().any(|call| call.callee == "transform"));
+        // The stub is no node, yet its `def` statement runs at import: its decorators and
+        // defaults are the module initializer's calls, as the implementation's are.
+        let init = hir
+            .callables
+            .iter()
+            .position(|callable| callable.is_initializer);
+        assert!(init.is_some());
+        for callee in ["build", "transform", "make"] {
+            assert!(hir.calls.iter().any(|call| call.callee == callee));
+            assert!(
+                hir.calls
+                    .iter()
+                    .filter(|call| call.callee == callee)
+                    .all(|call| call.enclosing_callable == init)
+            );
+        }
     }
 
     #[test]
@@ -10227,7 +15140,8 @@ mod tests {
         assert_eq!(source_of("x"), elem("xs"));
         assert_eq!(source_of("i"), None);
         assert_eq!(source_of("y"), typed("F"));
-        assert_eq!(source_of("other"), None);
+        // `other: Any` types nothing: an untyped local (`""`) that only shadows.
+        assert_eq!(source_of("other"), typed(""));
     }
 
     #[test]
@@ -10263,7 +15177,8 @@ mod tests {
             .expect("run is lowered");
         assert_eq!(run.type_params, vec!["B".to_owned(), "T".to_owned()]);
         assert_eq!(sources_of("b"), vec![typed("Base")]);
-        assert_eq!(sources_of("t"), Vec::new());
+        // An unbounded `TypeVar` parameter types nothing: an untyped local that only shadows.
+        assert_eq!(sources_of("t"), vec![typed("")]);
         assert_eq!(sources_of("c"), vec![typed("F")]);
         assert_eq!(
             sources_of("e"),
@@ -10765,7 +15680,11 @@ mod tests {
                 expr: "self.c".to_owned(),
             }),
         };
-        assert_eq!(sources("c"), [&receiver_field]);
+        // The untyped parameter `c` is an untyped local (`""`) before its rebinding.
+        let untyped = BindingSource::ExplicitType {
+            type_name: String::new(),
+        };
+        assert_eq!(sources("c"), [&untyped, &receiver_field]);
         // An arm reading the name it rebinds is still the core's to type: it reads the
         // binding before this one.
         let or_cache = |fallback: BindingSource| BindingSource::OrFallback {
@@ -10774,9 +15693,12 @@ mod tests {
         };
         assert_eq!(
             sources("fallback"),
-            [&or_cache(BindingSource::FieldAccess {
-                expr: "fallback.next".to_owned(),
-            })]
+            [
+                &untyped,
+                &or_cache(BindingSource::FieldAccess {
+                    expr: "fallback.next".to_owned(),
+                })
+            ]
         );
         assert_eq!(sources("either"), [&cache]);
         // The arm the file cannot type stays the core's to resolve, so calls on it are possible.
@@ -10800,23 +15722,27 @@ mod tests {
         // `formatter_class: type[HelpFormatter] = HelpFormatter`, `tag_class: type[JSONTag]`.
         let source = concat!(
             "T = TypeVar('T', bound=Base)\n",
+            "U = TypeVar('U')\n",
             "class Iface:\n",
             "    session_class = Session\n",
             "    provider_class: type[Base] = Default\n",
             "    plain_class: type[Base]\n",
             "    open_class: type[T]\n",
+            "    unbounded_class: type[U]\n",
             "    swapped_class = Session\n",
             "    twice_class = Session\n",
             "    twice_class = Other\n",
-            "    def open(self, kind: type[Base], any_kind: type[T]):\n",
+            "    def open(self, kind: type[Base], any_kind: type[T], unb_kind: type[U]):\n",
             "        made = self.session_class()\n",
             "        self.provider_class()\n",
             "        self.plain_class()\n",
             "        self.open_class()\n",
+            "        self.unbounded_class()\n",
             "        self.swapped_class()\n",
             "        self.twice_class()\n",
             "        kind()\n",
             "        any_kind()\n",
+            "        unb_kind()\n",
             "    def swap(self):\n",
             "        self.swapped_class = Other\n",
             "def build(any_kind: type[T]):\n",
@@ -10829,19 +15755,27 @@ mod tests {
             .iter()
             .map(|call| (call.callee.as_str(), call.qualifier.as_deref()))
             .collect();
-        // The class-body value wins over the annotation; a type variable, a reassigned or a
-        // receiver-stored attribute names no one class.
+        // The class-body value wins over the annotation; a bounded type variable constructs its
+        // bound, while an unbounded type variable, a reassigned or a receiver-stored attribute
+        // names no one class.
         assert_eq!(
             calls,
             [
                 ("Session", None),
                 ("Default", None),
                 ("Base", None),
+                ("Base", None),
                 ("swapped_class", Some("self")),
                 ("twice_class", Some("self")),
                 ("Base", None),
+                ("Base", None),
+                ("__call__", Some("unb_kind")),
                 // `self.swapped_class = Other` may run a property setter.
                 ("swapped_class", Some("self")),
+                ("Base", None),
+                // `T` / `U = TypeVar(..)` run at import, in the module's initializer.
+                ("TypeVar", None),
+                ("TypeVar", None),
             ]
         );
         let made: Vec<&BindingSource> = hir
@@ -10916,7 +15850,15 @@ mod tests {
                 type_name: "Path".to_owned(),
             })
         );
-        assert_eq!(source_of("half"), None);
+        // Numeric division is no path join: its value is what the left operand's
+        // `__truediv__` returns (PY3-11), never the left operand's own type.
+        assert_eq!(
+            source_of("half"),
+            Some(BindingSource::CallReturn {
+                expr: "count.__truediv__()".to_owned(),
+                return_index: 0,
+            })
+        );
         assert_eq!(
             source_of("cls"),
             Some(BindingSource::Alias {
@@ -11477,8 +16419,15 @@ mod tests {
                     } if expr == "create_task_group()"
                 )
         }));
-        assert!(!hir.bindings.iter().any(|binding| {
-            binding.enclosing_callable == Some(inner_idx) && binding.name == "shadowed"
+        // The parameter `shadowed` hides the outer binding: its only binding in `inner` is the
+        // untyped parameter's (`""`), never the outer `Process`.
+        assert!(hir.bindings.iter().all(|binding| {
+            binding.enclosing_callable != Some(inner_idx)
+                || binding.name != "shadowed"
+                || binding.source
+                    == BindingSource::ExplicitType {
+                        type_name: String::new(),
+                    }
         }));
         assert!(hir.bindings.iter().any(|binding| {
             binding.enclosing_callable == Some(inner_idx)
@@ -11665,5 +16614,477 @@ mod tests {
                         type_name: "list[Attribute]".to_owned(),
                     }
         }));
+    }
+
+    #[test]
+    fn tuple_variable_unpacking_emits_indexed_aliases() {
+        let source = concat!(
+            "def unpack(pair: tuple[Foo, Bar], items: list[Foo]):\n",
+            "    a, b = pair\n",
+            "    x, y = items\n",
+            "    return a, b, x, y\n",
+        );
+        let hir = file(source).expect("valid Python should extract");
+        for (name, target) in [
+            ("a", "pair[0]"),
+            ("b", "pair[1]"),
+            ("x", "items[0]"),
+            ("y", "items[1]"),
+        ] {
+            assert!(
+                hir.bindings.iter().any(|binding| {
+                    binding.name == name
+                        && binding.source
+                            == BindingSource::Alias {
+                                target: target.to_owned(),
+                            }
+                }),
+                "missing alias binding {name} -> {target}: {:?}",
+                hir.bindings
+            );
+        }
+    }
+
+    #[test]
+    fn servicer_registrar_calls_record_arg_types() {
+        let source = concat!(
+            "from gen import kv_pb2_grpc\n",
+            "from gen.kv_pb2_grpc import add_AdminServicer_to_server\n\n",
+            "def register(server):\n",
+            "    kv_pb2_grpc.add_StoreServicer_to_server(MyStore(), server)\n",
+            "    add_AdminServicer_to_server(\n",
+            "        # comment\n",
+            "        server=server,\n",
+            "        servicer=AdminOnlyRegistered(),\n",
+            "    )\n",
+            "    kv_pb2_grpc.add_OtherServicer_to_server(impl_inst, server=server)\n",
+        );
+        let hir = file(source).expect("valid Python should extract");
+        let store = hir
+            .calls
+            .iter()
+            .find(|call| call.callee == "add_StoreServicer_to_server")
+            .expect("missing add_StoreServicer_to_server call");
+        assert_eq!(
+            store.arg_types,
+            vec![
+                Some("#expr:MyStore()".to_owned()),
+                Some("#expr:server".to_owned()),
+            ]
+        );
+        let admin = hir
+            .calls
+            .iter()
+            .find(|call| call.callee == "add_AdminServicer_to_server")
+            .expect("missing add_AdminServicer_to_server call");
+        assert_eq!(
+            admin.arg_types,
+            vec![
+                Some("#expr:AdminOnlyRegistered()".to_owned()),
+                Some("#expr:server".to_owned()),
+            ]
+        );
+        let other = hir
+            .calls
+            .iter()
+            .find(|call| call.callee == "add_OtherServicer_to_server")
+            .expect("missing add_OtherServicer_to_server call");
+        assert_eq!(
+            other.arg_types,
+            vec![
+                Some("#expr:impl_inst".to_owned()),
+                Some("#expr:server".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn annotated_alias_encodes_dep_marker_fields() {
+        let source = concat!(
+            "from typing import Annotated, Optional, TypeAlias\n",
+            "from fastapi import Depends, Security\n",
+            "from .auth import get_user as _get_user\n\n",
+            "SessionDep = Annotated[Session, Depends(get_db)]\n",
+            "MultiDep: TypeAlias = Annotated[\n",
+            "    User,\n",
+            "    Security(_get_user),\n",
+            "    Depends(deps.get_db),\n",
+            "]\n",
+            "OptDep = (\n",
+            "    Optional[Annotated[Session, Depends(get_db)]]\n",
+            ")\n",
+            "type Pep695Dep = Annotated[Session, Depends(get_db)]\n",
+        );
+        let hir = file(source).expect("valid Python should extract");
+        let dep_fields = |alias_name: &str| -> Vec<(String, String)> {
+            let decl = hir
+                .types
+                .iter()
+                .find(|ty| ty.name == alias_name && ty.kind == TypeKind::Alias)
+                .expect("missing alias decl");
+            decl.fields
+                .iter()
+                .filter_map(|field| {
+                    let name = field.name.as_deref()?;
+                    name.starts_with(hir::ANNOTATED_DEP_PREFIX)
+                        .then(|| (name.to_owned(), field.type_name.clone()))
+                })
+                .collect()
+        };
+        assert_eq!(
+            dep_fields("SessionDep"),
+            vec![("#dep:0".to_owned(), "get_db".to_owned())]
+        );
+        assert_eq!(
+            dep_fields("MultiDep"),
+            vec![
+                ("#dep:0".to_owned(), "_get_user".to_owned()),
+                ("#dep:1".to_owned(), "deps.get_db".to_owned()),
+            ]
+        );
+        assert_eq!(
+            dep_fields("OptDep"),
+            vec![("#dep:0".to_owned(), "get_db".to_owned())]
+        );
+        assert_eq!(
+            dep_fields("Pep695Dep"),
+            vec![("#dep:0".to_owned(), "get_db".to_owned())]
+        );
+    }
+
+    fn assert_module_fixture_def(hir: &hir::File, fixture_name: &str, target: &str) {
+        let expected_name = format!("__fixture_def__.{fixture_name}");
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == expected_name
+                && binding.enclosing_callable.is_none()
+                && binding.source
+                    == BindingSource::FunctionValue {
+                        target: target.to_owned(),
+                    }
+        }));
+    }
+
+    fn assert_test_one_fixtures(hir: &hir::File) {
+        let test_idx = hir
+            .callables
+            .iter()
+            .position(|callable| callable.name == "test_one")
+            .expect("missing test_one");
+        let test_refs: BTreeSet<&str> = hir
+            .calls
+            .iter()
+            .filter(|call| {
+                call.enclosing_callable == Some(test_idx)
+                    && call.function_reference
+                    && call.qualifier.as_deref() == Some(FIXTURE_MARKER)
+            })
+            .map(|call| call.callee.as_str())
+            .collect();
+        for expected in [
+            "mod_fix",
+            "cls_fix",
+            "fn_fix",
+            "client",
+            "cls_local",
+            "ind_fix",
+            "ind_all",
+            "async_db",
+        ] {
+            assert!(
+                test_refs.contains(expected),
+                "missing fixture ref {expected}: {test_refs:?}"
+            );
+        }
+        for suppressed in ["p_mod", "p_cls", "p_cls_attr", "p_fn", "request"] {
+            assert!(
+                !test_refs.contains(suppressed),
+                "parametrized/request name {suppressed} must not emit fixture ref: {test_refs:?}"
+            );
+        }
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.enclosing_callable == Some(test_idx)
+                && binding.name == "got"
+                && binding.source
+                    == BindingSource::CallReturn {
+                        expr: "__fixture__.async_db()".to_owned(),
+                        return_index: 0,
+                    }
+        }));
+    }
+
+    #[test]
+    fn pytest_fixtures_emit_def_bindings_marks_and_getfixturevalue() {
+        let source = concat!(
+            "import pytest\n",
+            "import pytest_asyncio\n",
+            "from pytest import fixture as fx\n\n",
+            "pytestmark = [\n",
+            "    pytest.mark.parametrize('p_mod', [1, 2]),\n",
+            "    pytest.mark.usefixtures('mod_fix'),\n",
+            "]\n\n",
+            "@pytest.fixture(name='client')\n",
+            "def _client_impl():\n",
+            "    return Client()\n\n",
+            "@pytest_asyncio.fixture\n",
+            "async def async_db():\n",
+            "    yield Db()\n\n",
+            "@fx(autouse=True)\n",
+            "def auto_setup():\n",
+            "    pass\n\n",
+            "@pytest.mark.usefixtures('cls_fix')\n",
+            "@pytest.mark.parametrize('p_cls', ['a'])\n",
+            "class TestSuite:\n",
+            "    pytestmark = pytest.mark.parametrize('p_cls_attr', [True])\n\n",
+            "    @pytest.fixture\n",
+            "    def cls_local(self):\n",
+            "        return Local()\n\n",
+            "    @pytest.mark.usefixtures('fn_fix', 'p_fn')\n",
+            "    @pytest.mark.parametrize('p_fn, ind_fix', [(1, 2)], indirect=['ind_fix'])\n",
+            "    @pytest.mark.parametrize('ind_all', [1], indirect=True)\n",
+            "    def test_one(self, client, cls_local, p_mod, p_cls, p_cls_attr, p_fn, ind_fix, ind_all, request):\n",
+            "        got = request.getfixturevalue('async_db')\n",
+            "        request.getfixturevalue('client').get()\n",
+            "        return got\n\n",
+            "def test_no_autouse_edges():\n",
+            "    pass\n",
+        );
+        let hir = file(source).expect("valid Python should extract");
+        assert_module_fixture_def(&hir, "client", "_client_impl");
+        assert_module_fixture_def(&hir, "async_db", "async_db");
+        assert_module_fixture_def(&hir, "auto_setup", "auto_setup");
+        let cls_decl = hir
+            .types
+            .iter()
+            .find(|ty| ty.name == "TestSuite")
+            .expect("missing TestSuite");
+        let cls_fix_binding = hir
+            .bindings
+            .iter()
+            .find(|binding| binding.name == "__fixture_def__.cls_local")
+            .expect("missing class fixture def binding");
+        assert_eq!(
+            cls_fix_binding.source,
+            BindingSource::FunctionValue {
+                target: "TestSuite.cls_local".to_owned(),
+            }
+        );
+        assert!(cls_fix_binding.scope_span.start_byte >= cls_decl.span.start_byte);
+        assert!(cls_fix_binding.scope_span.end_byte <= cls_decl.span.end_byte);
+
+        assert_test_one_fixtures(&hir);
+        let no_autouse_idx = hir
+            .callables
+            .iter()
+            .position(|callable| callable.name == "test_no_autouse_edges")
+            .expect("missing test_no_autouse_edges");
+        let no_autouse_callees: Vec<&str> = hir
+            .calls
+            .iter()
+            .filter(|call| call.enclosing_callable == Some(no_autouse_idx))
+            .map(|call| call.callee.as_str())
+            .collect();
+        assert_eq!(
+            no_autouse_callees,
+            vec!["mod_fix"],
+            "autouse=True must not emit automatic per-test calls (only pytestmark mod_fix)"
+        );
+    }
+
+    #[test]
+    fn cross_file_function_tables_emit_fn_table_and_read_markers() {
+        let compat_src = concat!(
+            "def open_a(): pass\n",
+            "def open_b(): pass\n",
+            "TEXT_STREAMS = {'a': open_a, 'b': open_b}\n",
+        );
+        let compat_hir = file(compat_src).expect("valid Python should extract");
+        let table_targets: Vec<&str> = compat_hir
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.enclosing_callable.is_none() && binding.name == "#fn_table:TEXT_STREAMS"
+            })
+            .filter_map(|binding| {
+                assert_eq!(binding.possible, Some(PossibleReason::ReassignableBinding));
+                if let BindingSource::FunctionValue { target } = &binding.source {
+                    Some(target.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(table_targets, vec!["open_a", "open_b"]);
+
+        let utils_src = concat!(
+            "import os\n",
+            "from ._compat import TEXT_STREAMS\n",
+            "from . import _compat\n\n",
+            "def fallback(): pass\n\n",
+            "def use(name):\n",
+            "    op1 = TEXT_STREAMS.get(name)\n",
+            "    op2 = TEXT_STREAMS.pop(name, fallback)\n",
+            "    op3 = TEXT_STREAMS[name]\n",
+            "    op4 = _compat.TEXT_STREAMS.setdefault(name, fallback)\n",
+            "    env_val = os.environ.get('HOME')\n",
+            "    op1()\n",
+            "    op2()\n",
+            "    op3()\n",
+            "    op4()\n",
+            "    TEXT_STREAMS.get(name)()\n",
+            "    TEXT_STREAMS[name]()\n",
+            "    return env_val\n",
+        );
+        let utils_hir = file(utils_src).expect("valid Python should extract");
+        for (var, expected_expr) in [
+            ("op1", "#fn_table_read:TEXT_STREAMS"),
+            ("op2", "#fn_table_read:TEXT_STREAMS"),
+            ("op3", "#fn_table_read:TEXT_STREAMS"),
+            ("op4", "#fn_table_read:_compat.TEXT_STREAMS"),
+        ] {
+            assert!(
+                utils_hir.bindings.iter().any(|binding| {
+                    binding.name == var
+                        && binding.source
+                            == BindingSource::FieldAccess {
+                                expr: expected_expr.to_owned(),
+                            }
+                }),
+                "missing {expected_expr} binding for {var}: {:?}",
+                utils_hir.bindings
+            );
+        }
+        assert!(
+            utils_hir.bindings.iter().any(|binding| {
+                binding.name == "op2"
+                    && binding.source
+                        == BindingSource::FunctionValue {
+                            target: "fallback".to_owned(),
+                        }
+            }),
+            "missing fallback binding for op2"
+        );
+        assert!(
+            !utils_hir.bindings.iter().any(|binding| {
+                binding.name == "env_val"
+                    && matches!(
+                        &binding.source,
+                        BindingSource::FieldAccess { expr } if expr.starts_with("#fn_table_read:")
+                    )
+            }),
+            "stdlib os.environ.get must not emit #fn_table_read"
+        );
+        for callee in [
+            "op1",
+            "op2",
+            "op3",
+            "op4",
+            "TEXT_STREAMS.get(name)",
+            "TEXT_STREAMS[name]",
+        ] {
+            assert!(
+                utils_hir.calls.iter().any(|call| call.callee == callee),
+                "missing call site {callee}: {:?}",
+                utils_hir.calls
+            );
+        }
+    }
+
+    #[test]
+    fn singledispatch_and_method_emit_dispatch_bindings_and_arg0_hints() {
+        let source = concat!(
+            "import functools\n\n",
+            "class Foo:\n",
+            "    def run(self): pass\n\n",
+            "@functools.singledispatch\n",
+            "def show(x): pass\n\n",
+            "@show.register(int)\n",
+            "def _(x):\n",
+            "    return x.bit_length()\n\n",
+            "@show.register\n",
+            "def _(x: Foo):\n",
+            "    return x.run()\n\n",
+            "class Formatter:\n",
+            "    @functools.singledispatchmethod\n",
+            "    def fmt(self, val): pass\n\n",
+            "    @fmt.register(str)\n",
+            "    def _(self, val):\n",
+            "        return val.upper()\n\n",
+            "def plain(x): pass\n\n",
+            "def caller(f: Formatter, unk):\n",
+            "    show(1)\n",
+            "    show(Foo())\n",
+            "    show(unk)\n",
+            "    f.fmt('hi')\n",
+            "    plain(1)\n",
+        );
+        let hir = file(source).expect("valid Python should extract");
+        let show_impls: Vec<&str> = hir
+            .bindings
+            .iter()
+            .filter(|binding| binding.name == "#dispatch:show")
+            .filter_map(|binding| {
+                if let BindingSource::FunctionValue { target } = &binding.source {
+                    Some(target.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(show_impls, vec!["int::_", "Foo::_"]);
+
+        let fmt_impls: Vec<&str> = hir
+            .bindings
+            .iter()
+            .filter(|binding| binding.name == "#dispatch:Formatter.fmt")
+            .filter_map(|binding| {
+                if let BindingSource::FunctionValue { target } = &binding.source {
+                    Some(target.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(fmt_impls, vec!["str::Formatter._"]);
+
+        let show_int_fn = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "_" && callable.owner_type.is_none())
+            .expect("missing first _ impl");
+        assert_eq!(
+            show_int_fn
+                .params
+                .first()
+                .map(|param| param.type_name.as_str()),
+            Some("int")
+        );
+
+        let show_calls: Vec<&Vec<Option<String>>> = hir
+            .calls
+            .iter()
+            .filter(|call| call.callee == "show" && !call.function_reference)
+            .map(|call| &call.arg_types)
+            .collect();
+        assert_eq!(
+            show_calls,
+            vec![
+                &vec![Some("int".to_owned())],
+                &vec![Some("Foo".to_owned())],
+                &vec![Some("#expr:unk".to_owned())],
+            ]
+        );
+        let fmt_call = hir
+            .calls
+            .iter()
+            .find(|call| call.callee == "fmt" && !call.function_reference)
+            .expect("missing f.fmt call");
+        assert_eq!(fmt_call.arg_types, vec![Some("str".to_owned())]);
+
+        let plain_call = hir
+            .calls
+            .iter()
+            .find(|call| call.callee == "plain")
+            .expect("missing plain call");
+        assert_eq!(plain_call.arg_types, Vec::<Option<String>>::new());
     }
 }

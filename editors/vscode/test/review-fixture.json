@@ -1,0 +1,5621 @@
+{
+  "branch": {
+    "schema_version": 1,
+    "mode": "diff",
+    "source": {
+      "kind": "git",
+      "title": "feature/refunds compared with main",
+      "repo": "repo",
+      "base_ref": "main",
+      "head_ref": "feature/refunds",
+      "merge_base_sha": "d52692e310c2b3666e91e06244256a1b4b9a7806",
+      "base_sha": "319a827fda17b0aaf098b1db22417f1ee28c4ae5",
+      "head_sha": "a27a453fd2d172cf942931eeb18b0f39edd0365d",
+      "author": "Review Test",
+      "has_conflict": false,
+      "repo_path": "<repo>",
+      "compare": {
+        "kind": "merge-base",
+        "summary": "Changes on feature/refunds since it left main",
+        "spec": "main...feature/refunds",
+        "branch": "feature/refunds"
+      },
+      "commits": [
+        {
+          "sha": "a27a453fd2d172cf942931eeb18b0f39edd0365d",
+          "short_sha": "a27a453",
+          "author": "Review Test",
+          "date": "2025-06-15T19:06:40Z",
+          "subject": "docs, assets and tier discounts"
+        },
+        {
+          "sha": "74d22dfcd3e7feca272292e3b0bd96afece062e5",
+          "short_sha": "74d22df",
+          "author": "Review Test",
+          "date": "2025-06-15T18:06:40Z",
+          "subject": "refunds: ExecuteRefund, fee table rename, drop legacy helpers"
+        },
+        {
+          "sha": "ae59cea61711663e90ae9328e8af9ad6819db305",
+          "short_sha": "ae59cea",
+          "author": "Review Test",
+          "date": "2025-06-15T17:06:40Z",
+          "subject": "ledger: ErrZeroDelta, Reverse; drop JournalLen"
+        }
+      ]
+    },
+    "files": [
+      {
+        "path": "assets/logo.bin",
+        "change": "modified",
+        "language": "other",
+        "is_test": false,
+        "is_generated": false,
+        "added": 0,
+        "removed": 0,
+        "binary": true
+      },
+      {
+        "path": "docs/release notes.md",
+        "change": "modified",
+        "language": "markdown",
+        "is_test": false,
+        "is_generated": false,
+        "added": 5,
+        "removed": 0,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -4,3 +4,8 @@",
+            "old_start": 4,
+            "old_count": 3,
+            "new_start": 4,
+            "new_count": 8,
+            "lines": [
+              { "kind": "context", "old_line": 4, "new_line": 4, "text": "" },
+              {
+                "kind": "context",
+                "old_line": 5,
+                "new_line": 5,
+                "text": "- Transfers between accounts."
+              },
+              {
+                "kind": "context",
+                "old_line": 6,
+                "new_line": 6,
+                "text": "- Fee estimates."
+              },
+              { "kind": "add", "new_line": 7, "text": "" },
+              { "kind": "add", "new_line": 8, "text": "## 0.2" },
+              { "kind": "add", "new_line": 9, "text": "" },
+              { "kind": "add", "new_line": 10, "text": "- Refunds." },
+              { "kind": "add", "new_line": 11, "text": "- SEPA fees." }
+            ]
+          }
+        ],
+        "new_lines": [
+          "# Release notes",
+          "",
+          "## 0.1",
+          "",
+          "- Transfers between accounts.",
+          "- Fee estimates.",
+          "",
+          "## 0.2",
+          "",
+          "- Refunds.",
+          "- SEPA fees."
+        ]
+      },
+      {
+        "path": "go/ledger.go",
+        "change": "modified",
+        "language": "go",
+        "is_test": false,
+        "is_generated": false,
+        "added": 18,
+        "removed": 4,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -5,6 +5,9 @@ import (",
+            "old_start": 5,
+            "old_count": 6,
+            "new_start": 5,
+            "new_count": 9,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 5,
+                "new_line": 5,
+                "text": "\t\"sync\""
+              },
+              { "kind": "context", "old_line": 6, "new_line": 6, "text": ")" },
+              { "kind": "context", "old_line": 7, "new_line": 7, "text": "" },
+              {
+                "kind": "add",
+                "new_line": 8,
+                "text": "// ErrZeroDelta is returned for a posting that would change nothing."
+              },
+              {
+                "kind": "add",
+                "new_line": 9,
+                "text": "var ErrZeroDelta = errors.New(\"delta must be non-zero\")"
+              },
+              { "kind": "add", "new_line": 10, "text": "" },
+              {
+                "kind": "context",
+                "old_line": 8,
+                "new_line": 11,
+                "text": "// LedgerBackend abstracts double-entry ledger persistence."
+              },
+              {
+                "kind": "context",
+                "old_line": 9,
+                "new_line": 12,
+                "text": "type LedgerBackend interface {"
+              },
+              {
+                "kind": "context",
+                "old_line": 10,
+                "new_line": 13,
+                "text": "\tPostEntry(accountID string, deltaCents int64) error"
+              }
+            ]
+          },
+          {
+            "header": "@@ -48,7 +51,7 @@ func (m *MemoryLedger) PostEntry(accountID string, deltaCents int64) error {",
+            "old_start": 48,
+            "old_count": 7,
+            "new_start": 51,
+            "new_count": 7,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 48,
+                "new_line": 51,
+                "text": "\t\treturn errors.New(\"account id is required\")"
+              },
+              {
+                "kind": "context",
+                "old_line": 49,
+                "new_line": 52,
+                "text": "\t}"
+              },
+              {
+                "kind": "context",
+                "old_line": 50,
+                "new_line": 53,
+                "text": "\tif deltaCents == 0 {"
+              },
+              {
+                "kind": "del",
+                "old_line": 51,
+                "text": "\t\treturn errors.New(\"delta must be non-zero\")"
+              },
+              {
+                "kind": "add",
+                "new_line": 54,
+                "text": "\t\treturn ErrZeroDelta"
+              },
+              {
+                "kind": "context",
+                "old_line": 52,
+                "new_line": 55,
+                "text": "\t}"
+              },
+              {
+                "kind": "context",
+                "old_line": 53,
+                "new_line": 56,
+                "text": "\tm.mu.Lock()"
+              },
+              {
+                "kind": "context",
+                "old_line": 54,
+                "new_line": 57,
+                "text": "\tdefer m.mu.Unlock()"
+              }
+            ]
+          },
+          {
+            "header": "@@ -78,10 +81,21 @@ func (m *MemoryLedger) HasAccount(accountID string) bool {",
+            "old_start": 78,
+            "old_count": 10,
+            "new_start": 81,
+            "new_count": 21,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 78,
+                "new_line": 81,
+                "text": "\treturn ok"
+              },
+              {
+                "kind": "context",
+                "old_line": 79,
+                "new_line": 82,
+                "text": "}"
+              },
+              { "kind": "context", "old_line": 80, "new_line": 83, "text": "" },
+              {
+                "kind": "del",
+                "old_line": 81,
+                "text": "func (m *MemoryLedger) JournalLen() int {"
+              },
+              {
+                "kind": "add",
+                "new_line": 84,
+                "text": "// Reverse posts the opposite of the last entry for an account."
+              },
+              {
+                "kind": "add",
+                "new_line": 85,
+                "text": "func (m *MemoryLedger) Reverse(accountID string) error {"
+              },
+              {
+                "kind": "context",
+                "old_line": 82,
+                "new_line": 86,
+                "text": "\tm.mu.RLock()"
+              },
+              {
+                "kind": "del",
+                "old_line": 83,
+                "text": "\tdefer m.mu.RUnlock()"
+              },
+              {
+                "kind": "del",
+                "old_line": 84,
+                "text": "\treturn len(m.journal)"
+              },
+              {
+                "kind": "add",
+                "new_line": 87,
+                "text": "\tvar last *EntryRecord"
+              },
+              {
+                "kind": "add",
+                "new_line": 88,
+                "text": "\tfor i := len(m.journal) - 1; i >= 0; i-- {"
+              },
+              {
+                "kind": "add",
+                "new_line": 89,
+                "text": "\t\tif m.journal[i].AccountID == accountID {"
+              },
+              {
+                "kind": "add",
+                "new_line": 90,
+                "text": "\t\t\tlast = &m.journal[i]"
+              },
+              { "kind": "add", "new_line": 91, "text": "\t\t\tbreak" },
+              { "kind": "add", "new_line": 92, "text": "\t\t}" },
+              { "kind": "add", "new_line": 93, "text": "\t}" },
+              { "kind": "add", "new_line": 94, "text": "\tm.mu.RUnlock()" },
+              { "kind": "add", "new_line": 95, "text": "\tif last == nil {" },
+              {
+                "kind": "add",
+                "new_line": 96,
+                "text": "\t\treturn errors.New(\"nothing to reverse\")"
+              },
+              { "kind": "add", "new_line": 97, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 98,
+                "text": "\treturn m.PostEntry(accountID, -last.DeltaCents)"
+              },
+              {
+                "kind": "context",
+                "old_line": 85,
+                "new_line": 99,
+                "text": "}"
+              },
+              {
+                "kind": "context",
+                "old_line": 86,
+                "new_line": 100,
+                "text": ""
+              },
+              {
+                "kind": "context",
+                "old_line": 87,
+                "new_line": 101,
+                "text": "func (m *MemoryLedger) SnapshotBalances() map[string]int64 {"
+              }
+            ]
+          }
+        ],
+        "new_lines": [
+          "package ledger",
+          "",
+          "import (",
+          "\t\"errors\"",
+          "\t\"sync\"",
+          ")",
+          "",
+          "// ErrZeroDelta is returned for a posting that would change nothing.",
+          "var ErrZeroDelta = errors.New(\"delta must be non-zero\")",
+          "",
+          "// LedgerBackend abstracts double-entry ledger persistence.",
+          "type LedgerBackend interface {",
+          "\tPostEntry(accountID string, deltaCents int64) error",
+          "\tBalance(accountID string) int64",
+          "\tHasAccount(accountID string) bool",
+          "}",
+          "",
+          "// EntryRecord captures a single posted ledger mutation.",
+          "type EntryRecord struct {",
+          "\tAccountID  string",
+          "\tDeltaCents int64",
+          "\tSequence   int64",
+          "}",
+          "",
+          "// MemoryLedger is an in-memory double-entry ledger store.",
+          "type MemoryLedger struct {",
+          "\tmu             sync.RWMutex",
+          "\tbalances       map[string]int64",
+          "\tjournal        []EntryRecord",
+          "\tallowOverdraft bool",
+          "}",
+          "",
+          "func NewMemoryLedger() *MemoryLedger {",
+          "\treturn &MemoryLedger{",
+          "\t\tbalances:       make(map[string]int64),",
+          "\t\tjournal:        make([]EntryRecord, 0, 64),",
+          "\t\tallowOverdraft: true,",
+          "\t}",
+          "}",
+          "",
+          "func NewStrictMemoryLedger() *MemoryLedger {",
+          "\treturn &MemoryLedger{",
+          "\t\tbalances:       make(map[string]int64),",
+          "\t\tjournal:        make([]EntryRecord, 0, 64),",
+          "\t\tallowOverdraft: false,",
+          "\t}",
+          "}",
+          "",
+          "func (m *MemoryLedger) PostEntry(accountID string, deltaCents int64) error {",
+          "\tif accountID == \"\" {",
+          "\t\treturn errors.New(\"account id is required\")",
+          "\t}",
+          "\tif deltaCents == 0 {",
+          "\t\treturn ErrZeroDelta",
+          "\t}",
+          "\tm.mu.Lock()",
+          "\tdefer m.mu.Unlock()",
+          "\tnextBalance := m.balances[accountID] + deltaCents",
+          "\tif !m.allowOverdraft && nextBalance < 0 {",
+          "\t\treturn errors.New(\"insufficient funds for account\")",
+          "\t}",
+          "\tm.balances[accountID] = nextBalance",
+          "\tm.journal = append(m.journal, EntryRecord{",
+          "\t\tAccountID:  accountID,",
+          "\t\tDeltaCents: deltaCents,",
+          "\t\tSequence:   int64(len(m.journal) + 1),",
+          "\t})",
+          "\treturn nil",
+          "}",
+          "",
+          "func (m *MemoryLedger) Balance(accountID string) int64 {",
+          "\tm.mu.RLock()",
+          "\tdefer m.mu.RUnlock()",
+          "\treturn m.balances[accountID]",
+          "}",
+          "",
+          "func (m *MemoryLedger) HasAccount(accountID string) bool {",
+          "\tm.mu.RLock()",
+          "\tdefer m.mu.RUnlock()",
+          "\t_, ok := m.balances[accountID]",
+          "\treturn ok",
+          "}",
+          "",
+          "// Reverse posts the opposite of the last entry for an account.",
+          "func (m *MemoryLedger) Reverse(accountID string) error {",
+          "\tm.mu.RLock()",
+          "\tvar last *EntryRecord",
+          "\tfor i := len(m.journal) - 1; i >= 0; i-- {",
+          "\t\tif m.journal[i].AccountID == accountID {",
+          "\t\t\tlast = &m.journal[i]",
+          "\t\t\tbreak",
+          "\t\t}",
+          "\t}",
+          "\tm.mu.RUnlock()",
+          "\tif last == nil {",
+          "\t\treturn errors.New(\"nothing to reverse\")",
+          "\t}",
+          "\treturn m.PostEntry(accountID, -last.DeltaCents)",
+          "}",
+          "",
+          "func (m *MemoryLedger) SnapshotBalances() map[string]int64 {",
+          "\tm.mu.RLock()",
+          "\tdefer m.mu.RUnlock()",
+          "\tsnapshot := make(map[string]int64, len(m.balances))",
+          "\tfor k, v := range m.balances {",
+          "\t\tsnapshot[k] = v",
+          "\t}",
+          "\treturn snapshot",
+          "}",
+          "",
+          "// AuditMiddleware wraps a LedgerBackend to record entry counts without altering balances.",
+          "// Left unchanged in refactor commits to demonstrate interface bridge hops.",
+          "type AuditMiddleware struct {",
+          "\tnext  LedgerBackend",
+          "\tcount int",
+          "}",
+          "",
+          "func NewAuditMiddleware(next LedgerBackend) *AuditMiddleware {",
+          "\treturn &AuditMiddleware{next: next}",
+          "}",
+          "",
+          "func (a *AuditMiddleware) PostEntry(accountID string, deltaCents int64) error {",
+          "\ta.count++",
+          "\treturn a.next.PostEntry(accountID, deltaCents)",
+          "}",
+          "",
+          "func (a *AuditMiddleware) Balance(accountID string) int64 {",
+          "\treturn a.next.Balance(accountID)",
+          "}",
+          "",
+          "func (a *AuditMiddleware) HasAccount(accountID string) bool {",
+          "\treturn a.next.HasAccount(accountID)",
+          "}",
+          "",
+          "func (a *AuditMiddleware) EntryCount() int {",
+          "\treturn a.count",
+          "}"
+        ]
+      },
+      {
+        "path": "go/legacy.go",
+        "change": "removed",
+        "language": "go",
+        "is_test": false,
+        "is_generated": false,
+        "added": 0,
+        "removed": 10,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -1,10 +0,0 @@",
+            "old_start": 1,
+            "old_count": 10,
+            "new_start": 0,
+            "new_count": 0,
+            "lines": [
+              { "kind": "del", "old_line": 1, "text": "package ledger" },
+              { "kind": "del", "old_line": 2, "text": "" },
+              {
+                "kind": "del",
+                "old_line": 3,
+                "text": "// LegacyBalance predates LedgerBackend. Nothing calls it any more."
+              },
+              {
+                "kind": "del",
+                "old_line": 4,
+                "text": "func LegacyBalance(m *MemoryLedger, accountID string) int64 {"
+              },
+              {
+                "kind": "del",
+                "old_line": 5,
+                "text": "\treturn m.Balance(accountID)"
+              },
+              { "kind": "del", "old_line": 6, "text": "}" },
+              { "kind": "del", "old_line": 7, "text": "" },
+              {
+                "kind": "del",
+                "old_line": 8,
+                "text": "func legacyHasFunds(m *MemoryLedger, accountID string, cents int64) bool {"
+              },
+              {
+                "kind": "del",
+                "old_line": 9,
+                "text": "\treturn LegacyBalance(m, accountID) >= cents"
+              },
+              { "kind": "del", "old_line": 10, "text": "}" }
+            ]
+          }
+        ]
+      },
+      {
+        "path": "go/refund.go",
+        "change": "added",
+        "language": "go",
+        "is_test": false,
+        "is_generated": false,
+        "added": 58,
+        "removed": 0,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -0,0 +1,58 @@",
+            "old_start": 0,
+            "old_count": 0,
+            "new_start": 1,
+            "new_count": 58,
+            "lines": [
+              { "kind": "add", "new_line": 1, "text": "package ledger" },
+              { "kind": "add", "new_line": 2, "text": "" },
+              { "kind": "add", "new_line": 3, "text": "import \"errors\"" },
+              { "kind": "add", "new_line": 4, "text": "" },
+              {
+                "kind": "add",
+                "new_line": 5,
+                "text": "// RefundRequest undoes part or all of an earlier transfer."
+              },
+              {
+                "kind": "add",
+                "new_line": 6,
+                "text": "type RefundRequest struct {"
+              },
+              {
+                "kind": "add",
+                "new_line": 7,
+                "text": "\tOriginal    TransferReceipt"
+              },
+              { "kind": "add", "new_line": 8, "text": "\tFromAccount string" },
+              { "kind": "add", "new_line": 9, "text": "\tToAccount   string" },
+              { "kind": "add", "new_line": 10, "text": "\tAmountCents int64" },
+              { "kind": "add", "new_line": 11, "text": "}" },
+              { "kind": "add", "new_line": 12, "text": "" },
+              {
+                "kind": "add",
+                "new_line": 13,
+                "text": "func (s *TransferService) validateRefund(req RefundRequest) error {"
+              },
+              {
+                "kind": "add",
+                "new_line": 14,
+                "text": "\tif req.AmountCents <= 0 {"
+              },
+              {
+                "kind": "add",
+                "new_line": 15,
+                "text": "\t\treturn errors.New(\"refund amount must be positive\")"
+              },
+              { "kind": "add", "new_line": 16, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 17,
+                "text": "\tif req.AmountCents > req.Original.SettledCents {"
+              },
+              {
+                "kind": "add",
+                "new_line": 18,
+                "text": "\t\treturn errors.New(\"refund exceeds the settled amount\")"
+              },
+              { "kind": "add", "new_line": 19, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 20,
+                "text": "\tif err := s.ValidateAccount(req.FromAccount); err != nil {"
+              },
+              { "kind": "add", "new_line": 21, "text": "\t\treturn err" },
+              { "kind": "add", "new_line": 22, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 23,
+                "text": "\treturn s.ValidateAccount(req.ToAccount)"
+              },
+              { "kind": "add", "new_line": 24, "text": "}" },
+              { "kind": "add", "new_line": 25, "text": "" },
+              {
+                "kind": "add",
+                "new_line": 26,
+                "text": "// ExecuteRefund moves the money back and returns the platform fee share."
+              },
+              {
+                "kind": "add",
+                "new_line": 27,
+                "text": "func (s *TransferService) ExecuteRefund(req RefundRequest) (*TransferReceipt, error) {"
+              },
+              {
+                "kind": "add",
+                "new_line": 28,
+                "text": "\tif err := s.validateRefund(req); err != nil {"
+              },
+              { "kind": "add", "new_line": 29, "text": "\t\treturn nil, err" },
+              { "kind": "add", "new_line": 30, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 31,
+                "text": "\tfee := s.refundedFee(req)"
+              },
+              {
+                "kind": "add",
+                "new_line": 32,
+                "text": "\tif err := s.backend.PostEntry(req.ToAccount, -req.AmountCents); err != nil {"
+              },
+              { "kind": "add", "new_line": 33, "text": "\t\treturn nil, err" },
+              { "kind": "add", "new_line": 34, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 35,
+                "text": "\tif err := s.backend.PostEntry(req.FromAccount, req.AmountCents+fee); err != nil {"
+              },
+              { "kind": "add", "new_line": 36, "text": "\t\treturn nil, err" },
+              { "kind": "add", "new_line": 37, "text": "\t}" },
+              { "kind": "add", "new_line": 38, "text": "\tif fee > 0 {" },
+              {
+                "kind": "add",
+                "new_line": 39,
+                "text": "\t\tif err := s.backend.PostEntry(s.feeAccount, -fee); err != nil {"
+              },
+              {
+                "kind": "add",
+                "new_line": 40,
+                "text": "\t\t\treturn nil, err"
+              },
+              { "kind": "add", "new_line": 41, "text": "\t\t}" },
+              { "kind": "add", "new_line": 42, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 43,
+                "text": "\treturn &TransferReceipt{"
+              },
+              {
+                "kind": "add",
+                "new_line": 44,
+                "text": "\t\tReference:     req.Original.Reference,"
+              },
+              {
+                "kind": "add",
+                "new_line": 45,
+                "text": "\t\tAmountCents:   -req.AmountCents,"
+              },
+              {
+                "kind": "add",
+                "new_line": 46,
+                "text": "\t\tFeeCents:      -fee,"
+              },
+              {
+                "kind": "add",
+                "new_line": 47,
+                "text": "\t\tSettledCents:  -(req.AmountCents + fee),"
+              },
+              {
+                "kind": "add",
+                "new_line": 48,
+                "text": "\t\tSourceBalance: s.backend.Balance(req.FromAccount),"
+              },
+              {
+                "kind": "add",
+                "new_line": 49,
+                "text": "\t\tDestBalance:   s.backend.Balance(req.ToAccount),"
+              },
+              { "kind": "add", "new_line": 50, "text": "\t}, nil" },
+              { "kind": "add", "new_line": 51, "text": "}" },
+              { "kind": "add", "new_line": 52, "text": "" },
+              {
+                "kind": "add",
+                "new_line": 53,
+                "text": "func (s *TransferService) refundedFee(req RefundRequest) int64 {"
+              },
+              {
+                "kind": "add",
+                "new_line": 54,
+                "text": "\tif req.Original.SettledCents == 0 {"
+              },
+              { "kind": "add", "new_line": 55, "text": "\t\treturn 0" },
+              { "kind": "add", "new_line": 56, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 57,
+                "text": "\treturn s.ComputeTransferFee(req.AmountCents)"
+              },
+              { "kind": "add", "new_line": 58, "text": "}" }
+            ]
+          }
+        ],
+        "new_lines": [
+          "package ledger",
+          "",
+          "import \"errors\"",
+          "",
+          "// RefundRequest undoes part or all of an earlier transfer.",
+          "type RefundRequest struct {",
+          "\tOriginal    TransferReceipt",
+          "\tFromAccount string",
+          "\tToAccount   string",
+          "\tAmountCents int64",
+          "}",
+          "",
+          "func (s *TransferService) validateRefund(req RefundRequest) error {",
+          "\tif req.AmountCents <= 0 {",
+          "\t\treturn errors.New(\"refund amount must be positive\")",
+          "\t}",
+          "\tif req.AmountCents > req.Original.SettledCents {",
+          "\t\treturn errors.New(\"refund exceeds the settled amount\")",
+          "\t}",
+          "\tif err := s.ValidateAccount(req.FromAccount); err != nil {",
+          "\t\treturn err",
+          "\t}",
+          "\treturn s.ValidateAccount(req.ToAccount)",
+          "}",
+          "",
+          "// ExecuteRefund moves the money back and returns the platform fee share.",
+          "func (s *TransferService) ExecuteRefund(req RefundRequest) (*TransferReceipt, error) {",
+          "\tif err := s.validateRefund(req); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tfee := s.refundedFee(req)",
+          "\tif err := s.backend.PostEntry(req.ToAccount, -req.AmountCents); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif err := s.backend.PostEntry(req.FromAccount, req.AmountCents+fee); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif fee > 0 {",
+          "\t\tif err := s.backend.PostEntry(s.feeAccount, -fee); err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t}",
+          "\treturn &TransferReceipt{",
+          "\t\tReference:     req.Original.Reference,",
+          "\t\tAmountCents:   -req.AmountCents,",
+          "\t\tFeeCents:      -fee,",
+          "\t\tSettledCents:  -(req.AmountCents + fee),",
+          "\t\tSourceBalance: s.backend.Balance(req.FromAccount),",
+          "\t\tDestBalance:   s.backend.Balance(req.ToAccount),",
+          "\t}, nil",
+          "}",
+          "",
+          "func (s *TransferService) refundedFee(req RefundRequest) int64 {",
+          "\tif req.Original.SettledCents == 0 {",
+          "\t\treturn 0",
+          "\t}",
+          "\treturn s.ComputeTransferFee(req.AmountCents)",
+          "}"
+        ]
+      },
+      {
+        "path": "go/service.go",
+        "change": "modified",
+        "language": "go",
+        "is_test": false,
+        "is_generated": false,
+        "added": 5,
+        "removed": 2,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -110,8 +110,11 @@ func (s *TransferService) ExecuteTransfer(req TransferRequest) (*TransferReceipt",
+            "old_start": 110,
+            "old_count": 8,
+            "new_start": 110,
+            "new_count": 11,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 110,
+                "new_line": 110,
+                "text": "\tif err := s.ValidateAccount(req.ToAccount); err != nil {"
+              },
+              {
+                "kind": "context",
+                "old_line": 111,
+                "new_line": 111,
+                "text": "\t\treturn nil, err"
+              },
+              {
+                "kind": "context",
+                "old_line": 112,
+                "new_line": 112,
+                "text": "\t}"
+              },
+              {
+                "kind": "del",
+                "old_line": 113,
+                "text": "\tfee := s.ComputeTransferFee(req.AmountCents)"
+              },
+              {
+                "kind": "del",
+                "old_line": 114,
+                "text": "\tsettled := req.AmountCents - fee"
+              },
+              {
+                "kind": "add",
+                "new_line": 113,
+                "text": "\tquote, err := s.EstimateNetTransfer(req.AmountCents, req.Currency)"
+              },
+              { "kind": "add", "new_line": 114, "text": "\tif err != nil {" },
+              { "kind": "add", "new_line": 115, "text": "\t\treturn nil, err" },
+              { "kind": "add", "new_line": 116, "text": "\t}" },
+              {
+                "kind": "add",
+                "new_line": 117,
+                "text": "\tfee, settled := quote.FeeCents, quote.SettledCents"
+              },
+              {
+                "kind": "context",
+                "old_line": 115,
+                "new_line": 118,
+                "text": ""
+              },
+              {
+                "kind": "context",
+                "old_line": 116,
+                "new_line": 119,
+                "text": "\tif err := s.backend.PostEntry(req.FromAccount, -req.AmountCents); err != nil {"
+              },
+              {
+                "kind": "context",
+                "old_line": 117,
+                "new_line": 120,
+                "text": "\t\treturn nil, err"
+              }
+            ]
+          }
+        ],
+        "new_lines": [
+          "package ledger",
+          "",
+          "import (",
+          "\t\"errors\"",
+          "\t\"strings\"",
+          ")",
+          "",
+          "type TransferRequest struct {",
+          "\tFromAccount string",
+          "\tToAccount   string",
+          "\tAmountCents int64",
+          "\tCurrency    string",
+          "\tReference   string",
+          "}",
+          "",
+          "type TransferReceipt struct {",
+          "\tReference     string",
+          "\tAmountCents   int64",
+          "\tFeeCents      int64",
+          "\tSettledCents  int64",
+          "\tSourceBalance int64",
+          "\tDestBalance   int64",
+          "}",
+          "",
+          "type BatchTransferSummary struct {",
+          "\tCompleted int",
+          "\tTotalSent int64",
+          "\tTotalFees int64",
+          "\tReceipts  []*TransferReceipt",
+          "}",
+          "",
+          "type TransferQuote struct {",
+          "\tAmountCents  int64",
+          "\tFeeCents     int64",
+          "\tSettledCents int64",
+          "\tCurrency     string",
+          "}",
+          "",
+          "type TransferService struct {",
+          "\tbackend    LedgerBackend",
+          "\tfeeBps     int64",
+          "\tfeeAccount string",
+          "}",
+          "",
+          "func NewTransferService(backend LedgerBackend) *TransferService {",
+          "\treturn &TransferService{",
+          "\t\tbackend:    backend,",
+          "\t\tfeeBps:     50,",
+          "\t\tfeeAccount: \"acct_platform_fees\",",
+          "\t}",
+          "}",
+          "",
+          "func (s *TransferService) ValidateAccount(accountID string) error {",
+          "\ttrimmed := strings.TrimSpace(accountID)",
+          "\tif len(trimmed) < 4 {",
+          "\t\treturn errors.New(\"account id too short\")",
+          "\t}",
+          "\tif !strings.HasPrefix(trimmed, \"acct_\") {",
+          "\t\treturn errors.New(\"account id must start with acct_\")",
+          "\t}",
+          "\treturn nil",
+          "}",
+          "",
+          "func (s *TransferService) ValidateCurrency(currency string) error {",
+          "\tswitch strings.ToUpper(strings.TrimSpace(currency)) {",
+          "\tcase \"USD\", \"EUR\", \"GBP\", \"JPY\":",
+          "\t\treturn nil",
+          "\tdefault:",
+          "\t\treturn errors.New(\"unsupported settlement currency\")",
+          "\t}",
+          "}",
+          "",
+          "// ComputeTransferFee applies half-up rounding on basis-point fees.",
+          "func (s *TransferService) ComputeTransferFee(amountCents int64) int64 {",
+          "\tif amountCents <= 0 {",
+          "\t\treturn 0",
+          "\t}",
+          "\treturn (amountCents*s.feeBps + 5000) / 10000",
+          "}",
+          "",
+          "func (s *TransferService) EstimateNetTransfer(amountCents int64, currency string) (TransferQuote, error) {",
+          "\tif amountCents <= 0 {",
+          "\t\treturn TransferQuote{}, errors.New(\"transfer amount must be positive\")",
+          "\t}",
+          "\tif err := s.ValidateCurrency(currency); err != nil {",
+          "\t\treturn TransferQuote{}, err",
+          "\t}",
+          "\tfee := s.ComputeTransferFee(amountCents)",
+          "\treturn TransferQuote{",
+          "\t\tAmountCents:  amountCents,",
+          "\t\tFeeCents:     fee,",
+          "\t\tSettledCents: amountCents - fee,",
+          "\t\tCurrency:     strings.ToUpper(strings.TrimSpace(currency)),",
+          "\t}, nil",
+          "}",
+          "",
+          "func (s *TransferService) ExecuteTransfer(req TransferRequest) (*TransferReceipt, error) {",
+          "\tif req.AmountCents <= 0 {",
+          "\t\treturn nil, errors.New(\"transfer amount must be positive\")",
+          "\t}",
+          "\tif req.FromAccount == req.ToAccount {",
+          "\t\treturn nil, errors.New(\"source and destination accounts must differ\")",
+          "\t}",
+          "\tif err := s.ValidateCurrency(req.Currency); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif err := s.ValidateAccount(req.FromAccount); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif err := s.ValidateAccount(req.ToAccount); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tquote, err := s.EstimateNetTransfer(req.AmountCents, req.Currency)",
+          "\tif err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tfee, settled := quote.FeeCents, quote.SettledCents",
+          "",
+          "\tif err := s.backend.PostEntry(req.FromAccount, -req.AmountCents); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif err := s.backend.PostEntry(req.ToAccount, settled); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif fee > 0 {",
+          "\t\tif err := s.backend.PostEntry(s.feeAccount, fee); err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t}",
+          "",
+          "\treturn &TransferReceipt{",
+          "\t\tReference:     req.Reference,",
+          "\t\tAmountCents:   req.AmountCents,",
+          "\t\tFeeCents:      fee,",
+          "\t\tSettledCents:  settled,",
+          "\t\tSourceBalance: s.backend.Balance(req.FromAccount),",
+          "\t\tDestBalance:   s.backend.Balance(req.ToAccount),",
+          "\t}, nil",
+          "}",
+          "",
+          "func (s *TransferService) ExecuteBatchTransfers(reqs []TransferRequest) (*BatchTransferSummary, error) {",
+          "\tsummary := &BatchTransferSummary{",
+          "\t\tReceipts: make([]*TransferReceipt, 0, len(reqs)),",
+          "\t}",
+          "\tfor _, req := range reqs {",
+          "\t\tif req.FromAccount == req.ToAccount {",
+          "\t\t\treturn nil, errors.New(\"batch contains self-transfer\")",
+          "\t\t}",
+          "\t\tif err := s.ValidateCurrency(req.Currency); err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t\tif err := s.ValidateAccount(req.FromAccount); err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t\tif err := s.ValidateAccount(req.ToAccount); err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t}",
+          "\tfor _, req := range reqs {",
+          "\t\treceipt, err := s.ExecuteTransfer(req)",
+          "\t\tif err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t\tsummary.Completed++",
+          "\t\tsummary.TotalSent += receipt.AmountCents",
+          "\t\tsummary.TotalFees += receipt.FeeCents",
+          "\t\tsummary.Receipts = append(summary.Receipts, receipt)",
+          "\t}",
+          "\treturn summary, nil",
+          "}"
+        ]
+      },
+      {
+        "path": "python/fee_table.py",
+        "old_path": "python/fees.py",
+        "change": "renamed",
+        "language": "python",
+        "is_test": false,
+        "is_generated": false,
+        "added": 1,
+        "removed": 0,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -2,6 +2,7 @@ FEE_TABLE_BPS = {",
+            "old_start": 2,
+            "old_count": 6,
+            "new_start": 2,
+            "new_count": 7,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 2,
+                "new_line": 2,
+                "text": "    \"card\": 290,"
+              },
+              {
+                "kind": "context",
+                "old_line": 3,
+                "new_line": 3,
+                "text": "    \"ach\": 80,"
+              },
+              {
+                "kind": "context",
+                "old_line": 4,
+                "new_line": 4,
+                "text": "    \"wire\": 45,"
+              },
+              { "kind": "add", "new_line": 5, "text": "    \"sepa\": 35," },
+              { "kind": "context", "old_line": 5, "new_line": 6, "text": "}" },
+              { "kind": "context", "old_line": 6, "new_line": 7, "text": "" },
+              { "kind": "context", "old_line": 7, "new_line": 8, "text": "" }
+            ]
+          }
+        ],
+        "new_lines": [
+          "FEE_TABLE_BPS = {",
+          "    \"card\": 290,",
+          "    \"ach\": 80,",
+          "    \"wire\": 45,",
+          "    \"sepa\": 35,",
+          "}",
+          "",
+          "",
+          "def fee_bps_for(channel: str) -> int:",
+          "    return FEE_TABLE_BPS.get(channel.lower(), 300)",
+          "",
+          "",
+          "def fee_cents(amount_cents: int, channel: str) -> int:",
+          "    return (amount_cents * fee_bps_for(channel)) // 10_000"
+        ]
+      },
+      {
+        "path": "python/router.py",
+        "change": "modified",
+        "language": "python",
+        "is_test": false,
+        "is_generated": false,
+        "added": 4,
+        "removed": 1,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -100,5 +100,8 @@ class PaymentRouter:",
+            "old_start": 100,
+            "old_count": 5,
+            "new_start": 100,
+            "new_count": 8,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 100,
+                "new_line": 100,
+                "text": "    def estimate_fee_breakdown(self, amount_cents: int, region: str) -> Tuple[str, int]:"
+              },
+              {
+                "kind": "context",
+                "old_line": 101,
+                "new_line": 101,
+                "text": "        ranked = self._rank_channels(region)"
+              },
+              {
+                "kind": "context",
+                "old_line": 102,
+                "new_line": 102,
+                "text": "        chosen = ranked[0]"
+              },
+              {
+                "kind": "del",
+                "old_line": 103,
+                "text": "        fee_cents = (amount_cents * chosen.fee_bps) // 10_000"
+              },
+              {
+                "kind": "add",
+                "new_line": 103,
+                "text": "        fee_cents = self._fee_for(amount_cents, chosen)"
+              },
+              {
+                "kind": "context",
+                "old_line": 104,
+                "new_line": 104,
+                "text": "        return chosen.name, fee_cents"
+              },
+              { "kind": "add", "new_line": 105, "text": "" },
+              {
+                "kind": "add",
+                "new_line": 106,
+                "text": "    def _fee_for(self, amount_cents: int, channel: ChannelOption) -> int:"
+              },
+              {
+                "kind": "add",
+                "new_line": 107,
+                "text": "        return max(1, (amount_cents * channel.fee_bps) // 10_000)"
+              }
+            ]
+          }
+        ],
+        "new_lines": [
+          "from dataclasses import dataclass",
+          "from functools import wraps",
+          "from typing import Callable, Iterable, List, Tuple",
+          "",
+          "from risk import RiskAssessment, RiskPolicy, evaluate_risk",
+          "",
+          "",
+          "def trace_route(fn: Callable):",
+          "    @wraps(fn)",
+          "    def wrapper(*args, **kwargs):",
+          "        return fn(*args, **kwargs)",
+          "",
+          "    return wrapper",
+          "",
+          "",
+          "@dataclass(frozen=True)",
+          "class ChannelOption:",
+          "    name: str",
+          "    region: str",
+          "    fee_bps: int",
+          "    priority: int",
+          "    supports_cross_border: bool = True",
+          "",
+          "",
+          "@dataclass(frozen=True)",
+          "class RouteDecision:",
+          "    channel: str",
+          "    route_key: str",
+          "    assessment: RiskAssessment",
+          "    estimated_fee_cents: int = 0",
+          "",
+          "",
+          "def format_route_key(region: str, channel: str, currency: str) -> str:",
+          "    return f\"{region.lower()}:{channel.lower()}:{currency.upper()}\"",
+          "",
+          "",
+          "class PaymentRouter:",
+          "    def __init__(self, policy: RiskPolicy, channels: List[ChannelOption]) -> None:",
+          "        self._policy = policy",
+          "        self._channels = list(channels)",
+          "",
+          "    def _rank_channels(self, region: str, cross_border: bool = False) -> List[ChannelOption]:",
+          "        eligible = [",
+          "            c",
+          "            for c in self._channels",
+          "            if (not cross_border or c.supports_cross_border)",
+          "        ]",
+          "        matching = [c for c in eligible if c.region == region]",
+          "        candidates = matching if matching else eligible",
+          "        return sorted(candidates, key=lambda c: (c.priority, c.fee_bps, c.name))",
+          "",
+          "    @trace_route",
+          "    def select_channel(",
+          "        self,",
+          "        amount_cents: int,",
+          "        currency: str,",
+          "        country_code: str,",
+          "        recent_tx_count: int = 0,",
+          "    ) -> RouteDecision:",
+          "        assessment = evaluate_risk(",
+          "            self._policy,",
+          "            amount_cents=amount_cents,",
+          "            country_code=country_code,",
+          "            recent_tx_count=recent_tx_count,",
+          "        )",
+          "        if assessment.decision == \"BLOCK\":",
+          "            return RouteDecision(",
+          "                channel=\"none\",",
+          "                route_key=format_route_key(\"blocked\", \"reject\", currency),",
+          "                assessment=assessment,",
+          "                estimated_fee_cents=0,",
+          "            )",
+          "",
+          "        ranked = self._rank_channels(country_code.upper(), cross_border=assessment.cross_border)",
+          "        chosen = ranked[0]",
+          "        fee_cents = (amount_cents * chosen.fee_bps) // 10_000",
+          "        return RouteDecision(",
+          "            channel=chosen.name,",
+          "            route_key=format_route_key(chosen.region, chosen.name, currency),",
+          "            assessment=assessment,",
+          "            estimated_fee_cents=fee_cents,",
+          "        )",
+          "",
+          "    def route_batch(",
+          "        self,",
+          "        requests: Iterable[Tuple[int, str, str]],",
+          "    ) -> List[RouteDecision]:",
+          "        decisions: List[RouteDecision] = []",
+          "        for idx, (amount_cents, currency, country_code) in enumerate(requests):",
+          "            decisions.append(",
+          "                self.select_channel(",
+          "                    amount_cents=amount_cents,",
+          "                    currency=currency,",
+          "                    country_code=country_code,",
+          "                    recent_tx_count=idx,",
+          "                )",
+          "            )",
+          "        return decisions",
+          "",
+          "    def estimate_fee_breakdown(self, amount_cents: int, region: str) -> Tuple[str, int]:",
+          "        ranked = self._rank_channels(region)",
+          "        chosen = ranked[0]",
+          "        fee_cents = self._fee_for(amount_cents, chosen)",
+          "        return chosen.name, fee_cents",
+          "",
+          "    def _fee_for(self, amount_cents: int, channel: ChannelOption) -> int:",
+          "        return max(1, (amount_cents * channel.fee_bps) // 10_000)"
+        ]
+      },
+      {
+        "path": "rust/pricing.rs",
+        "change": "modified",
+        "language": "rust",
+        "is_test": false,
+        "is_generated": false,
+        "added": 2,
+        "removed": 1,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -45,7 +45,8 @@ pub fn apply_tier_discount(subtotal_cents: i64, merchant_tier: u8) -> i64 {",
+            "old_start": 45,
+            "old_count": 7,
+            "new_start": 45,
+            "new_count": 8,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 45,
+                "new_line": 45,
+                "text": "    let discount_bps: i64 = match merchant_tier {"
+              },
+              {
+                "kind": "context",
+                "old_line": 46,
+                "new_line": 46,
+                "text": "        0 => 0,"
+              },
+              {
+                "kind": "context",
+                "old_line": 47,
+                "new_line": 47,
+                "text": "        1 => 150,"
+              },
+              { "kind": "del", "old_line": 48, "text": "        2 => 275," },
+              { "kind": "add", "new_line": 48, "text": "        2 => 300," },
+              { "kind": "add", "new_line": 49, "text": "        3 => 350," },
+              {
+                "kind": "context",
+                "old_line": 49,
+                "new_line": 50,
+                "text": "        _ => 400,"
+              },
+              {
+                "kind": "context",
+                "old_line": 50,
+                "new_line": 51,
+                "text": "    };"
+              },
+              {
+                "kind": "context",
+                "old_line": 51,
+                "new_line": 52,
+                "text": "    let discount = round_bps_amount(subtotal_cents, discount_bps);"
+              }
+            ]
+          }
+        ],
+        "new_lines": [
+          "use crate::pipeline::OrderItem;",
+          "",
+          "const CROSS_BORDER_UPLIFT_BPS: i64 = 125;",
+          "const MIN_CROSS_BORDER_SURCHARGE_CENTS: i64 = 50;",
+          "",
+          "#[derive(Debug, Clone, PartialEq, Eq)]",
+          "pub struct SurchargeBreakdown {",
+          "    pub base_fee_cents: i64,",
+          "    pub cross_border_fee_cents: i64,",
+          "    pub total_surcharge_cents: i64,",
+          "}",
+          "",
+          "pub fn compute_subtotal(items: &[OrderItem]) -> i64 {",
+          "    items",
+          "        .iter()",
+          "        .map(|item| item.unit_price_cents.saturating_mul(item.quantity))",
+          "        .sum()",
+          "}",
+          "",
+          "pub fn compute_taxable_subtotal(items: &[OrderItem]) -> i64 {",
+          "    items",
+          "        .iter()",
+          "        .filter(|item| item.taxable)",
+          "        .map(|item| item.unit_price_cents.saturating_mul(item.quantity))",
+          "        .sum()",
+          "}",
+          "",
+          "/// Computes `amount * bps / 10_000` using half-up rounding instead of truncation.",
+          "pub fn round_bps_amount(amount_cents: i64, bps: i64) -> i64 {",
+          "    if amount_cents == 0 || bps == 0 {",
+          "        return 0;",
+          "    }",
+          "    let scaled = amount_cents.saturating_mul(bps);",
+          "    if scaled >= 0 {",
+          "        (scaled + 5_000) / 10_000",
+          "    } else {",
+          "        (scaled - 5_000) / 10_000",
+          "    }",
+          "}",
+          "",
+          "pub fn apply_tier_discount(subtotal_cents: i64, merchant_tier: u8) -> i64 {",
+          "    if subtotal_cents <= 0 {",
+          "        return 0;",
+          "    }",
+          "    let discount_bps: i64 = match merchant_tier {",
+          "        0 => 0,",
+          "        1 => 150,",
+          "        2 => 300,",
+          "        3 => 350,",
+          "        _ => 400,",
+          "    };",
+          "    let discount = round_bps_amount(subtotal_cents, discount_bps);",
+          "    subtotal_cents - discount",
+          "}",
+          "",
+          "pub fn compute_surcharge_breakdown(",
+          "    amount_cents: i64,",
+          "    fee_bps: u32,",
+          "    cross_border: bool,",
+          ") -> SurchargeBreakdown {",
+          "    if amount_cents <= 0 {",
+          "        return SurchargeBreakdown {",
+          "            base_fee_cents: 0,",
+          "            cross_border_fee_cents: 0,",
+          "            total_surcharge_cents: 0,",
+          "        };",
+          "    }",
+          "    let base_fee_cents = round_bps_amount(amount_cents, i64::from(fee_bps));",
+          "    let cross_border_fee_cents = if cross_border {",
+          "        round_bps_amount(amount_cents, CROSS_BORDER_UPLIFT_BPS)",
+          "            .max(MIN_CROSS_BORDER_SURCHARGE_CENTS)",
+          "    } else {",
+          "        0",
+          "    };",
+          "    SurchargeBreakdown {",
+          "        base_fee_cents,",
+          "        cross_border_fee_cents,",
+          "        total_surcharge_cents: base_fee_cents + cross_border_fee_cents,",
+          "    }",
+          "}",
+          "",
+          "pub fn compute_surcharge(amount_cents: i64, fee_bps: u32, cross_border: bool) -> i64 {",
+          "    compute_surcharge_breakdown(amount_cents, fee_bps, cross_border).total_surcharge_cents",
+          "}",
+          "",
+          "pub fn estimate_fx_spread(amount_cents: i64, spread_bps: u32) -> i64 {",
+          "    if amount_cents <= 0 || spread_bps == 0 {",
+          "        return 0;",
+          "    }",
+          "    round_bps_amount(amount_cents, i64::from(spread_bps))",
+          "}",
+          "",
+          "/// Rounds `amount_cents` to the nearest multiple of `step` using half-away-from-zero semantics.",
+          "pub fn round_minor_units(amount_cents: i64, step: i64) -> i64 {",
+          "    if step <= 1 {",
+          "        return amount_cents;",
+          "    }",
+          "    let half = step / 2;",
+          "    if amount_cents >= 0 {",
+          "        ((amount_cents + half) / step) * step",
+          "    } else {",
+          "        ((amount_cents - half) / step) * step",
+          "    }",
+          "}"
+        ]
+      },
+      {
+        "path": "win/crlf.txt",
+        "change": "modified",
+        "language": "other",
+        "is_test": false,
+        "is_generated": false,
+        "added": 1,
+        "removed": 1,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -1,3 +1,3 @@",
+            "old_start": 1,
+            "old_count": 3,
+            "new_start": 1,
+            "new_count": 3,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 1,
+                "new_line": 1,
+                "text": "first line"
+              },
+              { "kind": "del", "old_line": 2, "text": "second line" },
+              { "kind": "add", "new_line": 2, "text": "second line, edited" },
+              {
+                "kind": "context",
+                "old_line": 3,
+                "new_line": 3,
+                "text": "third line"
+              }
+            ]
+          }
+        ],
+        "new_lines": ["first line", "second line, edited", "third line"]
+      }
+    ],
+    "functions_dag": {
+      "nodes": [
+        {
+          "id": "go/ledger.go::AuditMiddleware.EntryCount",
+          "kind": "callable",
+          "name": "EntryCount",
+          "qualified_name": "go/ledger.go::AuditMiddleware.EntryCount",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 135,
+          "end_line": 137,
+          "old_start_line": 121,
+          "old_end_line": 123,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "() -> int"
+        },
+        {
+          "id": "go/ledger.go::MemoryLedger.Balance",
+          "kind": "callable",
+          "name": "Balance",
+          "qualified_name": "go/ledger.go::MemoryLedger.Balance",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 71,
+          "end_line": 75,
+          "old_start_line": 68,
+          "old_end_line": 72,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(accountID: string) -> int64"
+        },
+        {
+          "id": "go/ledger.go::MemoryLedger.HasAccount",
+          "kind": "callable",
+          "name": "HasAccount",
+          "qualified_name": "go/ledger.go::MemoryLedger.HasAccount",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 77,
+          "end_line": 82,
+          "old_start_line": 74,
+          "old_end_line": 79,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(accountID: string) -> bool"
+        },
+        {
+          "id": "go/ledger.go::MemoryLedger.PostEntry",
+          "kind": "callable",
+          "name": "PostEntry",
+          "qualified_name": "go/ledger.go::MemoryLedger.PostEntry",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 49,
+          "end_line": 69,
+          "old_start_line": 46,
+          "old_end_line": 66,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "externals": [
+            {
+              "id": "ext::errors.New",
+              "kind": "stdlib",
+              "origin": "errors",
+              "target": "errors.New"
+            },
+            {
+              "id": "ext::sync.RWMutex.Lock",
+              "kind": "stdlib",
+              "origin": "sync",
+              "target": "sync.RWMutex.Lock"
+            },
+            {
+              "id": "ext::sync.RWMutex.Unlock",
+              "kind": "stdlib",
+              "origin": "sync",
+              "target": "sync.RWMutex.Unlock"
+            }
+          ],
+          "signature": "(accountID: string, deltaCents: int64) -> error",
+          "internal_calls": [
+            {
+              "line": 51,
+              "old_line": 48,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 56,
+              "old_line": 53,
+              "target_id": "ext::sync.RWMutex.Lock",
+              "target_name": "sync.RWMutex.Lock",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 57,
+              "old_line": 54,
+              "target_id": "ext::sync.RWMutex.Unlock",
+              "target_name": "sync.RWMutex.Unlock",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 60,
+              "old_line": 51,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/ledger.go::MemoryLedger.Reverse",
+          "kind": "callable",
+          "name": "Reverse",
+          "qualified_name": "go/ledger.go::MemoryLedger.Reverse",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 85,
+          "end_line": 99,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "externals": [
+            {
+              "id": "ext::errors.New",
+              "kind": "stdlib",
+              "origin": "errors",
+              "target": "errors.New"
+            },
+            {
+              "id": "ext::sync.RWMutex.RLock",
+              "kind": "stdlib",
+              "origin": "sync",
+              "target": "sync.RWMutex.RLock"
+            },
+            {
+              "id": "ext::sync.RWMutex.RUnlock",
+              "kind": "stdlib",
+              "origin": "sync",
+              "target": "sync.RWMutex.RUnlock"
+            }
+          ],
+          "signature": "(accountID: string) -> error",
+          "internal_calls": [
+            {
+              "line": 86,
+              "target_id": "ext::sync.RWMutex.RLock",
+              "target_name": "sync.RWMutex.RLock",
+              "dispatch": "external",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 94,
+              "target_id": "ext::sync.RWMutex.RUnlock",
+              "target_name": "sync.RWMutex.RUnlock",
+              "dispatch": "external",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 96,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 98,
+              "target_id": "go/ledger.go::MemoryLedger.PostEntry",
+              "target_name": "go/ledger.go::MemoryLedger.PostEntry",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/ledger.go::MemoryLedger.SnapshotBalances",
+          "kind": "callable",
+          "name": "SnapshotBalances",
+          "qualified_name": "go/ledger.go::MemoryLedger.SnapshotBalances",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 101,
+          "end_line": 109,
+          "old_start_line": 87,
+          "old_end_line": 95,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "() -> map[string]int64"
+        },
+        {
+          "id": "go/ledger.go::ledger.NewAuditMiddleware",
+          "kind": "callable",
+          "name": "NewAuditMiddleware",
+          "qualified_name": "go/ledger.go::ledger.NewAuditMiddleware",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 118,
+          "end_line": 120,
+          "old_start_line": 104,
+          "old_end_line": 106,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(next: LedgerBackend) -> *AuditMiddleware"
+        },
+        {
+          "id": "go/ledger.go::ledger.NewMemoryLedger",
+          "kind": "callable",
+          "name": "NewMemoryLedger",
+          "qualified_name": "go/ledger.go::ledger.NewMemoryLedger",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 33,
+          "end_line": 39,
+          "old_start_line": 30,
+          "old_end_line": 36,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "() -> *MemoryLedger"
+        },
+        {
+          "id": "go/ledger.go::ledger.NewStrictMemoryLedger",
+          "kind": "callable",
+          "name": "NewStrictMemoryLedger",
+          "qualified_name": "go/ledger.go::ledger.NewStrictMemoryLedger",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 41,
+          "end_line": 47,
+          "old_start_line": 38,
+          "old_end_line": 44,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "() -> *MemoryLedger"
+        },
+        {
+          "id": "go/ledger.go::ledger.module-init",
+          "kind": "callable",
+          "name": "module-init",
+          "qualified_name": "go/ledger.go::ledger.module-init",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 9,
+          "end_line": 9,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_initializer": true,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "externals": [
+            {
+              "id": "ext::errors.New",
+              "kind": "stdlib",
+              "origin": "errors",
+              "target": "errors.New"
+            }
+          ],
+          "signature": "()",
+          "internal_calls": [
+            {
+              "line": 9,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "added",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/refund.go::TransferService.ExecuteRefund",
+          "kind": "callable",
+          "name": "ExecuteRefund",
+          "qualified_name": "go/refund.go::TransferService.ExecuteRefund",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 27,
+          "end_line": 51,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "signature": "(req: RefundRequest) -> (*TransferReceipt, error)",
+          "internal_calls": [
+            {
+              "line": 28,
+              "target_id": "go/refund.go::TransferService.validateRefund",
+              "target_name": "go/refund.go::TransferService.validateRefund",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 31,
+              "target_id": "go/refund.go::TransferService.refundedFee",
+              "target_name": "go/refund.go::TransferService.refundedFee",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 32,
+              "target_id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "target_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 35,
+              "target_id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "target_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 39,
+              "target_id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "target_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 48,
+              "target_id": "scc::go/ledger.go::LedgerBackend.Balance",
+              "target_name": "scc::go/ledger.go::LedgerBackend.Balance",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 49,
+              "target_id": "scc::go/ledger.go::LedgerBackend.Balance",
+              "target_name": "scc::go/ledger.go::LedgerBackend.Balance",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/refund.go::TransferService.refundedFee",
+          "kind": "callable",
+          "name": "refundedFee",
+          "qualified_name": "go/refund.go::TransferService.refundedFee",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 53,
+          "end_line": 58,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "signature": "(req: RefundRequest) -> int64",
+          "internal_calls": [
+            {
+              "line": 57,
+              "target_id": "go/service.go::TransferService.ComputeTransferFee",
+              "target_name": "go/service.go::TransferService.ComputeTransferFee",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/refund.go::TransferService.validateRefund",
+          "kind": "callable",
+          "name": "validateRefund",
+          "qualified_name": "go/refund.go::TransferService.validateRefund",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 13,
+          "end_line": 24,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "externals": [
+            {
+              "id": "ext::errors.New",
+              "kind": "stdlib",
+              "origin": "errors",
+              "target": "errors.New"
+            }
+          ],
+          "signature": "(req: RefundRequest) -> error",
+          "internal_calls": [
+            {
+              "line": 15,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 18,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 20,
+              "target_id": "go/service.go::TransferService.ValidateAccount",
+              "target_name": "go/service.go::TransferService.ValidateAccount",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 23,
+              "target_id": "go/service.go::TransferService.ValidateAccount",
+              "target_name": "go/service.go::TransferService.ValidateAccount",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::TransferService.ComputeTransferFee",
+          "kind": "callable",
+          "name": "ComputeTransferFee",
+          "qualified_name": "go/service.go::TransferService.ComputeTransferFee",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 74,
+          "end_line": 79,
+          "old_start_line": 74,
+          "old_end_line": 79,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amountCents: int64) -> int64"
+        },
+        {
+          "id": "go/service.go::TransferService.EstimateNetTransfer",
+          "kind": "callable",
+          "name": "EstimateNetTransfer",
+          "qualified_name": "go/service.go::TransferService.EstimateNetTransfer",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 81,
+          "end_line": 95,
+          "old_start_line": 81,
+          "old_end_line": 95,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amountCents: int64, currency: string) -> (TransferQuote, error)"
+        },
+        {
+          "id": "go/service.go::TransferService.ExecuteBatchTransfers",
+          "kind": "callable",
+          "name": "ExecuteBatchTransfers",
+          "qualified_name": "go/service.go::TransferService.ExecuteBatchTransfers",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 141,
+          "end_line": 170,
+          "old_start_line": 138,
+          "old_end_line": 167,
+          "topo_layer": 4,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(reqs: []TransferRequest) -> (*BatchTransferSummary, error)"
+        },
+        {
+          "id": "go/service.go::TransferService.ExecuteTransfer",
+          "kind": "callable",
+          "name": "ExecuteTransfer",
+          "qualified_name": "go/service.go::TransferService.ExecuteTransfer",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 97,
+          "end_line": 139,
+          "old_start_line": 97,
+          "old_end_line": 136,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "externals": [
+            {
+              "id": "ext::errors.New",
+              "kind": "stdlib",
+              "origin": "errors",
+              "target": "errors.New"
+            }
+          ],
+          "signature": "(req: TransferRequest) -> (*TransferReceipt, error)",
+          "internal_calls": [
+            {
+              "line": 99,
+              "old_line": 99,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 102,
+              "old_line": 102,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 104,
+              "old_line": 104,
+              "target_id": "go/service.go::TransferService.ValidateCurrency",
+              "target_name": "go/service.go::TransferService.ValidateCurrency",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 107,
+              "old_line": 107,
+              "target_id": "go/service.go::TransferService.ValidateAccount",
+              "target_name": "go/service.go::TransferService.ValidateAccount",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 110,
+              "old_line": 110,
+              "target_id": "go/service.go::TransferService.ValidateAccount",
+              "target_name": "go/service.go::TransferService.ValidateAccount",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "old_line": 113,
+              "target_id": "go/service.go::TransferService.ComputeTransferFee",
+              "target_name": "go/service.go::TransferService.ComputeTransferFee",
+              "dispatch": "direct",
+              "status": "removed",
+              "confidence": "certain"
+            },
+            {
+              "line": 113,
+              "target_id": "go/service.go::TransferService.EstimateNetTransfer",
+              "target_name": "go/service.go::TransferService.EstimateNetTransfer",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            },
+            {
+              "line": 119,
+              "old_line": 116,
+              "target_id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "target_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 122,
+              "old_line": 119,
+              "target_id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "target_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 126,
+              "old_line": 123,
+              "target_id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "target_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 136,
+              "old_line": 133,
+              "target_id": "scc::go/ledger.go::LedgerBackend.Balance",
+              "target_name": "scc::go/ledger.go::LedgerBackend.Balance",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 137,
+              "old_line": 134,
+              "target_id": "scc::go/ledger.go::LedgerBackend.Balance",
+              "target_name": "scc::go/ledger.go::LedgerBackend.Balance",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::TransferService.ValidateAccount",
+          "kind": "callable",
+          "name": "ValidateAccount",
+          "qualified_name": "go/service.go::TransferService.ValidateAccount",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 53,
+          "end_line": 62,
+          "old_start_line": 53,
+          "old_end_line": 62,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(accountID: string) -> error"
+        },
+        {
+          "id": "go/service.go::TransferService.ValidateCurrency",
+          "kind": "callable",
+          "name": "ValidateCurrency",
+          "qualified_name": "go/service.go::TransferService.ValidateCurrency",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 64,
+          "end_line": 71,
+          "old_start_line": 64,
+          "old_end_line": 71,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(currency: string) -> error"
+        },
+        {
+          "id": "go/service.go::ledger.NewTransferService",
+          "kind": "callable",
+          "name": "NewTransferService",
+          "qualified_name": "go/service.go::ledger.NewTransferService",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 45,
+          "end_line": 51,
+          "old_start_line": 45,
+          "old_end_line": 51,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(backend: LedgerBackend) -> *TransferService"
+        },
+        {
+          "id": "go/service_test.go::ledger.TestExecuteTransfer",
+          "kind": "callable",
+          "name": "TestExecuteTransfer",
+          "qualified_name": "go/service_test.go::ledger.TestExecuteTransfer",
+          "file": "go/service_test.go",
+          "language": "go",
+          "start_line": 18,
+          "end_line": 42,
+          "old_start_line": 18,
+          "old_end_line": 42,
+          "topo_layer": 4,
+          "is_test": true,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "go/service_test.go::ledger.TestRejectSelfTransfer",
+          "kind": "callable",
+          "name": "TestRejectSelfTransfer",
+          "qualified_name": "go/service_test.go::ledger.TestRejectSelfTransfer",
+          "file": "go/service_test.go",
+          "language": "go",
+          "start_line": 78,
+          "end_line": 90,
+          "old_start_line": 78,
+          "old_end_line": 90,
+          "topo_layer": 4,
+          "is_test": true,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "python/fee_table.py::fee_bps_for",
+          "kind": "callable",
+          "name": "fee_bps_for",
+          "qualified_name": "python/fee_table.py::fee_bps_for",
+          "file": "python/fee_table.py",
+          "old_file": "python/fees.py",
+          "language": "python",
+          "start_line": 9,
+          "end_line": 10,
+          "old_start_line": 8,
+          "old_end_line": 9,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(channel: str) -> int"
+        },
+        {
+          "id": "python/fee_table.py::fee_cents",
+          "kind": "callable",
+          "name": "fee_cents",
+          "qualified_name": "python/fee_table.py::fee_cents",
+          "file": "python/fee_table.py",
+          "old_file": "python/fees.py",
+          "language": "python",
+          "start_line": 13,
+          "end_line": 14,
+          "old_start_line": 12,
+          "old_end_line": 13,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: int, channel: str) -> int"
+        },
+        {
+          "id": "python/router.py::PaymentRouter.__init__",
+          "kind": "callable",
+          "name": "__init__",
+          "qualified_name": "python/router.py::PaymentRouter.__init__",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 38,
+          "end_line": 40,
+          "old_start_line": 38,
+          "old_end_line": 40,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(policy: RiskPolicy, channels: list[ChannelOption])"
+        },
+        {
+          "id": "python/router.py::PaymentRouter._fee_for",
+          "kind": "callable",
+          "name": "_fee_for",
+          "qualified_name": "python/router.py::PaymentRouter._fee_for",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 106,
+          "end_line": 107,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "signature": "(amount_cents: int, channel: ChannelOption) -> int"
+        },
+        {
+          "id": "python/router.py::PaymentRouter._rank_channels",
+          "kind": "callable",
+          "name": "_rank_channels",
+          "qualified_name": "python/router.py::PaymentRouter._rank_channels",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 42,
+          "end_line": 50,
+          "old_start_line": 42,
+          "old_end_line": 50,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(region: str, cross_border: bool) -> list[ChannelOption]"
+        },
+        {
+          "id": "python/router.py::PaymentRouter.estimate_fee_breakdown",
+          "kind": "callable",
+          "name": "estimate_fee_breakdown",
+          "qualified_name": "python/router.py::PaymentRouter.estimate_fee_breakdown",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 100,
+          "end_line": 104,
+          "old_start_line": 100,
+          "old_end_line": 104,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "signature": "(amount_cents: int, region: str) -> (str, int)",
+          "internal_calls": [
+            {
+              "line": 101,
+              "old_line": 101,
+              "target_id": "python/router.py::PaymentRouter._rank_channels",
+              "target_name": "python/router.py::PaymentRouter._rank_channels",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 103,
+              "target_id": "python/router.py::PaymentRouter._fee_for",
+              "target_name": "python/router.py::PaymentRouter._fee_for",
+              "dispatch": "direct",
+              "status": "added",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "python/router.py::PaymentRouter.route_batch",
+          "kind": "callable",
+          "name": "route_batch",
+          "qualified_name": "python/router.py::PaymentRouter.route_batch",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 84,
+          "end_line": 98,
+          "old_start_line": 84,
+          "old_end_line": 98,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(requests: Iterable[Tuple[int, str, str]]) -> list[RouteDecision]"
+        },
+        {
+          "id": "python/router.py::PaymentRouter.select_channel",
+          "kind": "callable",
+          "name": "select_channel",
+          "qualified_name": "python/router.py::PaymentRouter.select_channel",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 52,
+          "end_line": 82,
+          "old_start_line": 52,
+          "old_end_line": 82,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: int, currency: str, country_code: str, recent_tx_count: int) -> RouteDecision"
+        },
+        {
+          "id": "python/router.py::format_route_key",
+          "kind": "callable",
+          "name": "format_route_key",
+          "qualified_name": "python/router.py::format_route_key",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 33,
+          "end_line": 34,
+          "old_start_line": 33,
+          "old_end_line": 34,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(region: str, channel: str, currency: str) -> str"
+        },
+        {
+          "id": "python/router.py::module-init",
+          "kind": "callable",
+          "name": "module-init",
+          "qualified_name": "python/router.py::module-init",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 16,
+          "end_line": 107,
+          "old_start_line": 16,
+          "old_end_line": 104,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_initializer": true,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "externals": [
+            {
+              "id": "ext::dataclasses.dataclass",
+              "kind": "stdlib",
+              "origin": "dataclasses",
+              "target": "dataclasses.dataclass"
+            }
+          ],
+          "signature": "()",
+          "internal_calls": [
+            {
+              "line": 16,
+              "old_line": 16,
+              "target_id": "ext::dataclasses.dataclass",
+              "target_name": "dataclasses.dataclass",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 25,
+              "old_line": 25,
+              "target_id": "ext::dataclasses.dataclass",
+              "target_name": "dataclasses.dataclass",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 52,
+              "old_line": 52,
+              "target_id": "python/router.py::PaymentRouter.select_channel",
+              "target_name": "python/router.py::PaymentRouter.select_channel",
+              "dispatch": "function_ref",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 52,
+              "old_line": 52,
+              "target_id": "python/router.py::trace_route",
+              "target_name": "python/router.py::trace_route",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "python/router.py::trace_route",
+          "kind": "callable",
+          "name": "trace_route",
+          "qualified_name": "python/router.py::trace_route",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 8,
+          "end_line": 13,
+          "old_start_line": 8,
+          "old_end_line": 13,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(fn: func(...))"
+        },
+        {
+          "id": "python/router.py::trace_route.wrapper",
+          "kind": "callable",
+          "name": "trace_route.wrapper",
+          "qualified_name": "python/router.py::trace_route.wrapper",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 9,
+          "end_line": 11,
+          "old_start_line": 9,
+          "old_end_line": 11,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "()"
+        },
+        {
+          "id": "rust/pipeline.rs::orchestrate_settlement",
+          "kind": "callable",
+          "name": "orchestrate_settlement",
+          "qualified_name": "rust/pipeline.rs::orchestrate_settlement",
+          "file": "rust/pipeline.rs",
+          "language": "rust",
+          "start_line": 123,
+          "end_line": 139,
+          "old_start_line": 123,
+          "old_end_line": 139,
+          "topo_layer": 4,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "rust/pipeline.rs::process_checkout_batch",
+          "kind": "callable",
+          "name": "process_checkout_batch",
+          "qualified_name": "rust/pipeline.rs::process_checkout_batch",
+          "file": "rust/pipeline.rs",
+          "language": "rust",
+          "start_line": 81,
+          "end_line": 119,
+          "old_start_line": 81,
+          "old_end_line": 119,
+          "topo_layer": 5,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "rust/pricing.rs::apply_tier_discount",
+          "kind": "callable",
+          "name": "apply_tier_discount",
+          "qualified_name": "rust/pricing.rs::apply_tier_discount",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 41,
+          "end_line": 54,
+          "old_start_line": 41,
+          "old_end_line": 53,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "signature": "(subtotal_cents: i64, merchant_tier: u8) -> (i64, i64, i64)",
+          "internal_calls": [
+            {
+              "line": 52,
+              "old_line": 51,
+              "target_id": "rust/pricing.rs::round_bps_amount",
+              "target_name": "rust/pricing.rs::round_bps_amount",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "rust/pricing.rs::compute_subtotal",
+          "kind": "callable",
+          "name": "compute_subtotal",
+          "qualified_name": "rust/pricing.rs::compute_subtotal",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 13,
+          "end_line": 18,
+          "old_start_line": 13,
+          "old_end_line": 18,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(items: slice) -> (i64, i64, i64)"
+        },
+        {
+          "id": "rust/pricing.rs::compute_surcharge",
+          "kind": "callable",
+          "name": "compute_surcharge",
+          "qualified_name": "rust/pricing.rs::compute_surcharge",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 82,
+          "end_line": 84,
+          "old_start_line": 81,
+          "old_end_line": 83,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: i64, fee_bps: u32, cross_border: bool) -> (i64, i64, i64)"
+        },
+        {
+          "id": "rust/pricing.rs::compute_surcharge_breakdown",
+          "kind": "callable",
+          "name": "compute_surcharge_breakdown",
+          "qualified_name": "rust/pricing.rs::compute_surcharge_breakdown",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 56,
+          "end_line": 80,
+          "old_start_line": 55,
+          "old_end_line": 79,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: i64, fee_bps: u32, cross_border: bool) -> (SurchargeBreakdown, SurchargeBreakdown, SurchargeBreakdown)"
+        },
+        {
+          "id": "rust/pricing.rs::compute_taxable_subtotal",
+          "kind": "callable",
+          "name": "compute_taxable_subtotal",
+          "qualified_name": "rust/pricing.rs::compute_taxable_subtotal",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 20,
+          "end_line": 26,
+          "old_start_line": 20,
+          "old_end_line": 26,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(items: slice) -> (i64, i64, i64)"
+        },
+        {
+          "id": "rust/pricing.rs::estimate_fx_spread",
+          "kind": "callable",
+          "name": "estimate_fx_spread",
+          "qualified_name": "rust/pricing.rs::estimate_fx_spread",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 86,
+          "end_line": 91,
+          "old_start_line": 85,
+          "old_end_line": 90,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: i64, spread_bps: u32) -> (i64, i64, i64)"
+        },
+        {
+          "id": "rust/pricing.rs::round_bps_amount",
+          "kind": "callable",
+          "name": "round_bps_amount",
+          "qualified_name": "rust/pricing.rs::round_bps_amount",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 29,
+          "end_line": 39,
+          "old_start_line": 29,
+          "old_end_line": 39,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: i64, bps: i64) -> (i64, i64, i64)"
+        },
+        {
+          "id": "rust/pricing.rs::round_minor_units",
+          "kind": "callable",
+          "name": "round_minor_units",
+          "qualified_name": "rust/pricing.rs::round_minor_units",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 94,
+          "end_line": 104,
+          "old_start_line": 93,
+          "old_end_line": 103,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(amount_cents: i64, step: i64) -> (i64, i64, i64)"
+        },
+        {
+          "id": "rust/pricing_test.rs::test_apply_tier_discount",
+          "kind": "callable",
+          "name": "test_apply_tier_discount",
+          "qualified_name": "rust/pricing_test.rs::test_apply_tier_discount",
+          "file": "rust/pricing_test.rs",
+          "language": "rust",
+          "start_line": 31,
+          "end_line": 37,
+          "old_start_line": 31,
+          "old_end_line": 37,
+          "topo_layer": 3,
+          "is_test": true,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "scc::go/ledger.go::LedgerBackend.Balance",
+          "kind": "recursive_group",
+          "name": "recursive(2)",
+          "qualified_name": "scc::go/ledger.go::LedgerBackend.Balance",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 14,
+          "end_line": 14,
+          "old_start_line": 11,
+          "old_end_line": 11,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "members": [
+            {
+              "id": "go/ledger.go::AuditMiddleware.Balance",
+              "name": "AuditMiddleware.Balance",
+              "qualified_name": "go/ledger.go::AuditMiddleware.Balance",
+              "file": "go/ledger.go",
+              "start_line": 127,
+              "end_line": 129,
+              "changed": false
+            },
+            {
+              "id": "go/ledger.go::LedgerBackend.Balance",
+              "name": "LedgerBackend.Balance",
+              "qualified_name": "go/ledger.go::LedgerBackend.Balance",
+              "file": "go/ledger.go",
+              "start_line": 14,
+              "end_line": 14,
+              "changed": false
+            }
+          ]
+        },
+        {
+          "id": "scc::go/ledger.go::LedgerBackend.HasAccount",
+          "kind": "recursive_group",
+          "name": "recursive(2)",
+          "qualified_name": "scc::go/ledger.go::LedgerBackend.HasAccount",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 15,
+          "end_line": 15,
+          "old_start_line": 12,
+          "old_end_line": 12,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "members": [
+            {
+              "id": "go/ledger.go::AuditMiddleware.HasAccount",
+              "name": "AuditMiddleware.HasAccount",
+              "qualified_name": "go/ledger.go::AuditMiddleware.HasAccount",
+              "file": "go/ledger.go",
+              "start_line": 131,
+              "end_line": 133,
+              "changed": false
+            },
+            {
+              "id": "go/ledger.go::LedgerBackend.HasAccount",
+              "name": "LedgerBackend.HasAccount",
+              "qualified_name": "go/ledger.go::LedgerBackend.HasAccount",
+              "file": "go/ledger.go",
+              "start_line": 15,
+              "end_line": 15,
+              "changed": false
+            }
+          ]
+        },
+        {
+          "id": "scc::go/ledger.go::LedgerBackend.PostEntry",
+          "kind": "recursive_group",
+          "name": "recursive(2)",
+          "qualified_name": "scc::go/ledger.go::LedgerBackend.PostEntry",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 13,
+          "end_line": 13,
+          "old_start_line": 10,
+          "old_end_line": 10,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "members": [
+            {
+              "id": "go/ledger.go::AuditMiddleware.PostEntry",
+              "name": "AuditMiddleware.PostEntry",
+              "qualified_name": "go/ledger.go::AuditMiddleware.PostEntry",
+              "file": "go/ledger.go",
+              "start_line": 122,
+              "end_line": 125,
+              "changed": false
+            },
+            {
+              "id": "go/ledger.go::LedgerBackend.PostEntry",
+              "name": "LedgerBackend.PostEntry",
+              "qualified_name": "go/ledger.go::LedgerBackend.PostEntry",
+              "file": "go/ledger.go",
+              "start_line": 13,
+              "end_line": 13,
+              "changed": false
+            }
+          ]
+        },
+        {
+          "id": "removed::go/ledger.go::MemoryLedger.JournalLen",
+          "kind": "callable",
+          "name": "JournalLen",
+          "qualified_name": "go/ledger.go::MemoryLedger.JournalLen",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 81,
+          "end_line": 85,
+          "old_start_line": 81,
+          "old_end_line": 85,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "removed",
+          "externals": [
+            {
+              "id": "ext::sync.RWMutex.RLock",
+              "kind": "stdlib",
+              "origin": "sync",
+              "target": "sync.RWMutex.RLock"
+            },
+            {
+              "id": "ext::sync.RWMutex.RUnlock",
+              "kind": "stdlib",
+              "origin": "sync",
+              "target": "sync.RWMutex.RUnlock"
+            }
+          ],
+          "signature": "() -> int",
+          "internal_calls": [
+            {
+              "old_line": 82,
+              "target_id": "ext::sync.RWMutex.RLock",
+              "target_name": "sync.RWMutex.RLock",
+              "dispatch": "external",
+              "status": "removed",
+              "confidence": "certain"
+            },
+            {
+              "old_line": 83,
+              "target_id": "ext::sync.RWMutex.RUnlock",
+              "target_name": "sync.RWMutex.RUnlock",
+              "dispatch": "external",
+              "status": "removed",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "removed::go/legacy.go::ledger.LegacyBalance",
+          "kind": "callable",
+          "name": "LegacyBalance",
+          "qualified_name": "go/legacy.go::ledger.LegacyBalance",
+          "file": "go/legacy.go",
+          "language": "go",
+          "start_line": 4,
+          "end_line": 6,
+          "old_start_line": 4,
+          "old_end_line": 6,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "removed",
+          "signature": "(m: *MemoryLedger, accountID: string) -> int64",
+          "internal_calls": [
+            {
+              "old_line": 5,
+              "target_id": "go/ledger.go::MemoryLedger.Balance",
+              "target_name": "go/ledger.go::MemoryLedger.Balance",
+              "dispatch": "direct",
+              "status": "removed",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "removed::go/legacy.go::ledger.legacyHasFunds",
+          "kind": "callable",
+          "name": "legacyHasFunds",
+          "qualified_name": "go/legacy.go::ledger.legacyHasFunds",
+          "file": "go/legacy.go",
+          "language": "go",
+          "start_line": 8,
+          "end_line": 10,
+          "old_start_line": 8,
+          "old_end_line": 10,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "removed",
+          "signature": "(m: *MemoryLedger, accountID: string, cents: int64) -> bool",
+          "internal_calls": [
+            {
+              "old_line": 9,
+              "target_id": "removed::go/legacy.go::ledger.LegacyBalance",
+              "target_name": "go/legacy.go::ledger.LegacyBalance",
+              "dispatch": "direct",
+              "status": "removed",
+              "confidence": "certain"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "go/ledger.go::MemoryLedger.Reverse",
+          "to": "go/ledger.go::MemoryLedger.PostEntry",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [98],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "go/refund.go::TransferService.refundedFee",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [31],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "go/refund.go::TransferService.validateRefund",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [28],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "scc::go/ledger.go::LedgerBackend.Balance",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [48, 49],
+          "confidence": "certain",
+          "to_member": "go/ledger.go::LedgerBackend.Balance"
+        },
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "scc::go/ledger.go::LedgerBackend.PostEntry",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [32, 35, 39],
+          "confidence": "certain",
+          "to_member": "go/ledger.go::LedgerBackend.PostEntry"
+        },
+        {
+          "from": "go/refund.go::TransferService.refundedFee",
+          "to": "go/service.go::TransferService.ComputeTransferFee",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [57],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.validateRefund",
+          "to": "go/service.go::TransferService.ValidateAccount",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [20, 23],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.EstimateNetTransfer",
+          "to": "go/service.go::TransferService.ComputeTransferFee",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [88],
+          "old_call_lines": [88],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.EstimateNetTransfer",
+          "to": "go/service.go::TransferService.ValidateCurrency",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [85],
+          "old_call_lines": [85],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteBatchTransfers",
+          "to": "go/service.go::TransferService.ExecuteTransfer",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [160],
+          "old_call_lines": [157],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteBatchTransfers",
+          "to": "go/service.go::TransferService.ValidateAccount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [152, 155],
+          "old_call_lines": [149, 152],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteBatchTransfers",
+          "to": "go/service.go::TransferService.ValidateCurrency",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [149],
+          "old_call_lines": [146],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "go/service.go::TransferService.EstimateNetTransfer",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [113],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "go/service.go::TransferService.ValidateAccount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [107, 110],
+          "old_call_lines": [107, 110],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "go/service.go::TransferService.ValidateCurrency",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [104],
+          "old_call_lines": [104],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "scc::go/ledger.go::LedgerBackend.Balance",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [136, 137],
+          "old_call_lines": [133, 134],
+          "confidence": "certain",
+          "to_member": "go/ledger.go::LedgerBackend.Balance"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "scc::go/ledger.go::LedgerBackend.PostEntry",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [119, 122, 126],
+          "old_call_lines": [116, 119, 123],
+          "confidence": "certain",
+          "to_member": "go/ledger.go::LedgerBackend.PostEntry"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestExecuteTransfer",
+          "to": "go/ledger.go::AuditMiddleware.EntryCount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [39, 40],
+          "old_call_lines": [39, 40],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestExecuteTransfer",
+          "to": "go/ledger.go::MemoryLedger.Balance",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [36],
+          "old_call_lines": [36],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestExecuteTransfer",
+          "to": "go/ledger.go::ledger.NewAuditMiddleware",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [20],
+          "old_call_lines": [20],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestExecuteTransfer",
+          "to": "go/ledger.go::ledger.NewMemoryLedger",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [19],
+          "old_call_lines": [19],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestExecuteTransfer",
+          "to": "go/service.go::TransferService.ExecuteTransfer",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [23],
+          "old_call_lines": [23],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestExecuteTransfer",
+          "to": "go/service.go::ledger.NewTransferService",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [21],
+          "old_call_lines": [21],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestRejectSelfTransfer",
+          "to": "go/ledger.go::ledger.NewMemoryLedger",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [79],
+          "old_call_lines": [79],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestRejectSelfTransfer",
+          "to": "go/service.go::TransferService.ExecuteTransfer",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [80],
+          "old_call_lines": [80],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service_test.go::ledger.TestRejectSelfTransfer",
+          "to": "go/service.go::ledger.NewTransferService",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [79],
+          "old_call_lines": [79],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/fee_table.py::fee_cents",
+          "to": "python/fee_table.py::fee_bps_for",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [14],
+          "old_call_lines": [13],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter.estimate_fee_breakdown",
+          "to": "python/router.py::PaymentRouter._fee_for",
+          "dispatch": "direct",
+          "status": "added",
+          "call_lines": [103],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter.estimate_fee_breakdown",
+          "to": "python/router.py::PaymentRouter._rank_channels",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [101],
+          "old_call_lines": [101],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter.route_batch",
+          "to": "python/router.py::PaymentRouter.select_channel",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [91],
+          "old_call_lines": [91],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter.select_channel",
+          "to": "python/router.py::PaymentRouter._rank_channels",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [74],
+          "old_call_lines": [74],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter.select_channel",
+          "to": "python/router.py::format_route_key",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [69, 79],
+          "old_call_lines": [69, 79],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::module-init",
+          "to": "python/router.py::PaymentRouter.select_channel",
+          "dispatch": "function_ref",
+          "status": "preserved",
+          "call_lines": [52],
+          "old_call_lines": [52],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::module-init",
+          "to": "python/router.py::trace_route",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [52],
+          "old_call_lines": [52],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::orchestrate_settlement",
+          "to": "rust/pricing.rs::apply_tier_discount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [129],
+          "old_call_lines": [129],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::orchestrate_settlement",
+          "to": "rust/pricing.rs::compute_subtotal",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [128],
+          "old_call_lines": [128],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::orchestrate_settlement",
+          "to": "rust/pricing.rs::compute_surcharge",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [132],
+          "old_call_lines": [132],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::orchestrate_settlement",
+          "to": "rust/pricing.rs::estimate_fx_spread",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [134],
+          "old_call_lines": [134],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::orchestrate_settlement",
+          "to": "rust/pricing.rs::round_minor_units",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [138],
+          "old_call_lines": [138],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::process_checkout_batch",
+          "to": "rust/pipeline.rs::orchestrate_settlement",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [105],
+          "old_call_lines": [105],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::process_checkout_batch",
+          "to": "rust/pricing.rs::apply_tier_discount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [106],
+          "old_call_lines": [106],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::process_checkout_batch",
+          "to": "rust/pricing.rs::compute_subtotal",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [85],
+          "old_call_lines": [85],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pricing.rs::apply_tier_discount",
+          "to": "rust/pricing.rs::round_bps_amount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [52],
+          "old_call_lines": [51],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pricing.rs::compute_surcharge",
+          "to": "rust/pricing.rs::compute_surcharge_breakdown",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [83],
+          "old_call_lines": [82],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pricing.rs::compute_surcharge_breakdown",
+          "to": "rust/pricing.rs::round_bps_amount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [68, 70],
+          "old_call_lines": [67, 69],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pricing.rs::estimate_fx_spread",
+          "to": "rust/pricing.rs::round_bps_amount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [90],
+          "old_call_lines": [89],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pricing_test.rs::test_apply_tier_discount",
+          "to": "rust/pricing.rs::apply_tier_discount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [33, 34, 35, 36],
+          "old_call_lines": [33, 34, 35, 36],
+          "confidence": "certain"
+        },
+        {
+          "from": "scc::go/ledger.go::LedgerBackend.Balance",
+          "to": "go/ledger.go::MemoryLedger.Balance",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [14],
+          "old_call_lines": [11],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence",
+          "from_member": "go/ledger.go::LedgerBackend.Balance"
+        },
+        {
+          "from": "scc::go/ledger.go::LedgerBackend.HasAccount",
+          "to": "go/ledger.go::MemoryLedger.HasAccount",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [15],
+          "old_call_lines": [12],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence",
+          "from_member": "go/ledger.go::LedgerBackend.HasAccount"
+        },
+        {
+          "from": "scc::go/ledger.go::LedgerBackend.PostEntry",
+          "to": "go/ledger.go::MemoryLedger.PostEntry",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [13],
+          "old_call_lines": [10],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence",
+          "from_member": "go/ledger.go::LedgerBackend.PostEntry"
+        },
+        {
+          "from": "python/router.py::trace_route",
+          "to": "python/router.py::trace_route.wrapper",
+          "dispatch": "function_ref",
+          "status": "preserved",
+          "call_lines": [13],
+          "old_call_lines": [13],
+          "confidence": "certain"
+        },
+        {
+          "from": "removed::go/legacy.go::ledger.LegacyBalance",
+          "to": "go/ledger.go::MemoryLedger.Balance",
+          "dispatch": "direct",
+          "status": "removed",
+          "old_call_lines": [5],
+          "confidence": "certain"
+        },
+        {
+          "from": "removed::go/legacy.go::ledger.legacyHasFunds",
+          "to": "removed::go/legacy.go::ledger.LegacyBalance",
+          "dispatch": "direct",
+          "status": "removed",
+          "old_call_lines": [9],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "go/service.go::TransferService.ComputeTransferFee",
+          "dispatch": "direct",
+          "status": "removed",
+          "old_call_lines": [113],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "go/ledger.go::MemoryLedger.PostEntry",
+          "dispatch": "bridge",
+          "status": "added",
+          "call_lines": [32, 35, 39],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence",
+          "bridge_hops": ["scc::go/ledger.go::LedgerBackend.PostEntry"]
+        },
+        {
+          "from": "go/service.go::TransferService.ExecuteTransfer",
+          "to": "go/ledger.go::MemoryLedger.PostEntry",
+          "dispatch": "bridge",
+          "status": "preserved",
+          "call_lines": [119, 122, 126],
+          "old_call_lines": [116, 119, 123],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence",
+          "bridge_hops": ["scc::go/ledger.go::LedgerBackend.PostEntry"]
+        }
+      ],
+      "external_boundaries": [
+        {
+          "id": "ext::dataclasses.dataclass",
+          "kind": "stdlib",
+          "origin": "dataclasses",
+          "target": "dataclasses.dataclass"
+        },
+        {
+          "id": "ext::errors.New",
+          "kind": "stdlib",
+          "origin": "errors",
+          "target": "errors.New"
+        },
+        {
+          "id": "ext::sync.RWMutex.Lock",
+          "kind": "stdlib",
+          "origin": "sync",
+          "target": "sync.RWMutex.Lock"
+        },
+        {
+          "id": "ext::sync.RWMutex.RLock",
+          "kind": "stdlib",
+          "origin": "sync",
+          "target": "sync.RWMutex.RLock"
+        },
+        {
+          "id": "ext::sync.RWMutex.RUnlock",
+          "kind": "stdlib",
+          "origin": "sync",
+          "target": "sync.RWMutex.RUnlock"
+        },
+        {
+          "id": "ext::sync.RWMutex.Unlock",
+          "kind": "stdlib",
+          "origin": "sync",
+          "target": "sync.RWMutex.Unlock"
+        }
+      ],
+      "intra_scc_edges": [
+        {
+          "from": "go/ledger.go::AuditMiddleware.Balance",
+          "to": "go/ledger.go::LedgerBackend.Balance",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [128],
+          "old_call_lines": [114],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::AuditMiddleware.HasAccount",
+          "to": "go/ledger.go::LedgerBackend.HasAccount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [132],
+          "old_call_lines": [118],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::AuditMiddleware.PostEntry",
+          "to": "go/ledger.go::LedgerBackend.PostEntry",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [124],
+          "old_call_lines": [110],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::LedgerBackend.Balance",
+          "to": "go/ledger.go::AuditMiddleware.Balance",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [14],
+          "old_call_lines": [11],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence"
+        },
+        {
+          "from": "go/ledger.go::LedgerBackend.HasAccount",
+          "to": "go/ledger.go::AuditMiddleware.HasAccount",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [15],
+          "old_call_lines": [12],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence"
+        },
+        {
+          "from": "go/ledger.go::LedgerBackend.PostEntry",
+          "to": "go/ledger.go::AuditMiddleware.PostEntry",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [13],
+          "old_call_lines": [10],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence"
+        },
+        {
+          "from": "rust/pipeline.rs::reconcile_a",
+          "to": "rust/pipeline.rs::reconcile_b",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [151],
+          "old_call_lines": [151],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::reconcile_b",
+          "to": "rust/pipeline.rs::reconcile_a",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [159],
+          "old_call_lines": [159],
+          "confidence": "certain"
+        }
+      ]
+    },
+    "types_dag": {
+      "nodes": [
+        {
+          "id": "go/ledger.go::ledger.AuditMiddleware",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "AuditMiddleware",
+          "qualified_name": "go/ledger.go::ledger.AuditMiddleware",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 113,
+          "end_line": 116,
+          "old_start_line": 99,
+          "old_end_line": 102,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct AuditMiddleware",
+          "internal_fields": [
+            {
+              "name": "LedgerBackend",
+              "type_name": "go/ledger.go::ledger.LedgerBackend",
+              "kind": "implements",
+              "line": 113,
+              "old_line": 99,
+              "status": "preserved"
+            },
+            {
+              "name": "next",
+              "type_name": "LedgerBackend",
+              "kind": "field",
+              "line": 114,
+              "old_line": 100,
+              "status": "preserved"
+            },
+            {
+              "name": "count",
+              "type_name": "int",
+              "kind": "field",
+              "line": 115,
+              "old_line": 101,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/ledger.go::ledger.EntryRecord",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "EntryRecord",
+          "qualified_name": "go/ledger.go::ledger.EntryRecord",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 19,
+          "end_line": 23,
+          "old_start_line": 16,
+          "old_end_line": 20,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct EntryRecord",
+          "internal_fields": [
+            {
+              "name": "AccountID",
+              "type_name": "string",
+              "kind": "field",
+              "line": 20,
+              "old_line": 17,
+              "status": "preserved"
+            },
+            {
+              "name": "DeltaCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 21,
+              "old_line": 18,
+              "status": "preserved"
+            },
+            {
+              "name": "Sequence",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 22,
+              "old_line": 19,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/ledger.go::ledger.LedgerBackend",
+          "kind": "type",
+          "type_kind": "interface",
+          "name": "LedgerBackend",
+          "qualified_name": "go/ledger.go::ledger.LedgerBackend",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 12,
+          "end_line": 16,
+          "old_start_line": 9,
+          "old_end_line": 13,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "interface LedgerBackend",
+          "internal_fields": [
+            {
+              "name": "PostEntry#1",
+              "type_name": "string",
+              "kind": "field",
+              "line": 13,
+              "old_line": 10,
+              "status": "preserved"
+            },
+            {
+              "name": "PostEntry#2",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 13,
+              "old_line": 10,
+              "status": "preserved"
+            },
+            {
+              "name": "PostEntry#3",
+              "type_name": "error",
+              "kind": "field",
+              "line": 13,
+              "old_line": 10,
+              "status": "preserved"
+            },
+            {
+              "name": "Balance#1",
+              "type_name": "string",
+              "kind": "field",
+              "line": 14,
+              "old_line": 11,
+              "status": "preserved"
+            },
+            {
+              "name": "Balance#2",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 14,
+              "old_line": 11,
+              "status": "preserved"
+            },
+            {
+              "name": "HasAccount#1",
+              "type_name": "string",
+              "kind": "field",
+              "line": 15,
+              "old_line": 12,
+              "status": "preserved"
+            },
+            {
+              "name": "HasAccount#2",
+              "type_name": "bool",
+              "kind": "field",
+              "line": 15,
+              "old_line": 12,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/ledger.go::ledger.MemoryLedger",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "MemoryLedger",
+          "qualified_name": "go/ledger.go::ledger.MemoryLedger",
+          "file": "go/ledger.go",
+          "language": "go",
+          "start_line": 26,
+          "end_line": 31,
+          "old_start_line": 23,
+          "old_end_line": 28,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct MemoryLedger",
+          "internal_fields": [
+            {
+              "name": "LedgerBackend",
+              "type_name": "go/ledger.go::ledger.LedgerBackend",
+              "kind": "implements",
+              "line": 26,
+              "old_line": 23,
+              "status": "preserved"
+            },
+            {
+              "name": "mu",
+              "type_name": "sync.RWMutex",
+              "kind": "field",
+              "line": 27,
+              "old_line": 24,
+              "status": "preserved"
+            },
+            {
+              "name": "balances",
+              "type_name": "map[string]int64",
+              "kind": "field",
+              "line": 28,
+              "old_line": 25,
+              "status": "preserved"
+            },
+            {
+              "name": "balances#1",
+              "type_name": "string",
+              "kind": "field",
+              "line": 28,
+              "old_line": 25,
+              "status": "preserved"
+            },
+            {
+              "name": "balances#2",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 28,
+              "old_line": 25,
+              "status": "preserved"
+            },
+            {
+              "name": "journal",
+              "type_name": "[]EntryRecord",
+              "kind": "field",
+              "line": 29,
+              "old_line": 26,
+              "status": "preserved"
+            },
+            {
+              "name": "allowOverdraft",
+              "type_name": "bool",
+              "kind": "field",
+              "line": 30,
+              "old_line": 27,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/refund.go::ledger.RefundRequest",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "RefundRequest",
+          "qualified_name": "go/refund.go::ledger.RefundRequest",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 6,
+          "end_line": 11,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "added",
+          "signature": "struct RefundRequest",
+          "internal_fields": [
+            {
+              "name": "Original",
+              "type_name": "TransferReceipt",
+              "kind": "field",
+              "line": 7,
+              "status": "added"
+            },
+            {
+              "name": "FromAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 8,
+              "status": "added"
+            },
+            {
+              "name": "ToAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 9,
+              "status": "added"
+            },
+            {
+              "name": "AmountCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 10,
+              "status": "added"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::ledger.BatchTransferSummary",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "BatchTransferSummary",
+          "qualified_name": "go/service.go::ledger.BatchTransferSummary",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 25,
+          "end_line": 30,
+          "old_start_line": 25,
+          "old_end_line": 30,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct BatchTransferSummary",
+          "internal_fields": [
+            {
+              "name": "Completed",
+              "type_name": "int",
+              "kind": "field",
+              "line": 26,
+              "old_line": 26,
+              "status": "preserved"
+            },
+            {
+              "name": "TotalSent",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 27,
+              "old_line": 27,
+              "status": "preserved"
+            },
+            {
+              "name": "TotalFees",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 28,
+              "old_line": 28,
+              "status": "preserved"
+            },
+            {
+              "name": "Receipts",
+              "type_name": "[]*TransferReceipt",
+              "kind": "field",
+              "line": 29,
+              "old_line": 29,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::ledger.TransferQuote",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "TransferQuote",
+          "qualified_name": "go/service.go::ledger.TransferQuote",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 32,
+          "end_line": 37,
+          "old_start_line": 32,
+          "old_end_line": 37,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct TransferQuote",
+          "internal_fields": [
+            {
+              "name": "AmountCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 33,
+              "old_line": 33,
+              "status": "preserved"
+            },
+            {
+              "name": "FeeCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 34,
+              "old_line": 34,
+              "status": "preserved"
+            },
+            {
+              "name": "SettledCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 35,
+              "old_line": 35,
+              "status": "preserved"
+            },
+            {
+              "name": "Currency",
+              "type_name": "string",
+              "kind": "field",
+              "line": 36,
+              "old_line": 36,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::ledger.TransferReceipt",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "TransferReceipt",
+          "qualified_name": "go/service.go::ledger.TransferReceipt",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 16,
+          "end_line": 23,
+          "old_start_line": 16,
+          "old_end_line": 23,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct TransferReceipt",
+          "internal_fields": [
+            {
+              "name": "Reference",
+              "type_name": "string",
+              "kind": "field",
+              "line": 17,
+              "old_line": 17,
+              "status": "preserved"
+            },
+            {
+              "name": "AmountCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 18,
+              "old_line": 18,
+              "status": "preserved"
+            },
+            {
+              "name": "FeeCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 19,
+              "old_line": 19,
+              "status": "preserved"
+            },
+            {
+              "name": "SettledCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 20,
+              "old_line": 20,
+              "status": "preserved"
+            },
+            {
+              "name": "SourceBalance",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 21,
+              "old_line": 21,
+              "status": "preserved"
+            },
+            {
+              "name": "DestBalance",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 22,
+              "old_line": 22,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::ledger.TransferRequest",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "TransferRequest",
+          "qualified_name": "go/service.go::ledger.TransferRequest",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 8,
+          "end_line": 14,
+          "old_start_line": 8,
+          "old_end_line": 14,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct TransferRequest",
+          "internal_fields": [
+            {
+              "name": "FromAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 9,
+              "old_line": 9,
+              "status": "preserved"
+            },
+            {
+              "name": "ToAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 10,
+              "old_line": 10,
+              "status": "preserved"
+            },
+            {
+              "name": "AmountCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 11,
+              "old_line": 11,
+              "status": "preserved"
+            },
+            {
+              "name": "Currency",
+              "type_name": "string",
+              "kind": "field",
+              "line": 12,
+              "old_line": 12,
+              "status": "preserved"
+            },
+            {
+              "name": "Reference",
+              "type_name": "string",
+              "kind": "field",
+              "line": 13,
+              "old_line": 13,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::ledger.TransferService",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "TransferService",
+          "qualified_name": "go/service.go::ledger.TransferService",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 39,
+          "end_line": 43,
+          "old_start_line": 39,
+          "old_end_line": 43,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct TransferService",
+          "internal_fields": [
+            {
+              "name": "backend",
+              "type_name": "LedgerBackend",
+              "kind": "field",
+              "line": 40,
+              "old_line": 40,
+              "status": "preserved"
+            },
+            {
+              "name": "feeBps",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 41,
+              "old_line": 41,
+              "status": "preserved"
+            },
+            {
+              "name": "feeAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 42,
+              "old_line": 42,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "python/risk.py::RiskPolicy",
+          "kind": "type",
+          "type_kind": "type",
+          "name": "RiskPolicy",
+          "qualified_name": "python/risk.py::RiskPolicy",
+          "file": "python/risk.py",
+          "language": "python",
+          "start_line": 6,
+          "end_line": 13,
+          "old_start_line": 6,
+          "old_end_line": 13,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "python/router.py::ChannelOption",
+          "kind": "type",
+          "type_kind": "class",
+          "name": "ChannelOption",
+          "qualified_name": "python/router.py::ChannelOption",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 17,
+          "end_line": 22,
+          "old_start_line": 17,
+          "old_end_line": 22,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "class ChannelOption",
+          "internal_fields": [
+            {
+              "name": "name",
+              "type_name": "str",
+              "kind": "field",
+              "line": 18,
+              "old_line": 18,
+              "status": "preserved"
+            },
+            {
+              "name": "region",
+              "type_name": "str",
+              "kind": "field",
+              "line": 19,
+              "old_line": 19,
+              "status": "preserved"
+            },
+            {
+              "name": "fee_bps",
+              "type_name": "int",
+              "kind": "field",
+              "line": 20,
+              "old_line": 20,
+              "status": "preserved"
+            },
+            {
+              "name": "priority",
+              "type_name": "int",
+              "kind": "field",
+              "line": 21,
+              "old_line": 21,
+              "status": "preserved"
+            },
+            {
+              "name": "supports_cross_border",
+              "type_name": "bool",
+              "kind": "field",
+              "line": 22,
+              "old_line": 22,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "python/router.py::PaymentRouter",
+          "kind": "type",
+          "type_kind": "class",
+          "name": "PaymentRouter",
+          "qualified_name": "python/router.py::PaymentRouter",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 37,
+          "end_line": 107,
+          "old_start_line": 37,
+          "old_end_line": 104,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "signature": "class PaymentRouter",
+          "internal_fields": [
+            {
+              "name": "_policy",
+              "type_name": "RiskPolicy",
+              "kind": "field",
+              "line": 39,
+              "old_line": 39,
+              "status": "preserved"
+            },
+            {
+              "name": "_channels",
+              "type_name": "list[ChannelOption]",
+              "kind": "field",
+              "line": 40,
+              "old_line": 40,
+              "status": "preserved"
+            },
+            {
+              "name": "_channels[ChannelOption]",
+              "type_name": "ChannelOption",
+              "kind": "field",
+              "line": 40,
+              "old_line": 40,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "python/router.py::RouteDecision",
+          "kind": "type",
+          "type_kind": "class",
+          "name": "RouteDecision",
+          "qualified_name": "python/router.py::RouteDecision",
+          "file": "python/router.py",
+          "language": "python",
+          "start_line": 26,
+          "end_line": 30,
+          "old_start_line": 26,
+          "old_end_line": 30,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "class RouteDecision",
+          "internal_fields": [
+            {
+              "name": "channel",
+              "type_name": "str",
+              "kind": "field",
+              "line": 27,
+              "old_line": 27,
+              "status": "preserved"
+            },
+            {
+              "name": "route_key",
+              "type_name": "str",
+              "kind": "field",
+              "line": 28,
+              "old_line": 28,
+              "status": "preserved"
+            },
+            {
+              "name": "assessment",
+              "type_name": "RiskAssessment",
+              "kind": "field",
+              "line": 29,
+              "old_line": 29,
+              "status": "preserved"
+            },
+            {
+              "name": "estimated_fee_cents",
+              "type_name": "int",
+              "kind": "field",
+              "line": 30,
+              "old_line": 30,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "rust/pricing.rs::SurchargeBreakdown",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "SurchargeBreakdown",
+          "qualified_name": "rust/pricing.rs::SurchargeBreakdown",
+          "file": "rust/pricing.rs",
+          "language": "rust",
+          "start_line": 7,
+          "end_line": 11,
+          "old_start_line": 7,
+          "old_end_line": 11,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct SurchargeBreakdown",
+          "internal_fields": [
+            {
+              "name": "base_fee_cents",
+              "type_name": "i64",
+              "kind": "field",
+              "line": 8,
+              "old_line": 8,
+              "status": "preserved"
+            },
+            {
+              "name": "cross_border_fee_cents",
+              "type_name": "i64",
+              "kind": "field",
+              "line": 9,
+              "old_line": 9,
+              "status": "preserved"
+            },
+            {
+              "name": "total_surcharge_cents",
+              "type_name": "i64",
+              "kind": "field",
+              "line": 10,
+              "old_line": 10,
+              "status": "preserved"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "go/ledger.go::ledger.AuditMiddleware",
+          "to": "go/ledger.go::ledger.LedgerBackend",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [114],
+          "old_call_lines": [100],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::ledger.AuditMiddleware",
+          "to": "go/ledger.go::ledger.LedgerBackend",
+          "dispatch": "implements",
+          "status": "preserved",
+          "call_lines": [113],
+          "old_call_lines": [99],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::ledger.MemoryLedger",
+          "to": "go/ledger.go::ledger.EntryRecord",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [29],
+          "old_call_lines": [26],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::ledger.MemoryLedger",
+          "to": "go/ledger.go::ledger.LedgerBackend",
+          "dispatch": "implements",
+          "status": "preserved",
+          "call_lines": [26],
+          "old_call_lines": [23],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::ledger.RefundRequest",
+          "to": "go/service.go::ledger.TransferReceipt",
+          "dispatch": "struct_field",
+          "status": "added",
+          "call_lines": [7],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::ledger.BatchTransferSummary",
+          "to": "go/service.go::ledger.TransferReceipt",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [29],
+          "old_call_lines": [29],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/service.go::ledger.TransferService",
+          "to": "go/ledger.go::ledger.LedgerBackend",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [40],
+          "old_call_lines": [40],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter",
+          "to": "python/risk.py::RiskPolicy",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [39],
+          "old_call_lines": [39],
+          "confidence": "certain"
+        },
+        {
+          "from": "python/router.py::PaymentRouter",
+          "to": "python/router.py::ChannelOption",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [40],
+          "old_call_lines": [40],
+          "confidence": "certain"
+        }
+      ],
+      "external_boundaries": [],
+      "intra_scc_edges": [
+        {
+          "from": "swift/Session.swift::SessionStatus",
+          "to": "swift/Session.swift::SessionStatus",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [4, 5, 6, 7, 8],
+          "old_call_lines": [4, 5, 6, 7, 8],
+          "confidence": "certain"
+        }
+      ]
+    },
+    "base_source_cache": {
+      "go/ledger.go": [
+        "package ledger",
+        "",
+        "import (",
+        "\t\"errors\"",
+        "\t\"sync\"",
+        ")",
+        "",
+        "// LedgerBackend abstracts double-entry ledger persistence.",
+        "type LedgerBackend interface {",
+        "\tPostEntry(accountID string, deltaCents int64) error",
+        "\tBalance(accountID string) int64",
+        "\tHasAccount(accountID string) bool",
+        "}",
+        "",
+        "// EntryRecord captures a single posted ledger mutation.",
+        "type EntryRecord struct {",
+        "\tAccountID  string",
+        "\tDeltaCents int64",
+        "\tSequence   int64",
+        "}",
+        "",
+        "// MemoryLedger is an in-memory double-entry ledger store.",
+        "type MemoryLedger struct {",
+        "\tmu             sync.RWMutex",
+        "\tbalances       map[string]int64",
+        "\tjournal        []EntryRecord",
+        "\tallowOverdraft bool",
+        "}",
+        "",
+        "func NewMemoryLedger() *MemoryLedger {",
+        "\treturn &MemoryLedger{",
+        "\t\tbalances:       make(map[string]int64),",
+        "\t\tjournal:        make([]EntryRecord, 0, 64),",
+        "\t\tallowOverdraft: true,",
+        "\t}",
+        "}",
+        "",
+        "func NewStrictMemoryLedger() *MemoryLedger {",
+        "\treturn &MemoryLedger{",
+        "\t\tbalances:       make(map[string]int64),",
+        "\t\tjournal:        make([]EntryRecord, 0, 64),",
+        "\t\tallowOverdraft: false,",
+        "\t}",
+        "}",
+        "",
+        "func (m *MemoryLedger) PostEntry(accountID string, deltaCents int64) error {",
+        "\tif accountID == \"\" {",
+        "\t\treturn errors.New(\"account id is required\")",
+        "\t}",
+        "\tif deltaCents == 0 {",
+        "\t\treturn errors.New(\"delta must be non-zero\")",
+        "\t}",
+        "\tm.mu.Lock()",
+        "\tdefer m.mu.Unlock()",
+        "\tnextBalance := m.balances[accountID] + deltaCents",
+        "\tif !m.allowOverdraft && nextBalance < 0 {",
+        "\t\treturn errors.New(\"insufficient funds for account\")",
+        "\t}",
+        "\tm.balances[accountID] = nextBalance",
+        "\tm.journal = append(m.journal, EntryRecord{",
+        "\t\tAccountID:  accountID,",
+        "\t\tDeltaCents: deltaCents,",
+        "\t\tSequence:   int64(len(m.journal) + 1),",
+        "\t})",
+        "\treturn nil",
+        "}",
+        "",
+        "func (m *MemoryLedger) Balance(accountID string) int64 {",
+        "\tm.mu.RLock()",
+        "\tdefer m.mu.RUnlock()",
+        "\treturn m.balances[accountID]",
+        "}",
+        "",
+        "func (m *MemoryLedger) HasAccount(accountID string) bool {",
+        "\tm.mu.RLock()",
+        "\tdefer m.mu.RUnlock()",
+        "\t_, ok := m.balances[accountID]",
+        "\treturn ok",
+        "}",
+        "",
+        "func (m *MemoryLedger) JournalLen() int {",
+        "\tm.mu.RLock()",
+        "\tdefer m.mu.RUnlock()",
+        "\treturn len(m.journal)",
+        "}",
+        "",
+        "func (m *MemoryLedger) SnapshotBalances() map[string]int64 {",
+        "\tm.mu.RLock()",
+        "\tdefer m.mu.RUnlock()",
+        "\tsnapshot := make(map[string]int64, len(m.balances))",
+        "\tfor k, v := range m.balances {",
+        "\t\tsnapshot[k] = v",
+        "\t}",
+        "\treturn snapshot",
+        "}",
+        "",
+        "// AuditMiddleware wraps a LedgerBackend to record entry counts without altering balances.",
+        "// Left unchanged in refactor commits to demonstrate interface bridge hops.",
+        "type AuditMiddleware struct {",
+        "\tnext  LedgerBackend",
+        "\tcount int",
+        "}",
+        "",
+        "func NewAuditMiddleware(next LedgerBackend) *AuditMiddleware {",
+        "\treturn &AuditMiddleware{next: next}",
+        "}",
+        "",
+        "func (a *AuditMiddleware) PostEntry(accountID string, deltaCents int64) error {",
+        "\ta.count++",
+        "\treturn a.next.PostEntry(accountID, deltaCents)",
+        "}",
+        "",
+        "func (a *AuditMiddleware) Balance(accountID string) int64 {",
+        "\treturn a.next.Balance(accountID)",
+        "}",
+        "",
+        "func (a *AuditMiddleware) HasAccount(accountID string) bool {",
+        "\treturn a.next.HasAccount(accountID)",
+        "}",
+        "",
+        "func (a *AuditMiddleware) EntryCount() int {",
+        "\treturn a.count",
+        "}"
+      ],
+      "go/legacy.go": [
+        "package ledger",
+        "",
+        "// LegacyBalance predates LedgerBackend. Nothing calls it any more.",
+        "func LegacyBalance(m *MemoryLedger, accountID string) int64 {",
+        "\treturn m.Balance(accountID)",
+        "}",
+        "",
+        "func legacyHasFunds(m *MemoryLedger, accountID string, cents int64) bool {",
+        "\treturn LegacyBalance(m, accountID) >= cents",
+        "}"
+      ],
+      "python/fees.py": [
+        "FEE_TABLE_BPS = {",
+        "    \"card\": 290,",
+        "    \"ach\": 80,",
+        "    \"wire\": 45,",
+        "}",
+        "",
+        "",
+        "def fee_bps_for(channel: str) -> int:",
+        "    return FEE_TABLE_BPS.get(channel.lower(), 300)",
+        "",
+        "",
+        "def fee_cents(amount_cents: int, channel: str) -> int:",
+        "    return (amount_cents * fee_bps_for(channel)) // 10_000"
+      ]
+    }
+  },
+  "uncommitted": {
+    "schema_version": 1,
+    "mode": "diff",
+    "source": {
+      "kind": "git",
+      "title": "Uncommitted changes",
+      "repo": "repo",
+      "base_ref": "HEAD",
+      "head_ref": "working-tree",
+      "merge_base_sha": "a27a453fd2d172cf942931eeb18b0f39edd0365d",
+      "base_sha": "a27a453fd2d172cf942931eeb18b0f39edd0365d",
+      "has_conflict": false,
+      "repo_path": "<repo>",
+      "compare": {
+        "kind": "uncommitted",
+        "summary": "Uncommitted changes on feature/refunds, staged and unstaged",
+        "spec": "--uncommitted",
+        "branch": "feature/refunds",
+        "untracked": 1
+      }
+    },
+    "files": [
+      {
+        "path": "go/refund.go",
+        "change": "modified",
+        "language": "go",
+        "is_test": false,
+        "is_generated": false,
+        "added": 3,
+        "removed": 0,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -14,6 +14,9 @@ func (s *TransferService) validateRefund(req RefundRequest) error {",
+            "old_start": 14,
+            "old_count": 6,
+            "new_start": 14,
+            "new_count": 9,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 14,
+                "new_line": 14,
+                "text": "\tif req.AmountCents <= 0 {"
+              },
+              {
+                "kind": "context",
+                "old_line": 15,
+                "new_line": 15,
+                "text": "\t\treturn errors.New(\"refund amount must be positive\")"
+              },
+              {
+                "kind": "context",
+                "old_line": 16,
+                "new_line": 16,
+                "text": "\t}"
+              },
+              {
+                "kind": "add",
+                "new_line": 17,
+                "text": "\tif req.FromAccount == req.ToAccount {"
+              },
+              {
+                "kind": "add",
+                "new_line": 18,
+                "text": "\t\treturn errors.New(\"refund accounts must differ\")"
+              },
+              { "kind": "add", "new_line": 19, "text": "\t}" },
+              {
+                "kind": "context",
+                "old_line": 17,
+                "new_line": 20,
+                "text": "\tif req.AmountCents > req.Original.SettledCents {"
+              },
+              {
+                "kind": "context",
+                "old_line": 18,
+                "new_line": 21,
+                "text": "\t\treturn errors.New(\"refund exceeds the settled amount\")"
+              },
+              {
+                "kind": "context",
+                "old_line": 19,
+                "new_line": 22,
+                "text": "\t}"
+              }
+            ]
+          }
+        ],
+        "new_lines": [
+          "package ledger",
+          "",
+          "import \"errors\"",
+          "",
+          "// RefundRequest undoes part or all of an earlier transfer.",
+          "type RefundRequest struct {",
+          "\tOriginal    TransferReceipt",
+          "\tFromAccount string",
+          "\tToAccount   string",
+          "\tAmountCents int64",
+          "}",
+          "",
+          "func (s *TransferService) validateRefund(req RefundRequest) error {",
+          "\tif req.AmountCents <= 0 {",
+          "\t\treturn errors.New(\"refund amount must be positive\")",
+          "\t}",
+          "\tif req.FromAccount == req.ToAccount {",
+          "\t\treturn errors.New(\"refund accounts must differ\")",
+          "\t}",
+          "\tif req.AmountCents > req.Original.SettledCents {",
+          "\t\treturn errors.New(\"refund exceeds the settled amount\")",
+          "\t}",
+          "\tif err := s.ValidateAccount(req.FromAccount); err != nil {",
+          "\t\treturn err",
+          "\t}",
+          "\treturn s.ValidateAccount(req.ToAccount)",
+          "}",
+          "",
+          "// ExecuteRefund moves the money back and returns the platform fee share.",
+          "func (s *TransferService) ExecuteRefund(req RefundRequest) (*TransferReceipt, error) {",
+          "\tif err := s.validateRefund(req); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tfee := s.refundedFee(req)",
+          "\tif err := s.backend.PostEntry(req.ToAccount, -req.AmountCents); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif err := s.backend.PostEntry(req.FromAccount, req.AmountCents+fee); err != nil {",
+          "\t\treturn nil, err",
+          "\t}",
+          "\tif fee > 0 {",
+          "\t\tif err := s.backend.PostEntry(s.feeAccount, -fee); err != nil {",
+          "\t\t\treturn nil, err",
+          "\t\t}",
+          "\t}",
+          "\treturn &TransferReceipt{",
+          "\t\tReference:     req.Original.Reference,",
+          "\t\tAmountCents:   -req.AmountCents,",
+          "\t\tFeeCents:      -fee,",
+          "\t\tSettledCents:  -(req.AmountCents + fee),",
+          "\t\tSourceBalance: s.backend.Balance(req.FromAccount),",
+          "\t\tDestBalance:   s.backend.Balance(req.ToAccount),",
+          "\t}, nil",
+          "}",
+          "",
+          "func (s *TransferService) refundedFee(req RefundRequest) int64 {",
+          "\tif req.Original.SettledCents == 0 {",
+          "\t\treturn 0",
+          "\t}",
+          "\treturn s.ComputeTransferFee(req.AmountCents)",
+          "}"
+        ]
+      },
+      {
+        "path": "java/PaymentProcessor.java",
+        "change": "modified",
+        "language": "java",
+        "is_test": false,
+        "is_generated": false,
+        "added": 1,
+        "removed": 1,
+        "binary": false,
+        "hunks": [
+          {
+            "header": "@@ -20,7 +20,7 @@ public class PaymentProcessor {",
+            "old_start": 20,
+            "old_count": 7,
+            "new_start": 20,
+            "new_count": 7,
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 20,
+                "new_line": 20,
+                "text": "            throw new IllegalArgumentException(\"merchantId is required\");"
+              },
+              {
+                "kind": "context",
+                "old_line": 21,
+                "new_line": 21,
+                "text": "        }"
+              },
+              {
+                "kind": "context",
+                "old_line": 22,
+                "new_line": 22,
+                "text": "        if (amountCents <= 0) {"
+              },
+              {
+                "kind": "del",
+                "old_line": 23,
+                "text": "            throw new IllegalArgumentException(\"amountCents must be positive\");"
+              },
+              {
+                "kind": "add",
+                "new_line": 23,
+                "text": "            throw new IllegalArgumentException(\"amountCents must be positive: \" + amountCents);"
+              },
+              {
+                "kind": "context",
+                "old_line": 24,
+                "new_line": 24,
+                "text": "        }"
+              },
+              {
+                "kind": "context",
+                "old_line": 25,
+                "new_line": 25,
+                "text": "        if (!channel.supportsCurrency(currency)) {"
+              },
+              {
+                "kind": "context",
+                "old_line": 26,
+                "new_line": 26,
+                "text": "            throw new IllegalArgumentException(\"Unsupported currency: \" + currency);"
+              }
+            ]
+          }
+        ],
+        "new_lines": [
+          "package com.acmecore.gateway;",
+          "",
+          "import java.util.HashMap;",
+          "import java.util.Map;",
+          "",
+          "public class PaymentProcessor {",
+          "    private final SettlementChannel channel;",
+          "    private final Map<String, Long> authorizedByOrder = new HashMap<>();",
+          "    private final Map<String, Long> capturedByOrder = new HashMap<>();",
+          "",
+          "    public PaymentProcessor(SettlementChannel channel) {",
+          "        this.channel = channel;",
+          "    }",
+          "",
+          "    public void validateRequest(String orderId, String merchantId, long amountCents, String currency) {",
+          "        if (orderId == null || orderId.isBlank()) {",
+          "            throw new IllegalArgumentException(\"orderId is required\");",
+          "        }",
+          "        if (merchantId == null || merchantId.isBlank()) {",
+          "            throw new IllegalArgumentException(\"merchantId is required\");",
+          "        }",
+          "        if (amountCents <= 0) {",
+          "            throw new IllegalArgumentException(\"amountCents must be positive: \" + amountCents);",
+          "        }",
+          "        if (!channel.supportsCurrency(currency)) {",
+          "            throw new IllegalArgumentException(\"Unsupported currency: \" + currency);",
+          "        }",
+          "    }",
+          "",
+          "    public long authorizeOnly(String orderId, String merchantId, long amountCents, String currency) {",
+          "        validateRequest(orderId, merchantId, amountCents, currency);",
+          "        if (authorizedByOrder.containsKey(orderId) || capturedByOrder.containsKey(orderId)) {",
+          "            throw new IllegalStateException(\"Order already authorized: \" + orderId);",
+          "        }",
+          "        long authCode = channel.authorize(merchantId, amountCents, currency);",
+          "        authorizedByOrder.put(orderId, authCode);",
+          "        return authCode;",
+          "    }",
+          "",
+          "    public String captureAuthorized(String orderId, long amountCents, String currency) {",
+          "        Long authCode = authorizedByOrder.remove(orderId);",
+          "        if (authCode == null) {",
+          "            throw new IllegalStateException(\"No pending authorization for order: \" + orderId);",
+          "        }",
+          "        boolean captured = channel.capture(authCode, amountCents);",
+          "        if (!captured) {",
+          "            throw new IllegalStateException(\"Capture failed for authCode=\" + authCode);",
+          "        }",
+          "        capturedByOrder.put(orderId, authCode);",
+          "        return buildReceipt(orderId, authCode, amountCents, currency, \"CAPTURED\");",
+          "    }",
+          "",
+          "    public String refund(String orderId, long amountCents, String currency) {",
+          "        Long authCode = capturedByOrder.get(orderId);",
+          "        if (authCode == null) {",
+          "            throw new IllegalStateException(\"No captured charge found for order: \" + orderId);",
+          "        }",
+          "        if (amountCents <= 0) {",
+          "            throw new IllegalArgumentException(\"Refund amount must be positive\");",
+          "        }",
+          "        boolean refunded = channel.refund(authCode, amountCents);",
+          "        if (!refunded) {",
+          "            throw new IllegalStateException(\"Refund rejected for authCode=\" + authCode);",
+          "        }",
+          "        return buildReceipt(orderId, authCode, amountCents, currency, \"REFUNDED\");",
+          "    }",
+          "",
+          "    public String buildReceipt(",
+          "            String orderId,",
+          "            long authCode,",
+          "            long amountCents,",
+          "            String currency,",
+          "            String status) {",
+          "        return String.format(",
+          "                \"order=%s channel=%s auth=%d amount=%d %s status=%s\",",
+          "                orderId,",
+          "                channel.channelId(),",
+          "                authCode,",
+          "                amountCents,",
+          "                currency,",
+          "                status);",
+          "    }",
+          "",
+          "    public int capturedCount() {",
+          "        return capturedByOrder.size();",
+          "    }",
+          "",
+          "    public int pendingAuthCount() {",
+          "        return authorizedByOrder.size();",
+          "    }",
+          "",
+          "    // Reordered to bottom of class AND edited (2 lines changed inside body).",
+          "    public String charge(String orderId, String merchantId, long amountCents, String currency) {",
+          "        validateRequest(orderId, merchantId, amountCents, currency);",
+          "        if (capturedByOrder.containsKey(orderId) || authorizedByOrder.containsKey(orderId)) {",
+          "            throw new IllegalStateException(\"Duplicate order charge: \" + orderId);",
+          "        }",
+          "        long authCode = channel.authorize(merchantId, amountCents, currency);",
+          "        boolean captured = channel.capture(authCode, amountCents);",
+          "        if (!captured) {",
+          "            throw new IllegalStateException(\"Capture failed for order=\" + orderId + \" authCode=\" + authCode);",
+          "        }",
+          "        capturedByOrder.put(orderId, authCode);",
+          "        return buildReceipt(orderId, authCode, amountCents, currency, \"CAPTURED\");",
+          "    }",
+          "}"
+        ]
+      }
+    ],
+    "functions_dag": {
+      "nodes": [
+        {
+          "id": "go/refund.go::TransferService.ExecuteRefund",
+          "kind": "callable",
+          "name": "ExecuteRefund",
+          "qualified_name": "go/refund.go::TransferService.ExecuteRefund",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 30,
+          "end_line": 54,
+          "old_start_line": 27,
+          "old_end_line": 51,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(req: RefundRequest) -> (*TransferReceipt, error)"
+        },
+        {
+          "id": "go/refund.go::TransferService.refundedFee",
+          "kind": "callable",
+          "name": "refundedFee",
+          "qualified_name": "go/refund.go::TransferService.refundedFee",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 56,
+          "end_line": 61,
+          "old_start_line": 53,
+          "old_end_line": 58,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(req: RefundRequest) -> int64"
+        },
+        {
+          "id": "go/refund.go::TransferService.validateRefund",
+          "kind": "callable",
+          "name": "validateRefund",
+          "qualified_name": "go/refund.go::TransferService.validateRefund",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 13,
+          "end_line": 27,
+          "old_start_line": 13,
+          "old_end_line": 24,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "externals": [
+            {
+              "id": "ext::errors.New",
+              "kind": "stdlib",
+              "origin": "errors",
+              "target": "errors.New"
+            }
+          ],
+          "signature": "(req: RefundRequest) -> error",
+          "internal_calls": [
+            {
+              "line": 15,
+              "old_line": 15,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 18,
+              "old_line": 18,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 21,
+              "target_id": "ext::errors.New",
+              "target_name": "errors.New",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 23,
+              "old_line": 20,
+              "target_id": "go/service.go::TransferService.ValidateAccount",
+              "target_name": "go/service.go::TransferService.ValidateAccount",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 26,
+              "old_line": 23,
+              "target_id": "go/service.go::TransferService.ValidateAccount",
+              "target_name": "go/service.go::TransferService.ValidateAccount",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            }
+          ]
+        },
+        {
+          "id": "go/service.go::TransferService.ValidateAccount",
+          "kind": "callable",
+          "name": "ValidateAccount",
+          "qualified_name": "go/service.go::TransferService.ValidateAccount",
+          "file": "go/service.go",
+          "language": "go",
+          "start_line": 53,
+          "end_line": 62,
+          "old_start_line": 53,
+          "old_end_line": 62,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "java/Gateway.java::com/acmecore/gateway/SettlementChannel.supportsCurrency",
+          "kind": "declaration",
+          "name": "supportsCurrency",
+          "qualified_name": "java/Gateway.java::SettlementChannel.supportsCurrency",
+          "file": "java/Gateway.java",
+          "language": "java",
+          "start_line": 5,
+          "end_line": 5,
+          "old_start_line": 5,
+          "old_end_line": 5,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.PaymentProcessor",
+          "kind": "callable",
+          "name": "PaymentProcessor",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.PaymentProcessor",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 11,
+          "end_line": 13,
+          "old_start_line": 11,
+          "old_end_line": 13,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(channel: com/acmecore/gateway/SettlementChannel)"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.authorizeOnly",
+          "kind": "callable",
+          "name": "authorizeOnly",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.authorizeOnly",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 30,
+          "end_line": 38,
+          "old_start_line": 30,
+          "old_end_line": 38,
+          "topo_layer": 4,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(orderId: java/lang/String, merchantId: java/lang/String, amountCents: long, currency: java/lang/String) -> long"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.buildReceipt",
+          "kind": "callable",
+          "name": "buildReceipt",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.buildReceipt",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 68,
+          "end_line": 82,
+          "old_start_line": 68,
+          "old_end_line": 82,
+          "topo_layer": 2,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(orderId: java/lang/String, authCode: long, amountCents: long, currency: java/lang/String, status: java/lang/String) -> java/lang/String"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.captureAuthorized",
+          "kind": "callable",
+          "name": "captureAuthorized",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.captureAuthorized",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 40,
+          "end_line": 51,
+          "old_start_line": 40,
+          "old_end_line": 51,
+          "topo_layer": 4,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(orderId: java/lang/String, amountCents: long, currency: java/lang/String) -> java/lang/String"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.capturedCount",
+          "kind": "callable",
+          "name": "capturedCount",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.capturedCount",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 84,
+          "end_line": 86,
+          "old_start_line": 84,
+          "old_end_line": 86,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "() -> int"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.charge",
+          "kind": "callable",
+          "name": "charge",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.charge",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 93,
+          "end_line": 105,
+          "old_start_line": 93,
+          "old_end_line": 105,
+          "topo_layer": 4,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(orderId: java/lang/String, merchantId: java/lang/String, amountCents: long, currency: java/lang/String) -> java/lang/String"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.instance_init",
+          "kind": "callable",
+          "name": "instance_init",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.instance_init",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 8,
+          "end_line": 9,
+          "old_start_line": 8,
+          "old_end_line": 9,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_initializer": true,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "()"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.pendingAuthCount",
+          "kind": "callable",
+          "name": "pendingAuthCount",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.pendingAuthCount",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 88,
+          "end_line": 90,
+          "old_start_line": 88,
+          "old_end_line": 90,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "() -> int"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.refund",
+          "kind": "callable",
+          "name": "refund",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.refund",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 53,
+          "end_line": 66,
+          "old_start_line": 53,
+          "old_end_line": 66,
+          "topo_layer": 4,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "(orderId: java/lang/String, amountCents: long, currency: java/lang/String) -> java/lang/String"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.validateRequest",
+          "kind": "callable",
+          "name": "validateRequest",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor.validateRequest",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 15,
+          "end_line": 28,
+          "old_start_line": 15,
+          "old_end_line": 28,
+          "topo_layer": 3,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified",
+          "externals": [
+            {
+              "id": "ext::java.lang.IllegalArgumentException.IllegalArgumentException",
+              "kind": "stdlib",
+              "origin": "java.lang.IllegalArgumentException",
+              "target": "java.lang.IllegalArgumentException.IllegalArgumentException"
+            },
+            {
+              "id": "ext::java.lang.String.isBlank",
+              "kind": "stdlib",
+              "origin": "java.lang.String",
+              "target": "java.lang.String.isBlank"
+            }
+          ],
+          "signature": "(orderId: java/lang/String, merchantId: java/lang/String, amountCents: long, currency: java/lang/String)",
+          "internal_calls": [
+            {
+              "line": 16,
+              "old_line": 16,
+              "target_id": "ext::java.lang.String.isBlank",
+              "target_name": "java.lang.String.isBlank",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 17,
+              "old_line": 17,
+              "target_id": "ext::java.lang.IllegalArgumentException.IllegalArgumentException",
+              "target_name": "java.lang.IllegalArgumentException.IllegalArgumentException",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 19,
+              "old_line": 19,
+              "target_id": "ext::java.lang.String.isBlank",
+              "target_name": "java.lang.String.isBlank",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 20,
+              "old_line": 20,
+              "target_id": "ext::java.lang.IllegalArgumentException.IllegalArgumentException",
+              "target_name": "java.lang.IllegalArgumentException.IllegalArgumentException",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 23,
+              "old_line": 23,
+              "target_id": "ext::java.lang.IllegalArgumentException.IllegalArgumentException",
+              "target_name": "java.lang.IllegalArgumentException.IllegalArgumentException",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 25,
+              "old_line": 25,
+              "target_id": "java/Gateway.java::com/acmecore/gateway/SettlementChannel.supportsCurrency",
+              "target_name": "java/Gateway.java::SettlementChannel.supportsCurrency",
+              "dispatch": "direct",
+              "status": "preserved",
+              "confidence": "certain"
+            },
+            {
+              "line": 26,
+              "old_line": 26,
+              "target_id": "ext::java.lang.IllegalArgumentException.IllegalArgumentException",
+              "target_name": "java.lang.IllegalArgumentException.IllegalArgumentException",
+              "dispatch": "external",
+              "status": "preserved",
+              "confidence": "certain"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "go/refund.go::TransferService.refundedFee",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [34],
+          "old_call_lines": [31],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.ExecuteRefund",
+          "to": "go/refund.go::TransferService.validateRefund",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [31],
+          "old_call_lines": [28],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/refund.go::TransferService.validateRefund",
+          "to": "go/service.go::TransferService.ValidateAccount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [23, 26],
+          "old_call_lines": [20, 23],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.PaymentProcessor",
+          "to": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.instance_init",
+          "dispatch": "non_virtual",
+          "status": "preserved",
+          "call_lines": [11],
+          "old_call_lines": [11],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.authorizeOnly",
+          "to": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.validateRequest",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [31],
+          "old_call_lines": [31],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.captureAuthorized",
+          "to": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.buildReceipt",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [50],
+          "old_call_lines": [50],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.charge",
+          "to": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.buildReceipt",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [104],
+          "old_call_lines": [104],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.charge",
+          "to": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.validateRequest",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [94],
+          "old_call_lines": [94],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.refund",
+          "to": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.buildReceipt",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [65],
+          "old_call_lines": [65],
+          "confidence": "certain"
+        },
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor.validateRequest",
+          "to": "java/Gateway.java::com/acmecore/gateway/SettlementChannel.supportsCurrency",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [25],
+          "old_call_lines": [25],
+          "confidence": "certain"
+        }
+      ],
+      "external_boundaries": [
+        {
+          "id": "ext::errors.New",
+          "kind": "stdlib",
+          "origin": "errors",
+          "target": "errors.New"
+        },
+        {
+          "id": "ext::java.lang.IllegalArgumentException.IllegalArgumentException",
+          "kind": "stdlib",
+          "origin": "java.lang.IllegalArgumentException",
+          "target": "java.lang.IllegalArgumentException.IllegalArgumentException"
+        },
+        {
+          "id": "ext::java.lang.String.isBlank",
+          "kind": "stdlib",
+          "origin": "java.lang.String",
+          "target": "java.lang.String.isBlank"
+        }
+      ],
+      "intra_scc_edges": [
+        {
+          "from": "go/ledger.go::AuditMiddleware.Balance",
+          "to": "go/ledger.go::LedgerBackend.Balance",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [128],
+          "old_call_lines": [128],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::AuditMiddleware.HasAccount",
+          "to": "go/ledger.go::LedgerBackend.HasAccount",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [132],
+          "old_call_lines": [132],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::AuditMiddleware.PostEntry",
+          "to": "go/ledger.go::LedgerBackend.PostEntry",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [124],
+          "old_call_lines": [124],
+          "confidence": "certain"
+        },
+        {
+          "from": "go/ledger.go::LedgerBackend.Balance",
+          "to": "go/ledger.go::AuditMiddleware.Balance",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [14],
+          "old_call_lines": [14],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence"
+        },
+        {
+          "from": "go/ledger.go::LedgerBackend.HasAccount",
+          "to": "go/ledger.go::AuditMiddleware.HasAccount",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [15],
+          "old_call_lines": [15],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence"
+        },
+        {
+          "from": "go/ledger.go::LedgerBackend.PostEntry",
+          "to": "go/ledger.go::AuditMiddleware.PostEntry",
+          "dispatch": "override",
+          "status": "preserved",
+          "call_lines": [13],
+          "old_call_lines": [13],
+          "confidence": "possible",
+          "reason": "dispatch-no-evidence"
+        },
+        {
+          "from": "rust/pipeline.rs::reconcile_a",
+          "to": "rust/pipeline.rs::reconcile_b",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [151],
+          "old_call_lines": [151],
+          "confidence": "certain"
+        },
+        {
+          "from": "rust/pipeline.rs::reconcile_b",
+          "to": "rust/pipeline.rs::reconcile_a",
+          "dispatch": "direct",
+          "status": "preserved",
+          "call_lines": [159],
+          "old_call_lines": [159],
+          "confidence": "certain"
+        }
+      ]
+    },
+    "types_dag": {
+      "nodes": [
+        {
+          "id": "go/refund.go::ledger.RefundRequest",
+          "kind": "type",
+          "type_kind": "struct",
+          "name": "RefundRequest",
+          "qualified_name": "go/refund.go::ledger.RefundRequest",
+          "file": "go/refund.go",
+          "language": "go",
+          "start_line": 6,
+          "end_line": 11,
+          "old_start_line": 6,
+          "old_end_line": 11,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged",
+          "signature": "struct RefundRequest",
+          "internal_fields": [
+            {
+              "name": "Original",
+              "type_name": "TransferReceipt",
+              "kind": "field",
+              "line": 7,
+              "old_line": 7,
+              "status": "preserved"
+            },
+            {
+              "name": "FromAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 8,
+              "old_line": 8,
+              "status": "preserved"
+            },
+            {
+              "name": "ToAccount",
+              "type_name": "string",
+              "kind": "field",
+              "line": 9,
+              "old_line": 9,
+              "status": "preserved"
+            },
+            {
+              "name": "AmountCents",
+              "type_name": "int64",
+              "kind": "field",
+              "line": 10,
+              "old_line": 10,
+              "status": "preserved"
+            }
+          ]
+        },
+        {
+          "id": "java/Gateway.java::com/acmecore/gateway/SettlementChannel",
+          "kind": "type",
+          "type_kind": "type",
+          "name": "SettlementChannel",
+          "qualified_name": "java/Gateway.java::SettlementChannel",
+          "file": "java/Gateway.java",
+          "language": "java",
+          "start_line": 3,
+          "end_line": 9,
+          "old_start_line": 3,
+          "old_end_line": 9,
+          "topo_layer": 0,
+          "is_test": false,
+          "is_generated": false,
+          "changed": false,
+          "status": "unchanged"
+        },
+        {
+          "id": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor",
+          "kind": "type",
+          "type_kind": "type",
+          "name": "PaymentProcessor",
+          "qualified_name": "java/PaymentProcessor.java::PaymentProcessor",
+          "file": "java/PaymentProcessor.java",
+          "language": "java",
+          "start_line": 6,
+          "end_line": 106,
+          "old_start_line": 6,
+          "old_end_line": 106,
+          "topo_layer": 1,
+          "is_test": false,
+          "is_generated": false,
+          "changed": true,
+          "status": "modified"
+        }
+      ],
+      "edges": [
+        {
+          "from": "java/PaymentProcessor.java::com/acmecore/gateway/PaymentProcessor",
+          "to": "java/Gateway.java::com/acmecore/gateway/SettlementChannel",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [7],
+          "old_call_lines": [7],
+          "confidence": "certain"
+        }
+      ],
+      "external_boundaries": [],
+      "intra_scc_edges": [
+        {
+          "from": "swift/Session.swift::SessionStatus",
+          "to": "swift/Session.swift::SessionStatus",
+          "dispatch": "struct_field",
+          "status": "preserved",
+          "call_lines": [4, 5, 6, 7, 8],
+          "old_call_lines": [4, 5, 6, 7, 8],
+          "confidence": "certain"
+        }
+      ]
+    }
+  }
+}

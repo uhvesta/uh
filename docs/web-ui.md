@@ -2,6 +2,65 @@
 
 `uh review`, `uh explore` and `uh queue` open the same browser UI. This page explains the UI and its controls. To choose what to review, see [Reviewing changes](review.md), [Exploring a codebase](explore.md) and [Review queue](queue.md).
 
+`uh review` opens on the [simple screen](#simple-screen). Everything from [Layout](#layout) down describes the advanced screen, which `uh review --advanced`, the **Advanced** button and `uh explore` open.
+
+## Simple screen
+
+One screen to review a pull request or a local set of changes: what is being reviewed on top, a picker on the left, the diff on the right.
+
+![Simple screen with the Files picker](ui_snapshots/14_simple_files.png)
+
+- **Top bar.** For a pull request: its number (a link to GitHub), title, state, and `head into base`. For local changes: the repository, `base → head`, the two short SHAs, and a title when there is one. Hover the refs for a sentence saying exactly what is compared. Then the file count and `+`/`−` totals (and how many untracked files a working-tree diff leaves out), **Open…**, Unified / Split, Light / Dark and **Advanced**. A review opened from the [queue](queue.md) also has **← Queue**.
+- **Picker.** Two tabs. **Files** lists the changed files by folder with a status letter (`A` added, `M` modified, `D` removed, `R` renamed), `+`/`−` counts and a check once viewed. **Symbols** lists the changed functions, methods and types under their file, with the line each starts on. Code outside any function is listed as `top-level code` when it changed. The filter box narrows either list as you type.
+- **Diff.** Every changed file, stacked in the picker's order. Clicking a file or symbol scrolls to it; scrolling moves the picker's highlight. Each file header has a collapse arrow, the path, its counts, **Graph** and a **Viewed** checkbox. Viewed files collapse and stay viewed across reloads. Binary files, renames and file mode changes are stated in words. A file with more than 4,000 diff lines waits for **Show it**.
+
+![Symbols picker after jumping to a function](ui_snapshots/15_simple_symbols.png)
+
+### File graph
+
+**Graph** on a file header (or ++g++) opens that file's graph above its diff. It is closed by default.
+
+![A file's graph opened above its diff](ui_snapshots/16_simple_file_graph.png)
+
+- Nodes are the functions of the file, callers on the left, callees on the right; an arrow is a call. Files without functions show their types and how they refer to each other.
+- Green is added, yellow changed, red removed, grey unchanged. Green and red arrows are calls the change added or removed.
+- A small number on a node's edge counts callers (`3›`) or callees (`›2`) outside the file. Click it to list them; names that are part of the diff are links.
+- Click a node to scroll the diff to that function. Greyed-out nodes are not part of the diff.
+- The graph is drawn to fit the pane and is at most 40% of the window tall. A file with more than 28 functions shows only the changed ones and their direct neighbours until you pick **Show all**. Four or more unchanged functions with the same callers fold into one dashed node such as `handle_get +11`; click it to unfold them.
+
+### Review something else
+
+**Open…** (or ++o++) loads another review into the same page without restarting `uh`:
+
+- **Pull request**: paste a pull request URL, or type `#123` or `owner/repo#123`, and press **Open**.
+- **Local changes**: one-click choices for uncommitted changes, the current branch against the default branch, and the last commit; or pick **Base** and **Head** from the repository's branches, tags and recent commits and press **Compare**. The two radio buttons choose between what head added since it branched off base (like a pull request) and everything that differs between the two. **Include uncommitted changes** adds the working tree when head is what is checked out.
+
+While it loads, the dialog says what it is doing. If it cannot be opened, the dialog says why and the current review stays. Static files written with `--dump-html` have no **Open…**.
+
+### Simple screen keys
+
+| Key | Action |
+|---|---|
+| ++f++ / ++s++ | Files / Symbols picker |
+| ++j++ / ++k++ | Next / previous file or symbol (also ++shift+down++ / ++shift+up++) |
+| ++slash++ | Focus the filter. ++enter++ jumps to the first match, ++esc++ clears it. |
+| ++g++ | Show or hide the graph of the current file |
+| ++v++ | Mark the current file viewed, or not viewed |
+| ++u++ | Switch between unified and split |
+| ++o++ | Open… |
+
+### Which screen opens
+
+| | Opens |
+|---|---|
+| `uh review` | The simple screen. |
+| `uh review --advanced` | The advanced screen: the Overview for a pull request or commit, else the Reader. |
+| `uh review --classic` | [Classic mode](#classic-mode). |
+| `default_view = "advanced"` or `"classic"` under [`[ui_settings]`](configuration.md#ui_settings) | That screen for every run; `--simple` overrides it. |
+| `?view=simple`, `?view=overview`, `?view=reader`, `?view=graph`, `?view=classic` in the URL | That screen for this page load. |
+
+**Advanced** on the simple screen and **Simple** in the advanced top bar switch at any time.
+
 ![Control Flow lens in the Reader, dark theme, split diff](ui_snapshots/03_diff_flow_reader_dark_split.png)
 
 ## Layout
@@ -10,7 +69,7 @@ The top bar has these parts, from left to right:
 
 - **← Home** (queue only), the rail toggle, and the repository name with its `base ← head` refs.
 - The **lens switch**: Control Flow, Structure, Files. Each tab shows its item count.
-- The **workspace mode switch**: Overview, Reader, Graph, Classic.
+- The **workspace mode switch**: Simple (reviews only, back to the [simple screen](#simple-screen)), Overview, Reader, Graph, Classic.
 - **Jump…** (the command palette), **Filters**, **Comments (n)**, the progress badge (`looked/total` in the current lens), **Next →**, **Looks good**, Settings, a link to the uh repository, and the light/dark toggle.
 
 Below the top bar, the **focus rail** on the left lists the current lens's items. The main area shows the selected item.
@@ -35,8 +94,8 @@ A lens sets what the rail lists. Switch with ++1++, ++2++, ++3++ or the tabs.
 
 | Mode | What it shows |
 |---|---|
-| Overview | The PR or diff summary and description. This is the first screen for GitHub PR and commit reviews. |
-| Reader | The code of the selected rail item. This is the default. |
+| Overview | The PR or diff summary and description. With `--advanced`, this is the first screen for GitHub PR and commit reviews. |
+| Reader | The code of the selected rail item. With `--advanced`, this is the first screen for local changes, and it is the first screen of `uh explore`. |
 | Graph | An interactive graph of the current lens, with a side drawer for the selected node. |
 | Classic | A flat diff in file order, like a forge's "Files changed" tab, with inline peeks. |
 
@@ -259,7 +318,7 @@ On first use, the theme follows the OS light or dark setting. The top-bar toggle
 
 ## Keyboard shortcuts
 
-Single-key shortcuts do not work in text fields.
+These are the advanced screen's shortcuts; the simple screen has [its own](#simple-screen-keys). Single-key shortcuts do not work in text fields.
 
 | Key | Action |
 |---|---|

@@ -1,7 +1,7 @@
 //! Structural interface implementation judging against flattened method requirements.
 
 use alloc::borrow::Cow;
-use core::mem;
+use core::{iter, mem};
 use std::collections::hash_map::Entry;
 
 use uhdiff_hir::edge::PossibleReason;
@@ -75,6 +75,10 @@ struct Requirement {
     /// Normalized result types (`None` per position for a type parameter), or `None` when
     /// unknown.
     returns: Option<Vec<Option<String>>>,
+    /// The result types as written, and the file declaring them: where types are compared by
+    /// identity ([`Subtyping::StructuralIdentical`], Go), a differently spelled identical type
+    /// (`rune` for `int32`, an alias `ID` for `string`) also agrees.
+    written_returns: (FileId, Vec<String>),
     /// How the interface's type parameters appear in this method (empty when it has none).
     generic: GenericUse,
     /// Directory of the package declaring the method when its name is unexported there (Go
@@ -236,21 +240,34 @@ impl Requirement {
         if let Some(decl) = index.types.get(owner.idx()) {
             generics.extend(decl.type_params.iter().map(|param| type_param_name(param)));
         }
+        let by_identity = index
+            .files
+            .get(callable.file_id.idx())
+            .is_some_and(|file| file.subtyping == Subtyping::StructuralIdentical);
+        let (written_file, written) = &self.written_returns;
         returns
             .iter()
             .zip(&callable.return_types)
-            .all(|(wanted, raw_got)| {
+            .zip(written.iter().map(Some).chain(iter::repeat(None)))
+            .all(|((wanted, raw_got), written_want)| {
                 let got = normalize_type_name(raw_got);
-                wanted
-                    .as_ref()
-                    .is_none_or(|want| *want == got || generics.contains(got))
+                wanted.as_ref().is_none_or(|want| {
+                    *want == got
+                        || generics.contains(got)
+                        || (by_identity
+                            && written_want.is_some_and(|raw_want| {
+                                index.go_identity_text_in(*written_file, raw_want)
+                                    == index.go_identity_text_in(callable.file_id, raw_got)
+                            }))
+                })
             })
     }
 }
 
-/// Flattens the requirements of a structural interface across embedded interfaces (and an
-/// interface alias target), noting whether an embedded element stays unresolved.
-fn interface_requirements(index: &Workspace, iface: TypeId) -> Requirements {
+/// The interface declarations reachable from `iface` through embedded interfaces (and an
+/// interface alias target), `iface` first, plus whether some embedded element stays unresolved
+/// (an unknown name or a third-party interface the adapter cannot flatten).
+fn interface_closure(index: &Workspace, iface: TypeId) -> (Vec<TypeId>, bool) {
     let mut closure: Vec<TypeId> = Vec::new();
     let mut seen: FxHashSet<TypeId> = FxHashSet::default();
     let mut queue: Vec<(TypeId, u8)> = vec![(iface, 0)];
@@ -296,6 +313,13 @@ fn interface_requirements(index: &Workspace, iface: TypeId) -> Requirements {
             }
         }
     }
+    (closure, open)
+}
+
+/// Flattens the requirements of a structural interface across embedded interfaces (and an
+/// interface alias target), noting whether an embedded element stays unresolved.
+fn interface_requirements(index: &Workspace, iface: TypeId) -> Requirements {
+    let (closure, open) = interface_closure(index, iface);
     let generics: FxHashSet<String> = closure
         .iter()
         .filter_map(|id| index.types.get(id.idx()))
@@ -316,6 +340,7 @@ fn interface_requirements(index: &Workspace, iface: TypeId) -> Requirements {
                         name: name.clone(),
                         params: None,
                         returns: None,
+                        written_returns: (decl.file_id, Vec::new()),
                         generic: GenericUse {
                             bound_params: Vec::new(),
                             bound_results: Vec::new(),
@@ -343,10 +368,18 @@ fn interface_requirements(index: &Workspace, iface: TypeId) -> Requirements {
                 .map(|ty| (!mentions_generic(ty)).then(|| normalize_type_name(ty).to_owned()))
                 .collect();
             let generic = generic_use(sig, params.is_none(), &generics);
+            // Outside languages that always declare results, a requirement without a result
+            // annotation (a Python Protocol `def close(self): ...`) has an unknown result.
+            let results_known = !sig.return_types.is_empty()
+                || index
+                    .files
+                    .get(decl.file_id.idx())
+                    .is_some_and(|file| RESULTS_DECLARED_LANGUAGES.contains(&file.language_id));
             methods.push(Requirement {
                 name: sig.name.clone(),
                 params,
-                returns: Some(returns),
+                returns: results_known.then_some(returns),
+                written_returns: (decl.file_id, sig.return_types.clone()),
                 generic,
                 package_scope: scope_of(&sig.name),
             });

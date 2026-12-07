@@ -1,58 +1,83 @@
 # Review a change
 
-`uh review` computes a diff, builds call and type graphs for the changed code, and shows them in the web UI in execution order. Input is a local repository (working tree, revision range, or patch file) or a GitHub pull request or commit URL.
+`uh review` shows a pull request, or a local set of changes as if it were one: a file and symbol picker on the left, the diff on the right, and each file's call graph on demand. Input is a local repository (working tree, two revisions, or patch file) or a GitHub pull request or commit.
 
 ```text
-uh review [TARGET] [RANGE] [OPTIONS]
+uh review [WHAT]... [OPTIONS]
 ```
 
-- `TARGET` is a repository directory, a GitHub PR URL, or a GitHub commit URL. It defaults to `.`.
-- `RANGE` is a git revision range, `<base>..<head>` or `<base>...<head>`, or a single revision.
+| Command | What it reviews |
+|---|---|
+| `uh review` | Your local changes: uncommitted changes if there are any, otherwise the current branch against the default branch. |
+| `uh review <base> <head>` | What `<head>` adds since it left `<base>`, like a pull request from `<head>` into `<base>`. |
+| `uh review <base>...<head>` | The same, written as a range. |
+| `uh review <base>..<head>` | The two tips compared directly. |
+| `uh review <PR URL>` | A GitHub pull request. |
+| `uh review 123` or `uh review '#123'` | Pull request 123 of the repository you are in. |
+| `uh review owner/repo#123` | Pull request 123 of `owner/repo` on github.com. |
+
+Put a directory first to review another repository: `uh review ~/src/myrepo main feature`.
 
 This page covers input and output. Flags: [CLI reference](reference/cli.md#uh-review). UI: [Web UI](web-ui.md).
 
 ## Review local changes
 
 ```sh
-uh review                          # uncommitted changes in ., or the last commit if clean
-uh review ~/src/myrepo             # same, in another repository
-uh review . main...HEAD            # what this branch adds since it left main
-uh review . HEAD~3..HEAD           # the last three commits
-uh review . main                   # same as main...HEAD
-uh review --base main              # same as main...HEAD
-uh review --base main --head topic # same as main...topic
+uh review                          # uncommitted changes, else this branch against the default branch
+uh review main feature             # what feature adds since it left main
+uh review main...feature           # the same
+uh review main..feature            # main and feature compared directly
+uh review HEAD~3..HEAD             # the last three commits
+uh review main                     # what HEAD adds since it left main (main...HEAD)
+uh review ~/src/myrepo             # local changes of another repository
 ```
 
-`RANGE` is the second positional argument, so a range needs a `TARGET` in front. `uh review HEAD~1..HEAD` treats `HEAD~1..HEAD` as a directory and fails:
-
-```text
-uhdiff: git diff HEAD failed: fatal: cannot change to 'HEAD~1..HEAD': No such file or directory
-```
-
-Write `uh review . HEAD~1..HEAD` instead.
+When `uh review` picks the comparison itself, it says so on stderr, for example `uh review: showing feature ahead of main, 2 commits (the last commit alone: 'uh review --commit')`.
 
 ### How the diff is chosen
 
-`uh review` applies the first matching rule:
+With no revision and no flag, `uh review` uses the first rule that applies:
 
-| Order | Input | Diff shown |
+| Order | State of the repository | Diff shown |
 |---|---|---|
-| 1 | `TARGET` is a GitHub PR URL | The pull request. `RANGE`, `--base`, `--head` and `--diff` are ignored. |
-| 2 | `TARGET` is a GitHub commit URL | The commit against its first parent. `RANGE`, `--base`, `--head` and `--diff` are ignored. |
-| 3 | `--diff <path\|->` | The patch file, or stdin for `-`. `RANGE`, `--base` and `--head` are ignored. |
-| 4 | `RANGE` is `<base>...<head>` | `git merge-base <base> <head>` to `<head>`. |
-| 5 | `RANGE` is `<base>..<head>` | `<base>` to `<head>` directly, no merge base. |
-| 6 | `RANGE` is a single revision `<rev>` | `git merge-base <rev> HEAD` to `HEAD`, the same as `<rev>...HEAD`. |
-| 7 | `--base <rev>` | `git merge-base <rev> <head>` to `<head>`, where `<head>` is `--head` or `HEAD`. |
-| 8 | Uncommitted changes exist | `git diff HEAD`: staged and unstaged changes to tracked files. Untracked files are not included. |
-| 9 | Clean working tree | `HEAD~1` to `HEAD`, the last commit. |
+| 1 | Tracked files have uncommitted changes | `git diff HEAD`: staged and unstaged changes. Untracked files are not included; the page says how many there are. |
+| 2 | The current branch has commits the default branch lacks | `git merge-base <default> HEAD` to `HEAD`. The default branch is the remote's `HEAD` branch (`origin`, then `upstream`, then any other remote), else `init.defaultBranch`, `main`, `master`, `trunk` or `develop`. |
+| 3 | The branch has commits its upstream lacks | The upstream to `HEAD`: your unpushed commits. |
+| 4 | Otherwise | The last commit against its first parent. |
+
+Words and flags choose the comparison explicitly:
+
+| Input | Diff shown |
+|---|---|
+| `<base> <head>`, `<base>...<head>`, `--base <rev> [--head <rev>]` | `git merge-base <base> <head>` to `<head>`. |
+| `<base>..<head>` | `<base>` to `<head>` directly, no merge base. |
+| `<rev>` that names a branch, tag or other ref | `git merge-base <rev> HEAD` to `HEAD`, the same as `<rev>...HEAD`. |
+| `<sha>`: 7 to 40 hex characters that are not also a ref name | That one commit against its first parent. Write `<sha>...` for everything since it. |
+| `--commit[=<rev>]` | One commit (default `HEAD`) against its first parent, or against the empty tree for a root commit. |
+| `--uncommitted` | Staged and unstaged changes against `HEAD`. |
+| `--staged` | The index against `HEAD`. |
+| `--unstaged` | The working tree against the index. |
+| `--include-uncommitted` | Added to a merge-base comparison whose head is `HEAD`: the diff runs to the working tree instead. |
+| `--diff <path\|->`, or the path of a file as the only word | The patch file, or stdin for `-`. |
+| `--dirs <old> <new>` | Two directories, or two files, that need not be in git. |
 
 An empty head side means `HEAD`: `main...` is `main...HEAD` and `main..` is `main..HEAD`.
 
-`--head` only applies with `--base`. Without `--base`, it is ignored and the working-tree rule applies.
+A word that could be read two ways is an error that shows how to write each reading. For example, a directory named `main` next to a branch named `main` gives:
+
+```text
+uhdiff: 'main' is ambiguous here:
+  for the path, write: uh review ./main
+  for the revision, write: uh review main...
+```
+
+A bare number is a pull request unless a branch, tag or directory has exactly that name; `'#123'` always means the pull request.
 
 !!! note "`..` versus `...`"
-    `main..topic` diffs the two tips directly. If `main` has moved on since `topic` branched, its new commits appear as reversed changes. `main...topic`, a single revision and `--base` diff from the merge base, showing only what `topic` added. This matches a pull request.
+    `main..topic` diffs the two tips directly. If `main` has moved on since `topic` branched, its new commits appear as reversed changes. `main topic`, `main...topic` and `--base` diff from the merge base, showing only what `topic` added. This matches a pull request.
+
+!!! note "Changed defaults"
+    Plain `uh review` on a clean branch used to show the last commit; it now shows the whole branch against the default branch (`uh review --commit` is the last commit). A bare SHA used to mean everything since that commit; it now means that commit alone (`uh review <sha>...` is everything since). A range no longer needs a directory in front: `uh review HEAD~1..HEAD` works.
 
 For every local revision comparison, `uh review` also runs `git merge-tree --write-tree` to find files that conflict when head merges into base. It leaves the working tree and index alone. It is skipped silently on git older than 2.38.
 
@@ -66,13 +91,20 @@ git diff main | uh review --diff -
 uh review ~/src/myrepo --diff /tmp/change.patch
 ```
 
-The patch is not applied. `TARGET` (default `.`) supplies the graphs: its working tree is the head side and its `HEAD` is the base side. The patch must describe changes already in that tree.
+The patch is not applied. The repository (the directory given first, default `.`) supplies the graphs: its working tree is the head side and its `HEAD` is the base side. The patch must describe changes already in that tree.
 
 ## Review a GitHub pull request
 
 ```sh
 uh review https://github.com/OWNER/REPO/pull/123
+uh review OWNER/REPO#123           # the same pull request on github.com
+uh review 123                      # pull request 123 of the repository you are in
+uh review '#123'                   # the same; quote the # for the shell
+uh review --pr                     # the pull request of the current branch
+uh review ~/src/myrepo '#123'      # pull request 123 of another checkout
 ```
+
+`123`, `'#123'` and `--pr` ask `gh pr view` in the repository for the pull request's URL, so they need a checkout whose remote is on GitHub. `HOST/OWNER/REPO#123` names another host.
 
 The URL form is `http(s)://<host>/<owner>/<repo>/pull/<number>`. Extra path segments, query strings and fragments are ignored, so a URL copied from the Files tab (`.../pull/123/files?w=1`) works. Any host is accepted. GitHub Enterprise works if `gh` is logged in to that host.
 
@@ -124,7 +156,7 @@ To save a default account:
 uh review --set-default-gh-account work-login
 ```
 
-This writes `default_gh_account` to the config file (`config.toml`), prints `Saved default GitHub account '<login>' to <path>`, and exits. If the command also has a `TARGET`, `--diff` or `--base`, it saves the default, then runs the review. Pass an empty string to clear it:
+This writes `default_gh_account` to the config file (`config.toml`), prints `Saved default GitHub account '<login>' to <path>`, and exits. If the command also says what to review (a word, `--diff` or `--base`), it saves the default, then runs the review. Pass an empty string to clear it:
 
 ```sh
 uh review --set-default-gh-account ""
@@ -178,7 +210,7 @@ uhdiff UI listening at http://127.0.0.1:53817 (Ctrl-C to stop)
 
 `--open` runs `open <url>` on macOS, `xdg-open <url>` elsewhere. A browser failure is ignored; the server keeps running.
 
-While running, the server answers on-demand UI requests (definition peeks, symbol links, scoped AST diffs), saves UI settings to the config file, and posts review comments to GitHub when asked from the UI.
+While running, the server answers on-demand UI requests (definition peeks, symbol links, scoped AST diffs), saves UI settings to the config file, and posts review comments to GitHub when asked from the UI. **Open…** on the page loads another pull request or comparison into the same server; see [Review something else](web-ui.md#review-something-else).
 
 ### Self-contained HTML
 
@@ -194,24 +226,131 @@ uh review . main...HEAD --dump-html out/review.html
 uh review . HEAD~1..HEAD --json > review.json
 ```
 
-`--json` prints the payload the UI loads, pretty-printed. Top-level keys: `schema_version`, `mode` (`"diff"`), `source`, `gh_auth`, `ui_settings`, `files`, `functions_dag` and `types_dag`. `source` describes the input:
+`--json` prints the payload the UI loads, pretty-printed, for every input form above. Editor integrations read it, so it is an interface: fields are added, never renamed or removed, while `schema_version` stays `1`. Optional fields are omitted when they are empty, `false` or unset unless the table says otherwise; readers must ignore fields they do not know.
+
+| Top-level key | Type | Meaning |
+|---|---|---|
+| `schema_version` | number | `1`. |
+| `mode` | string | `"diff"` for `uh review`. |
+| `source` | object | What is compared. See [`source`](#source). |
+| `files` | array | The changed files with their hunks, in patch order. See [`files`](#files). |
+| `functions_dag` | object | Call graph of the changed code and its surroundings. See [Graphs](#graphs). |
+| `types_dag` | object | Type graph, same shape. |
+| `gh_auth` | object | `gh` accounts the UI offers (`accounts`, `active_account`, `default_account`, `used_account`), the saved `theme` and the `settings_path`. |
+| `ui_settings` | object | Saved [UI settings](configuration.md#ui_settings) plus this run's flags. Omitted when nothing is set. |
+| `source_cache`, `base_source_cache` | object | File path to array of lines, for head and base, for the files the UI may show beyond the hunks. Omitted when empty. |
+
+#### `source`
 
 ```json
 {
   "kind": "git",
-  "title": "HEAD~1..HEAD",
-  "repo": "uhdiff",
-  "base_ref": "HEAD~1",
-  "head_ref": "HEAD",
-  "merge_base_sha": "639c9bef95f5740914611c1b0fff8884de9b416e",
-  "base_sha": "639c9bef95f5740914611c1b0fff8884de9b416e",
-  "head_sha": "d40edaf4d9ac0964f174a94346d6dffbfd28be31",
+  "title": "feature compared with main",
+  "repo": "myrepo",
+  "base_ref": "main",
+  "head_ref": "feature",
+  "merge_base_sha": "b1c7dbc7361e0cfa4b0b39a3688a092ff2741615",
+  "base_sha": "d7e84fc72724910e93ba276ba201bfc3fe4347ba",
+  "head_sha": "fc832e8fd33befab877ed039a82c4e29135704ee",
+  "author": "Ada",
   "has_conflict": false,
-  "repo_path": "/home/me/src/uhdiff"
+  "repo_path": "/home/me/src/myrepo",
+  "compare": {
+    "kind": "merge-base",
+    "summary": "Changes on feature since it left main",
+    "command": "uh review /home/me/src/myrepo main...feature",
+    "spec": "main...feature",
+    "branch": "feature"
+  },
+  "commits": [
+    {
+      "sha": "fc832e8fd33befab877ed039a82c4e29135704ee",
+      "short_sha": "fc832e8",
+      "author": "Ada",
+      "date": "2026-12-05T17:16:04-08:00",
+      "subject": "docs: edit notes"
+    }
+  ]
 }
 ```
 
-`kind` is `git` for local input, `github_pr` for a pull request, and `github_commit` for a commit. PR and commit payloads also carry fields such as `pr_url`, `author` and `description_md`. For a working-tree diff, `head_ref` is `working-tree`; for `--diff`, `base_ref` is `patch`.
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | `git` for local input, `github_pr` for a pull request, `github_commit` for a commit URL. |
+| `title` | string | The pull request title; for local input, the subject of a single commit, `Uncommitted changes`, or `<head> compared with <base>`. |
+| `repo` | string | Repository folder name, or `owner/repo` for GitHub input. |
+| `base_ref`, `head_ref` | string | The two sides as the user named them. For a working-tree diff `head_ref` is `working-tree` (with `base_ref` `HEAD`), or `<head> + uncommitted` with `--include-uncommitted`; for `--diff`, `base_ref` is `patch`. |
+| `merge_base_sha`, `base_sha`, `head_sha` | string | Full SHAs, when known. The diff starts at `merge_base_sha` for merge-base comparisons. |
+| `pr_number`, `pr_url`, `pr_state` | number, string, string | Pull requests only. `pr_state` is `OPEN`, `CLOSED` or `MERGED`. |
+| `author` | string | Pull request or commit author. |
+| `description_md` | string | Pull request body, or the body of a single commit, as Markdown. |
+| `labels` | array of strings | Pull request labels. |
+| `conflicts` | array of strings | Files that conflict when head merges into base. |
+| `has_conflict` | boolean | Always present. |
+| `repo_path` | string | Absolute path of the local repository. Absent for GitHub input. |
+| `queue_id` | string | Set when the review was opened from [`uh queue`](queue.md). |
+| `compare` | object | How the two sides are compared; see below. |
+| `commits` | array | Commits in the comparison, newest first, at most 250: `sha`, `short_sha`, `author`, `date` (ISO 8601), `subject`, and `body` when it has one. Absent for pull requests and working-tree diffs. |
+
+`compare`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | `merge-base`, `direct`, `commit`, `uncommitted`, `staged`, `unstaged`, `dirs`, `pr` or `remote-commit`. |
+| `summary` | string | One plain sentence, for example `Changes on feature since it left main`. |
+| `include_uncommitted` | boolean | `true` when uncommitted changes are added on top of a branch comparison. |
+| `command` | string | A `uh review ...` command line that opens the same comparison again. |
+| `spec` | string | The same, as the arguments after the repository directory. `POST /api/compare` accepts it. |
+| `branch` | string | The branch checked out when the comparison was made. |
+| `untracked` | number | Untracked files left out of a working-tree diff. |
+
+#### `files`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | Path at head (at base for a removed file), relative to the repository root. |
+| `old_path` | string | Path at base, for a renamed file. |
+| `change` | string | `added`, `modified`, `removed` or `renamed`. |
+| `language` | string | Language id such as `rust` or `go`; `other` when unknown. |
+| `is_test`, `is_generated` | boolean | Always present. |
+| `added`, `removed` | number | Line counts. |
+| `binary` | boolean | `true` for a binary file, which has no hunks. |
+| `old_mode`, `new_mode` | string | Git file modes such as `100644` and `100755`, when the mode changed. |
+| `hunks` | array | `header` (the `@@` line), `old_start`, `old_count`, `new_start`, `new_count` and `lines`. |
+
+Each line of a hunk has `kind` (`context`, `add` or `del`), `text` without the leading marker, `old_line` (absent on `add`) and `new_line` (absent on `del`), both 1-based.
+
+#### Graphs
+
+`functions_dag` and `types_dag` each hold `nodes`, `edges`, `external_boundaries` and `intra_scc_edges`. They describe the same graphs as [`uh graph`](graph.md), with diff status added.
+
+| Node field | Type | Meaning |
+|---|---|---|
+| `id` | string | Stable id: `<file>::<qualified name>`, or `scc::<id of one member>` for a recursive group. |
+| `kind` | string | `callable`, `declaration`, `recursive_group`, or `type` in the type graph. |
+| `name`, `qualified_name` | string | Short and qualified names. |
+| `file` | string | Declaring file. `old_file` is set when the symbol moved from another file. |
+| `language` | string | Language id. |
+| `start_line`, `end_line` | number | 1-based lines at head (at base for a removed symbol). |
+| `old_start_line`, `old_end_line` | number | Lines at base, when the symbol exists there. |
+| `changed` | boolean | A changed line falls in the symbol. |
+| `status` | string | `unchanged`, `modified`, `added`, `removed` or `moved`. |
+| `is_initializer` | boolean | `true` for the synthetic node that stands for top-level code (named `module-init`) or class initializer code. It is not a declared function; its lines run from the first to the last such statement and enclose the file's other symbols. |
+| `is_test`, `is_generated`, `moved` | boolean | Always present. |
+| `topo_layer` | number | Bottom-up layer: `0` calls nothing in the graph. |
+| `members` | array | `recursive_group` only: each member's `id`, `name`, `qualified_name`, `file`, `start_line`, `end_line` (its own, from the graph's `member_spans`) and `changed` (the group's). |
+| `signature`, `type_kind`, `externals`, `unresolved_calls`, `internal_calls`, `internal_fields`, `inlay_diffs` | | Detail the web UI shows inside a symbol. |
+
+| Edge field | Type | Meaning |
+|---|---|---|
+| `from`, `to` | string | Node ids: caller to callee, or type to the type it refers to. |
+| `status` | string | `preserved`, `added` or `removed`. |
+| `dispatch` | string | How the call is made, as in [`uh graph`](graph.md): `direct`, `function_ref`, `override`, `struct_field` and so on. |
+| `confidence` | string | `certain` or `possible`; `reason` says why when `possible`. |
+| `call_lines`, `old_call_lines` | array of numbers | Lines of the call sites at head and base. |
+| `from_member`, `to_member` | string | The member, when an end is a recursive group. |
+
+To list the changed symbols of a file the way the web UI does, take the nodes with that `file` whose `status` is not `unchanged`; for a `recursive_group`, take its `members` and keep those whose own line range contains a changed line of the file's hunks; for an `is_initializer` node, keep it only if a changed line lies outside every other symbol of the file.
 
 For machine-readable graphs without the review UI payload, see [`uh graph`](graph.md).
 
@@ -221,16 +360,21 @@ These flags set how the UI opens for this run. They apply to the served UI and `
 
 | Flag | Effect |
 |---|---|
-| `--ast-diff` | Turns on scoped structural AST diff highlighting. Off by default. |
+| (none) | Opens on the simple screen: file and symbol picker, diff, file graphs on demand. |
+| `--advanced` | Opens on the advanced screen: the Overview for a pull request or commit, else the Reader, with lenses, the graph canvas and the rest. |
 | `--classic` | Opens in classic mode: a flat, file-order diff with inline definition peeks. |
-| `--inlay-diffs` | Turns on inline type and call diff inlays. On by default, so this matters only when they were turned off and saved in settings. |
+| `--simple` | Opens on the simple screen even when `default_view` in the config file says otherwise. |
+| `--ast-diff` | Turns on scoped structural AST diff highlighting in the advanced screen. Off by default. |
+| `--inlay-diffs` | Turns on inline type and call diff inlays in the advanced screen. On by default, so this matters only when they were turned off and saved in settings. |
+
+`--simple`, `--advanced` and `--classic` exclude each other. To change the screen for every run, set `default_view` under [`[ui_settings]`](configuration.md#ui_settings) to `"advanced"` or `"classic"`.
 
 ```sh
-uh review https://github.com/OWNER/REPO/pull/123 --ast-diff --open
-uh review . main...HEAD --classic --dump-html classic.html
+uh review https://github.com/OWNER/REPO/pull/123 --advanced --ast-diff --open
+uh review main...HEAD --classic --dump-html classic.html
 ```
 
-All three can be toggled in the UI. See [Web UI](web-ui.md) for what each mode shows.
+The page switches between the screens too: **Advanced** on the simple screen, **Simple** in the advanced top bar. See [Web UI](web-ui.md) for what each shows.
 
 ## Progress
 

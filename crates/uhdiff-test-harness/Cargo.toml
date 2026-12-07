@@ -8,8 +8,10 @@ publish.workspace = true
 
 [dependencies]
 uhdiff-hir.workspace = true
+uhdiff-index.workspace = true
 uhdiff-pipeline.workspace = true
 uhdiff-report.workspace = true
+uhdiff-resolve.workspace = true
 
 [lints]
 workspace = true

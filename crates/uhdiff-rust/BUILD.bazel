@@ -28,8 +28,12 @@ rust_test(
     lint_config = lint_config(),
     deps = [
         ":uhdiff_rust",
+        "//crates/uhdiff-cpp:uhdiff_cpp",
+        "//crates/uhdiff-go:uhdiff_go",
         "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-python:uhdiff_python",
         "//crates/uhdiff-report:uhdiff_report",
         "//crates/uhdiff-test-harness:uhdiff_test_harness",
+        "//crates/uhdiff-ts:uhdiff_ts",
     ],
 )

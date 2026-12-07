@@ -12,7 +12,10 @@ use crate::{
     BorrowedDag, BorrowedDagEdge, BorrowedDagNode, BorrowedExternalBoundary, BorrowedLines,
     BorrowedMembers, Dag, DagEdge, DagNode, DagNodeKind, DagStats, ExternalBoundary,
 };
-use uhdiff_hir::edge::{Confidence, DispatchKind, ExternalKind, PossibleReason, UnresolvedCall};
+use uhdiff_hir::edge::{
+    Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
+};
+use uhdiff_hir::parse::discover::SkippedSource;
 
 /// Minimum slice length before spawning worker threads for an array.
 const PARALLEL_THRESHOLD: usize = 2048;
@@ -30,6 +33,9 @@ const BOUNDARY_BASE_BYTES: usize = 96;
 
 /// Fixed JSON structural overhead per [`UnresolvedCall`].
 const UNRESOLVED_BASE_BYTES: usize = 72;
+
+/// Fixed JSON structural overhead per [`OpaqueChain`].
+const OPAQUE_CHAIN_BASE_BYTES: usize = 96;
 
 /// Two-digit base-10 lookup table (`"00"`, `"01"`, ..., `"99"`).
 const DIGITS2: [u8; 200] = *b"\
@@ -80,6 +86,22 @@ impl Dag {
             out,
             push_unresolved_call,
         )?;
+        out.write_all(br#","opaque_external_chains":"#)?;
+        write_json_array(
+            &self.opaque_external_chains,
+            est_opaque_chain_bytes,
+            out,
+            push_opaque_chain,
+        )?;
+        if !self.skipped_files.is_empty() {
+            out.write_all(br#","skipped_files":"#)?;
+            write_json_array(
+                &self.skipped_files,
+                est_skipped_file_bytes,
+                out,
+                push_skipped_file,
+            )?;
+        }
         out.write_all(br#","stats":"#)?;
         write_stats(&self.stats, out)?;
         if let Some(companion) = self.companion_types_dag.as_deref() {
@@ -141,6 +163,22 @@ impl BorrowedDag<'_> {
             out,
             push_unresolved_call,
         )?;
+        out.write_all(br#","opaque_external_chains":"#)?;
+        write_json_array(
+            self.opaque_external_chains,
+            est_opaque_chain_bytes,
+            out,
+            push_opaque_chain,
+        )?;
+        if !self.skipped_files.is_empty() {
+            out.write_all(br#","skipped_files":"#)?;
+            write_json_array(
+                self.skipped_files,
+                est_skipped_file_bytes,
+                out,
+                push_skipped_file,
+            )?;
+        }
         out.write_all(br#","stats":"#)?;
         write_stats(&self.stats, out)?;
         if let Some(companion) = self.companion_types_dag {
@@ -250,6 +288,15 @@ const fn est_unresolved_bytes(call: &UnresolvedCall) -> usize {
         .saturating_add(call.file.len())
         .saturating_add(call.expression.len())
         .saturating_add(call.reason.len())
+}
+
+/// Estimates the serialized byte length of an [`OpaqueChain`].
+#[inline]
+const fn est_opaque_chain_bytes(chain: &OpaqueChain) -> usize {
+    OPAQUE_CHAIN_BASE_BYTES
+        .saturating_add(chain.file.len())
+        .saturating_add(chain.expression.len())
+        .saturating_add(chain.head.len())
 }
 
 /// Computes an accurate pre-allocation capacity for formatting `chunk` so the chunk buffer never
@@ -372,7 +419,7 @@ fn write_stats<W>(stats: &DagStats, out: &mut W) -> io::Result<()>
 where
     W: io::Write + ?Sized,
 {
-    let mut buf = Vec::with_capacity(96);
+    let mut buf = Vec::with_capacity(160);
     buf.extend_from_slice(br#"{"files_indexed":"#);
     push_usize(&mut buf, stats.files_indexed);
     buf.extend_from_slice(br#","callables":"#);
@@ -381,6 +428,14 @@ where
     push_usize(&mut buf, stats.edges);
     buf.extend_from_slice(br#","unresolved":"#);
     push_usize(&mut buf, stats.unresolved);
+    buf.extend_from_slice(br#","opaque_external":"#);
+    push_usize(&mut buf, stats.opaque_external);
+    buf.extend_from_slice(br#","untyped_stdlib":"#);
+    push_usize(&mut buf, stats.untyped_stdlib);
+    if stats.skipped_files != 0 {
+        buf.extend_from_slice(br#","skipped_files":"#);
+        push_usize(&mut buf, stats.skipped_files);
+    }
     buf.push(b'}');
     out.write_all(&buf)
 }
@@ -407,7 +462,21 @@ fn push_owned_node(buf: &mut Vec<u8>, node: &DagNode) {
             push_json_str(buf, member);
         }
     }
-    buf.extend_from_slice(b"]}");
+    buf.push(b']');
+    push_node_suffix(
+        buf,
+        node.is_initializer,
+        node.member_spans.iter().map(|member| {
+            (
+                member.id.as_str(),
+                member.kind,
+                member.file.as_str(),
+                member.start_line,
+                member.end_line,
+                member.is_initializer,
+            )
+        }),
+    );
 }
 
 /// Appends a [`BorrowedDagNode`] as a compact JSON object.
@@ -437,7 +506,56 @@ fn push_borrowed_node(buf: &mut Vec<u8>, node: &BorrowedDagNode<'_>) {
             }
         }
     }
-    buf.extend_from_slice(b"]}");
+    buf.push(b']');
+    push_node_suffix(
+        buf,
+        node.is_initializer,
+        node.member_spans.iter().map(|member| {
+            (
+                member.id,
+                member.kind,
+                member.file,
+                member.start_line,
+                member.end_line,
+                member.is_initializer,
+            )
+        }),
+    );
+}
+
+/// One `member_spans` entry: `(id, kind, file, start_line, end_line, is_initializer)`.
+type MemberSpanFields<'item> = (&'item str, DagNodeKind, &'item str, u32, u32, bool);
+
+/// Appends the optional `is_initializer` and `member_spans` node fields and the closing `}`.
+fn push_node_suffix<'item, I>(buf: &mut Vec<u8>, is_initializer: bool, member_spans: I)
+where
+    I: ExactSizeIterator<Item = MemberSpanFields<'item>>,
+{
+    if is_initializer {
+        buf.extend_from_slice(br#","is_initializer":true"#);
+    }
+    if member_spans.len() > 0 {
+        buf.extend_from_slice(br#","member_spans":["#);
+        for (idx, (id, kind, file, start_line, end_line, member_init)) in member_spans.enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            buf.extend_from_slice(br#"{"id":"#);
+            push_json_str(buf, id);
+            buf.extend_from_slice(dag_member_kind_and_file_key(kind));
+            push_json_str(buf, file);
+            buf.extend_from_slice(br#","start_line":"#);
+            push_u32(buf, start_line);
+            buf.extend_from_slice(br#","end_line":"#);
+            push_u32(buf, end_line);
+            if member_init {
+                buf.extend_from_slice(br#","is_initializer":true"#);
+            }
+            buf.push(b'}');
+        }
+        buf.push(b']');
+    }
+    buf.push(b'}');
 }
 
 /// Appends all [`DagNode`] fields up to and including `"members":[`.
@@ -619,6 +737,42 @@ fn push_unresolved_call(buf: &mut Vec<u8>, call: &UnresolvedCall) {
     buf.push(b'}');
 }
 
+/// Estimated JSON bytes of one [`SkippedSource`].
+const fn est_skipped_file_bytes(skipped: &SkippedSource) -> usize {
+    32_usize
+        .saturating_add(skipped.rel_path.len())
+        .saturating_add(skipped.reason.len())
+}
+
+/// Appends a [`SkippedSource`] as a compact JSON object.
+fn push_skipped_file(buf: &mut Vec<u8>, skipped: &SkippedSource) {
+    buf.extend_from_slice(br#"{"file":"#);
+    push_json_str(buf, &skipped.rel_path);
+    buf.extend_from_slice(br#","reason":"#);
+    push_json_str(buf, skipped.reason);
+    buf.push(b'}');
+}
+
+/// Appends an [`OpaqueChain`] as a compact JSON object.
+fn push_opaque_chain(buf: &mut Vec<u8>, chain: &OpaqueChain) {
+    buf.extend_from_slice(br#"{"file":"#);
+    push_json_str(buf, &chain.file);
+    buf.extend_from_slice(br#","line":"#);
+    push_u32(buf, chain.line);
+    buf.extend_from_slice(br#","expression":"#);
+    push_json_str(buf, &chain.expression);
+    buf.extend_from_slice(br#","head":"#);
+    push_json_str(buf, &chain.head);
+    buf.extend_from_slice(match chain.kind {
+        ExternalKind::Stdlib => br#","kind":"stdlib","calls":"#.as_slice(),
+        ExternalKind::Dependency => br#","kind":"dependency","calls":"#.as_slice(),
+        ExternalKind::Interface => br#","kind":"interface","calls":"#.as_slice(),
+        ExternalKind::Generated => br#","kind":"generated","calls":"#.as_slice(),
+    });
+    push_u32(buf, chain.calls);
+    buf.push(b'}');
+}
+
 /// Returns `,"kind":"...","name":` for [`DagNodeKind`].
 #[inline]
 const fn dag_node_kind_and_name_key(kind: DagNodeKind) -> &'static [u8] {
@@ -626,6 +780,16 @@ const fn dag_node_kind_and_name_key(kind: DagNodeKind) -> &'static [u8] {
         DagNodeKind::Callable => br#","kind":"callable","name":"#,
         DagNodeKind::RecursiveGroup => br#","kind":"recursive_group","name":"#,
         DagNodeKind::Declaration => br#","kind":"declaration","name":"#,
+    }
+}
+
+/// Returns `,"kind":"...","file":` for a [`crate::DagMember`] kind.
+#[inline]
+const fn dag_member_kind_and_file_key(kind: DagNodeKind) -> &'static [u8] {
+    match kind {
+        DagNodeKind::Callable => br#","kind":"callable","file":"#,
+        DagNodeKind::RecursiveGroup => br#","kind":"recursive_group","file":"#,
+        DagNodeKind::Declaration => br#","kind":"declaration","file":"#,
     }
 }
 
@@ -682,6 +846,7 @@ const fn possible_reason_field(reason: PossibleReason) -> &'static [u8] {
         PossibleReason::DecoratorWrapped => br#","reason":"decorator-wrapped""#,
         PossibleReason::ExternalShadowing => br#","reason":"external-shadowing""#,
         PossibleReason::UnionMember => br#","reason":"union-member""#,
+        PossibleReason::ExternalPassthrough => br#","reason":"external-passthrough""#,
     }
 }
 

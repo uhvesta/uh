@@ -9,10 +9,8 @@ use alloc::sync::Arc;
 use core::borrow::Borrow;
 use core::num::NonZeroUsize;
 use core::ops::Range;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::thread;
 
 use crate::cache::{
@@ -20,7 +18,9 @@ use crate::cache::{
     encode_binding_source_bytes, encode_returned_values_bytes,
 };
 use crate::pipeline::BoundaryMode;
-use uhdiff_hir::edge::{Confidence, DispatchKind, ExternalKind, PossibleReason, UnresolvedCall};
+use uhdiff_hir::edge::{
+    Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
+};
 use uhdiff_hir::fx::FxHashSet;
 use uhdiff_hir::hir::{
     Callable, CallableKind, ExportMember, Field, File as HirFile, Import, MethodSig, ModDecl,
@@ -29,7 +29,7 @@ use uhdiff_hir::hir::{
 use uhdiff_hir::ids::{CallableId, FileId, TypeId};
 use uhdiff_hir::intern::StringInterner;
 use uhdiff_hir::language::{Registry, Subtyping};
-use uhdiff_hir::parse::discover::WorkspaceMeta;
+use uhdiff_hir::parse::discover::{SkippedSource, WorkspaceMeta};
 use uhdiff_hir::parse::treesitter::Span;
 use uhdiff_index::{
     ExtractedFile, FileFlags, IndexedCallable, IndexedFile, IndexedType, Workspace,
@@ -42,10 +42,12 @@ use uhdiff_mmap::rows::{
     SymtabFileRow, SymtabImportRow, SymtabMethodSigRow, SymtabModDeclRow, SymtabRangeRow,
     SymtabShardMetaRow, SymtabTypeRow,
 };
-use uhdiff_mmap::{FlatArchive, FlatArchiveWriter, StringPoolBuilder, StringPoolView};
+use uhdiff_mmap::{
+    FlatArchive, FlatArchiveWriter, Seal, StringPoolBuilder, StringPoolView, write_sealed_atomic,
+};
 use uhdiff_report::{
-    BorrowedDag, BorrowedDagEdge, BorrowedDagNode, BorrowedExternalBoundary, BorrowedLines,
-    BorrowedMembers, Dag, DagNodeKind, DagStats,
+    BorrowedDag, BorrowedDagEdge, BorrowedDagMember, BorrowedDagNode, BorrowedExternalBoundary,
+    BorrowedLines, BorrowedMembers, Dag, DagNodeKind, DagStats,
 };
 use uhdiff_resolve::calls::{ExternalHit, ResolutionOutput, ResolvedEdge};
 
@@ -69,6 +71,13 @@ const TAG_DAG_STATS: u32 = 8;
 const TAG_STR_OFFSETS: u32 = 9;
 /// String pool UTF-8 bytes (`&[u8]`).
 const TAG_STR_BYTES: u32 = 10;
+/// Section tag: recursive-group member spans (`&[u32]`, see `uhdiff_report`'s `.uhdm` writer).
+const TAG_DAG_MEMBER_SPANS: u32 = 13;
+/// Section tag: opaque external chains (`&[u32]`, [`OPAQUE_ROW_WORDS`] words each, see
+/// `uhdiff_report`'s `.uhdm` writer). Absent when the DAG has none.
+const TAG_DAG_OPAQUE: u32 = 14;
+/// `DagNodeRow::kind_flags` bit for an initializer node.
+const NODE_INITIALIZER_BIT: u32 = 1_u32 << 4_u32;
 
 /// Section tags for declaration-skeleton `.uhdm` archives.
 const TAG_SKEL_FILES: u32 = 101;
@@ -100,59 +109,18 @@ pub(crate) fn dag_mmap_path(repo_dir: &Path, boundaries: BoundaryMode) -> PathBu
     repo_dir.join(format!("dag_calls_{suffix}.uhdm"))
 }
 
-/// Returns the 8-byte generation sidecar path for `dag_calls_{suffix}.uhdm`.
-#[must_use]
-fn dag_mmap_gen_path(repo_dir: &Path, boundaries: BoundaryMode) -> PathBuf {
-    let suffix = match boundaries {
-        BoundaryMode::All => "all",
-        BoundaryMode::ThirdParty => "tp",
-        BoundaryMode::None => "none",
-    };
-    repo_dir.join(format!("dag_calls_{suffix}.gen"))
-}
+/// Where a freshly built condensed call DAG is cached: the repository cache directory, the
+/// boundary mode that names the file, and the seal naming the state it was built from
+/// (`cache::StateKeys::calls_dag`).
+pub(crate) type DagCacheSlot<'path> = (&'path Path, BoundaryMode, Seal);
 
-/// Reads the 8-byte little-endian generation sidecar for `dag_calls_{suffix}.uhdm`.
-#[expect(
-    clippy::little_endian_bytes,
-    reason = "explicit little-endian wire format for 8-byte generation sidecar"
-)]
-fn read_dag_generation_sidecar(repo_dir: &Path, boundaries: BoundaryMode) -> Option<u64> {
-    let bytes = fs::read(dag_mmap_gen_path(repo_dir, boundaries)).ok()?;
-    let arr: [u8; 8] = bytes.try_into().ok()?;
-    Some(u64::from_le_bytes(arr))
-}
-
-/// Atomically writes `bytes` to `path` via a sibling `.tmp` file and rename.
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let pid = process::id();
-    let tmp_name = format!(
-        ".{}.{pid}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("cache.bin")
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let res = fs::write(&tmp_path, bytes).and_then(|()| fs::rename(&tmp_path, path));
-    if res.is_err() {
-        drop(fs::remove_file(&tmp_path));
-    }
-    res
-}
-
-/// Writes `dag_calls_{suffix}.uhdm` and its 8-byte generation sidecar atomically.
-#[expect(
-    clippy::little_endian_bytes,
-    reason = "explicit little-endian wire format for 8-byte generation sidecar"
-)]
-fn write_dag_mmap_bytes(repo_dir: &Path, boundaries: BoundaryMode, generation: u64, bytes: &[u8]) {
-    let path = dag_mmap_path(repo_dir, boundaries);
-    if write_bytes_atomic(&path, bytes).is_ok() {
-        let gen_path = dag_mmap_gen_path(repo_dir, boundaries);
-        drop(write_bytes_atomic(&gen_path, &generation.to_le_bytes()));
-    }
+/// Writes `dag_calls_{suffix}.uhdm` (the binary DAG `bytes` followed by `seal`) atomically.
+fn write_dag_mmap_bytes(repo_dir: &Path, boundaries: BoundaryMode, seal: Seal, bytes: &[u8]) {
+    drop(write_sealed_atomic(
+        &dag_mmap_path(repo_dir, boundaries),
+        bytes,
+        seal,
+    ));
 }
 
 /// Decodes [`DagNodeKind`] from 2 bits.
@@ -219,6 +187,7 @@ const fn encode_reason(reason: Option<PossibleReason>) -> u8 {
         Some(PossibleReason::DecoratorWrapped) => 7,
         Some(PossibleReason::ExternalShadowing) => 8,
         Some(PossibleReason::UnionMember) => 9,
+        Some(PossibleReason::ExternalPassthrough) => 10,
     }
 }
 
@@ -234,6 +203,7 @@ const fn decode_reason(val: u8) -> Option<PossibleReason> {
         7 => Some(PossibleReason::DecoratorWrapped),
         8 => Some(PossibleReason::ExternalShadowing),
         9 => Some(PossibleReason::UnionMember),
+        10 => Some(PossibleReason::ExternalPassthrough),
         _ => None,
     }
 }
@@ -300,17 +270,17 @@ fn decode_edge_rows<'archive>(
 }
 
 /// Persists a condensed [`BorrowedDag`] into an 8-byte-aligned zero-copy `.uhdm` archive
-/// (byte-for-byte identical to [`BorrowedDag::write_binary`]) with an 8-byte `.gen` sidecar
-/// for O(1) warm 0-changed loading.
+/// (payload byte-for-byte identical to [`BorrowedDag::write_binary`]) sealed with `seal`, for
+/// warm 0-changed loading.
 pub(crate) fn save_borrowed_dag_mmap(
     repo_dir: &Path,
     boundaries: BoundaryMode,
-    generation: u64,
+    seal: Seal,
     dag: &BorrowedDag<'_>,
 ) {
     let mut buf = Vec::new();
     if dag.write_binary(&mut buf).is_ok() {
-        write_dag_mmap_bytes(repo_dir, boundaries, generation, &buf);
+        write_dag_mmap_bytes(repo_dir, boundaries, seal, &buf);
     }
 }
 
@@ -322,13 +292,13 @@ pub(crate) fn save_borrowed_dag_mmap(
 /// Returns any [`io::Error`] encountered while encoding or writing to `out`.
 pub(crate) fn write_and_maybe_cache_binary_dag<W>(
     dag: &BorrowedDag<'_>,
-    save_to_cache: Option<(&Path, BoundaryMode, u64)>,
+    save_to_cache: Option<DagCacheSlot<'_>>,
     out: &mut W,
 ) -> io::Result<()>
 where
     W: io::Write + ?Sized,
 {
-    let Some((repo_dir, boundaries, generation)) = save_to_cache else {
+    let Some((repo_dir, boundaries, seal)) = save_to_cache else {
         return dag.write_binary(out);
     };
     let est_cap = dag
@@ -341,33 +311,29 @@ where
     dag.write_binary(&mut buf)?;
     let bytes = buf.as_slice();
     thread::scope(|scope| {
-        let h_save =
-            scope.spawn(move || write_dag_mmap_bytes(repo_dir, boundaries, generation, bytes));
+        let h_save = scope.spawn(move || write_dag_mmap_bytes(repo_dir, boundaries, seal, bytes));
         let write_res = out.write_all(bytes);
         drop(h_save.join());
         write_res
     })
 }
 
-/// Streams an already-cached, generation-validated `.uhdm` condensed call DAG directly from its
-/// memory-mapped pages into `out` without decoding rows.
+/// Streams an already-cached `.uhdm` condensed call DAG, verified to carry `expected`, directly
+/// from its memory-mapped pages into `out` without decoding rows.
 ///
-/// Returns `Ok(Some(unresolved_count))` on cache hit, `Ok(None)` on miss/stale generation, or
-/// `Err(io_err)` if writing to `out` fails.
+/// Returns `Ok(Some(unresolved_count))` on cache hit, `Ok(None)` when the file is missing,
+/// damaged or was built from another state, or `Err(io_err)` if writing to `out` fails.
 pub(crate) fn try_stream_zero_changed_dag_mmap<W>(
     repo_dir: &Path,
     boundaries: BoundaryMode,
-    expected_generation: u64,
+    expected: Seal,
     out: &mut W,
 ) -> io::Result<Option<usize>>
 where
     W: io::Write + ?Sized,
 {
-    if read_dag_generation_sidecar(repo_dir, boundaries) != Some(expected_generation) {
-        return Ok(None);
-    }
     let path = dag_mmap_path(repo_dir, boundaries);
-    let Ok(archive) = FlatArchive::open(&path) else {
+    let Ok(archive) = FlatArchive::open_sealed(&path, expected) else {
         return Ok(None);
     };
     let Some(stats_row) = archive
@@ -382,24 +348,23 @@ where
     ))
 }
 
-/// Opens the zero-copy `.uhdm` condensed call DAG archive for `boundaries`, validates `generation`
-/// in O(1), constructs a zero-copy [`BorrowedDag`] borrowing directly from `mmap` pages, and
-/// passes it to `visit`. Returns `Err(visit)` on cache miss, stale generation, or corrupt archive.
+/// Opens the zero-copy `.uhdm` condensed call DAG archive for `boundaries`, verifies it carries
+/// `expected`, constructs a zero-copy [`BorrowedDag`] borrowing directly from `mmap` pages, and
+/// passes it to `visit`. Returns `Err(visit)` when the file is missing, damaged or was built
+/// from another state. `skipped_files` is the manifest's list: the archive does not hold it.
 pub(crate) fn visit_zero_changed_dag_mmap<R, F>(
     repo_dir: &Path,
     boundaries: BoundaryMode,
-    expected_generation: u64,
+    expected: Seal,
     companion_types_dag: Option<&Dag>,
+    skipped_files: &[SkippedSource],
     visit: F,
 ) -> Result<R, F>
 where
     F: FnOnce(&BorrowedDag<'_>) -> R,
 {
-    if read_dag_generation_sidecar(repo_dir, boundaries) != Some(expected_generation) {
-        return Err(visit);
-    }
     let path = dag_mmap_path(repo_dir, boundaries);
-    let Ok(archive) = FlatArchive::open(&path) else {
+    let Ok(archive) = FlatArchive::open_sealed(&path, expected) else {
         return Err(visit);
     };
 
@@ -433,7 +398,7 @@ where
     let parallel =
         node_rows.len() >= 4096 && thread::available_parallelism().map_or(1, NonZeroUsize::get) > 1;
 
-    let (nodes, edges, external_boundaries, intra_scc_edges, unresolved_owned) = if parallel {
+    let (mut nodes, edges, external_boundaries, intra_scc_edges, unresolved_owned) = if parallel {
         thread::scope(|scope| {
             let h_nodes = scope.spawn(move || build_borrowed_nodes(node_rows, member_ids, pool));
             let h_edges = scope.spawn(move || decode_edge_rows(edge_rows, call_lines, pool));
@@ -458,12 +423,25 @@ where
         )
     };
 
+    if let Some(spans) = archive.section_slice::<u32>(TAG_DAG_MEMBER_SPANS)
+        && attach_borrowed_member_spans(spans, pool, &mut nodes).is_none()
+    {
+        return Err(visit);
+    }
+
+    let opaque_owned = archive
+        .section_slice::<u32>(TAG_DAG_OPAQUE)
+        .map_or_else(Vec::new, |words| decode_opaque_words(words, pool, |_| true));
     let stats = DagStats {
         files_indexed: usize::try_from(stats_row.files_indexed).unwrap_or(usize::MAX),
         callables: usize::try_from(stats_row.callables).unwrap_or(usize::MAX),
         edges: usize::try_from(stats_row.edges).unwrap_or(usize::MAX),
         unresolved: usize::try_from(stats_row.unresolved).unwrap_or(usize::MAX),
-    };
+        opaque_external: 0,
+        untyped_stdlib: 0,
+        skipped_files: skipped_files.len(),
+    }
+    .with_opaque_chains(&opaque_owned);
 
     let dag = BorrowedDag {
         nodes,
@@ -471,6 +449,8 @@ where
         external_boundaries,
         intra_scc_edges,
         unresolved_internal: unresolved_owned.as_slice(),
+        opaque_external_chains: opaque_owned.as_slice(),
+        skipped_files,
         stats,
         companion_types_dag,
     };
@@ -508,9 +488,42 @@ fn build_borrowed_nodes<'archive>(
             is_test: (row.kind_flags & (1_u32 << 2_u32)) != 0,
             changed: (row.kind_flags & (1_u32 << 3_u32)) != 0,
             members,
+            is_initializer: (row.kind_flags & NODE_INITIALIZER_BIT) != 0,
+            member_spans: Vec::new(),
         });
     }
     nodes
+}
+
+/// Fills [`BorrowedDagNode::member_spans`] from a `TAG_DAG_MEMBER_SPANS` section (the layout
+/// `uhdiff_report`'s `.uhdm` writer uses). Returns `None` on a malformed section.
+fn attach_borrowed_member_spans<'archive>(
+    spans: &[u32],
+    pool: StringPoolView<'archive>,
+    nodes: &mut [BorrowedDagNode<'archive>],
+) -> Option<()> {
+    let mut iter = spans.iter().copied();
+    while let Some(node_idx) = iter.next() {
+        let count = u32_to_usize(iter.next()?);
+        let node = nodes.get_mut(u32_to_usize(node_idx))?;
+        node.member_spans.reserve(count.min(1024));
+        for _ in 0..count {
+            let id = pool.get(iter.next()?);
+            let file = pool.get(iter.next()?);
+            let start_line = iter.next()?;
+            let end_line = iter.next()?;
+            let flags = iter.next()?;
+            node.member_spans.push(BorrowedDagMember {
+                id,
+                kind: decode_node_kind(flags),
+                file,
+                start_line,
+                end_line,
+                is_initializer: (flags & (1_u32 << 2_u32)) != 0,
+            });
+        }
+    }
+    Some(())
 }
 
 /// Builds zero-copy [`BorrowedExternalBoundary`] views directly over mapped [`DagExtRow`]s.
@@ -787,6 +800,11 @@ fn materialize_skeleton_chunk(
             callable.is_final = (crow.flags & (1_u32 << 10_u32)) != 0;
             callable.has_body = (crow.flags & (1_u32 << 11_u32)) != 0;
             callable.is_overload_signature = (crow.flags & (1_u32 << 12_u32)) != 0;
+            callable.is_initializer = (crow.flags & (1_u32 << 15_u32)) != 0;
+            callable.owner_is_ref = (crow.flags & (1_u32 << 16_u32)) != 0;
+            callable.is_c_exported = (crow.flags & (1_u32 << 17_u32)) != 0;
+            callable.c_abi_export = pool.get_opt(crow.c_abi_export_str).map(str::to_owned);
+            callable.superseded_at = (crow.superseded_at != 0).then_some(crow.superseded_at);
             callable.is_virtual = match (crow.flags >> 13_u32) & 0x3_u32 {
                 1 => Some(true),
                 2 => Some(false),
@@ -807,6 +825,7 @@ fn materialize_skeleton_chunk(
                 alias: pool.get_opt(irow.alias_str).map(str::to_owned),
                 is_glob: (irow.flags & 1_u32) != 0,
                 is_private: (irow.flags & 2_u32) != 0,
+                yields_to_package: (irow.flags & 4_u32) != 0,
                 span: Span::new(irow.start_line, irow.end_line, 0, 0),
             });
             import_resolutions.push(pool.get_opt(irow.resolution_str).map(str::to_owned));
@@ -949,12 +968,22 @@ where
                 None => 0_u32,
             };
             flags |= virt_bits << 13_u32;
+            if callable.is_initializer {
+                flags |= 1_u32 << 15_u32;
+            }
+            if callable.owner_is_ref {
+                flags |= 1_u32 << 16_u32;
+            }
+            if callable.is_c_exported {
+                flags |= 1_u32 << 17_u32;
+            }
 
             callable_rows.push(SkeletonCallableRow {
                 file_id,
                 name_str: pool.intern(&callable.name),
                 owner_type_str: pool.intern_opt(callable.owner_type.as_deref()),
                 implements_str: pool.intern_opt(callable.implements.as_deref()),
+                c_abi_export_str: pool.intern_opt(callable.c_abi_export.as_deref()),
                 flags,
                 optional_params: callable.optional_params,
                 params_start,
@@ -965,6 +994,7 @@ where
                 end_line: callable.span.end_line,
                 start_byte: callable.span.start_byte,
                 end_byte: callable.span.end_byte,
+                superseded_at: callable.superseded_at.unwrap_or(0),
             });
         }
         let callables_len = u32::try_from(file.hir.callables.len()).unwrap_or(u32::MAX);
@@ -981,6 +1011,9 @@ where
             }
             if imp.is_private {
                 iflags |= 2_u32;
+            }
+            if imp.yields_to_package {
+                iflags |= 4_u32;
             }
             import_rows.push(SkeletonImportRow {
                 file_id,
@@ -1147,7 +1180,11 @@ pub(crate) const TARGET_SHARD_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_GRAPH_SHARDS: usize = 32;
 
 /// Binary schema version for `res_XX.uhdm` and `res_overrides.uhdm`.
-pub(crate) const RES_SHARD_SCHEMA_VERSION: u32 = 1;
+pub(crate) const RES_SHARD_SCHEMA_VERSION: u32 = 7;
+
+/// Flat opaque external chain steps (`&[u32]`, [`OPAQUE_ROW_WORDS`] words each). Absent when
+/// the shard has none.
+const TAG_RES_OPAQUE: u32 = 208;
 
 /// Section tags for sharded resolved-graph `.uhdm` archives.
 const TAG_RES_META: u32 = 201;
@@ -1254,32 +1291,50 @@ const fn decode_res_edge_row(row: ResEdgeRow) -> ResolvedEdge {
     }
 }
 
-/// Packs `(ExternalKind, Option<PossibleReason>)` into a `u32` for [`ResExtRow`].
+/// Packs `(ExternalKind, Option<PossibleReason>, DispatchKind)` into a `u32` for [`ResExtRow`].
 #[expect(
     clippy::little_endian_bytes,
     reason = "explicit little-endian wire encoding for .uhdm POD rows"
 )]
-const fn pack_res_ext_tags(kind: ExternalKind, possible: Option<PossibleReason>) -> u32 {
-    u32::from_le_bytes([encode_ext_kind_u8(kind), encode_reason(possible), 0, 0])
+const fn pack_res_ext_tags(
+    kind: ExternalKind,
+    possible: Option<PossibleReason>,
+    dispatch: DispatchKind,
+) -> u32 {
+    u32::from_le_bytes([
+        encode_ext_kind_u8(kind),
+        encode_reason(possible),
+        encode_dispatch(dispatch),
+        0,
+    ])
 }
 
-/// Decodes `(ExternalKind, Option<PossibleReason>)` from [`ResExtRow::tags`].
+/// Decodes `(ExternalKind, Option<PossibleReason>, DispatchKind)` from [`ResExtRow::tags`].
 #[expect(
     clippy::little_endian_bytes,
     reason = "explicit little-endian wire decoding for .uhdm POD rows"
 )]
 #[inline]
-fn decode_res_ext_tags(tags: u32) -> (ExternalKind, Option<PossibleReason>) {
-    let [k_byte, r_byte, _, _] = tags.to_le_bytes();
-    (decode_ext_kind(u32::from(k_byte)), decode_reason(r_byte))
+fn decode_res_ext_tags(tags: u32) -> (ExternalKind, Option<PossibleReason>, DispatchKind) {
+    let [k_byte, r_byte, d_byte, _] = tags.to_le_bytes();
+    (
+        decode_ext_kind(u32::from(k_byte)),
+        decode_reason(r_byte),
+        decode_dispatch(d_byte),
+    )
 }
 
 /// Returns `true` if an external boundary of `kind` should be retained under `boundaries`.
+///
+/// The one definition of what a `--boundaries` mode keeps: the uncached pipeline
+/// (`pipeline::filter_boundaries`) and every cached decoder go through it, so they cannot
+/// disagree. `third-party` keeps `dependency` boundaries only (not `interface` or `generated`
+/// ones, which are workspace declarations).
 #[inline]
-const fn keep_ext_kind(kind: ExternalKind, boundaries: BoundaryMode) -> bool {
+pub(crate) const fn keep_ext_kind(kind: ExternalKind, boundaries: BoundaryMode) -> bool {
     match boundaries {
         BoundaryMode::All => true,
-        BoundaryMode::ThirdParty => !matches!(kind, ExternalKind::Stdlib),
+        BoundaryMode::ThirdParty => matches!(kind, ExternalKind::Dependency),
         BoundaryMode::None => false,
     }
 }
@@ -1292,14 +1347,15 @@ pub(crate) struct MmapResShard {
 }
 
 impl MmapResShard {
-    /// Opens and validates `res_XX.uhdm` in O(1) via `mmap`.
+    /// Opens `res_XX.uhdm` via `mmap` if it carries `seal` (see `cache::StateKeys`).
     #[must_use]
     pub(crate) fn open(
         path: &Path,
         expected_idx: usize,
         expected_num_shards: usize,
+        seal: Seal,
     ) -> Option<Self> {
-        let archive = FlatArchive::open(path).ok()?;
+        let archive = FlatArchive::open_sealed(path, seal).ok()?;
         let meta = *archive
             .section_slice::<ResShardMetaRow>(TAG_RES_META)?
             .first()?;
@@ -1349,6 +1405,18 @@ impl MmapResShard {
             .string_pool(TAG_RES_STR_OFFSETS, TAG_RES_STR_BYTES)
     }
 
+    /// Decodes this shard's opaque external chain steps (`TAG_RES_OPAQUE`), keeping those
+    /// `keep` accepts by kind.
+    fn opaque(
+        &self,
+        pool: StringPoolView<'_>,
+        keep: impl Fn(ExternalKind) -> bool,
+    ) -> Vec<OpaqueChain> {
+        self.archive
+            .section_slice::<u32>(TAG_RES_OPAQUE)
+            .map_or_else(Vec::new, |words| decode_opaque_words(words, pool, keep))
+    }
+
     /// Decodes this shard into an owned [`ResolutionShard`] (used only for dirty shards).
     #[must_use]
     pub(crate) fn decode_to_shard(&self) -> ResolutionShard {
@@ -1363,7 +1431,7 @@ impl MmapResShard {
         let ext_rows = self.externals();
         let mut externals = Vec::with_capacity(ext_rows.len());
         for &row in ext_rows {
-            let (kind, possible) = decode_res_ext_tags(row.tags);
+            let (kind, possible, dispatch) = decode_res_ext_tags(row.tags);
             externals.push(ExternalHit {
                 from: CallableId(row.from_callable),
                 id: pool.get(row.id_str).to_owned(),
@@ -1371,6 +1439,7 @@ impl MmapResShard {
                 origin: pool.get(row.origin_str).to_owned(),
                 target: pool.get(row.target_str).to_owned(),
                 line: row.line,
+                dispatch,
                 possible,
             });
         }
@@ -1388,6 +1457,7 @@ impl MmapResShard {
             edges,
             externals,
             unresolved,
+            opaque: self.opaque(pool, |_| true),
         }
     }
 
@@ -1410,7 +1480,7 @@ impl MmapResShard {
         };
         if boundaries != BoundaryMode::None {
             for &row in ext_rows {
-                let (kind, possible) = decode_res_ext_tags(row.tags);
+                let (kind, possible, dispatch) = decode_res_ext_tags(row.tags);
                 if !keep_ext_kind(kind, boundaries) {
                     continue;
                 }
@@ -1421,6 +1491,7 @@ impl MmapResShard {
                     origin: pool.get(row.origin_str).to_owned(),
                     target: pool.get(row.target_str).to_owned(),
                     line: row.line,
+                    dispatch,
                     possible,
                 });
             }
@@ -1439,8 +1510,40 @@ impl MmapResShard {
             edges,
             externals,
             unresolved,
+            opaque: self.opaque(pool, |kind| keep_ext_kind(kind, boundaries)),
         }
     }
+}
+
+/// Words per [`OpaqueChain`] in a flat `u32` section (`TAG_RES_OPAQUE`, `TAG_DAG_OPAQUE`):
+/// `file_str, line, expression_str, head_str, kind, calls`.
+const OPAQUE_ROW_WORDS: usize = 6;
+
+/// Decodes the [`OpaqueChain`]s of a flat `u32` section whose strings are in `pool`, keeping
+/// those `keep` accepts by kind. A trailing partial row is ignored.
+fn decode_opaque_words(
+    words: &[u32],
+    pool: StringPoolView<'_>,
+    keep: impl Fn(ExternalKind) -> bool,
+) -> Vec<OpaqueChain> {
+    words
+        .as_chunks::<OPAQUE_ROW_WORDS>()
+        .0
+        .iter()
+        .filter_map(
+            |&[file_str, line, expression_str, head_str, kind_bits, calls]| {
+                let kind = decode_ext_kind(kind_bits & 0xf_u32);
+                keep(kind).then(|| OpaqueChain {
+                    file: pool.get(file_str).to_owned(),
+                    line,
+                    expression: pool.get(expression_str).to_owned(),
+                    head: pool.get(head_str).to_owned(),
+                    kind,
+                    calls,
+                })
+            },
+        )
+        .collect()
 }
 
 /// Zero-copy `mmap`-backed overrides & generated-service edges archive (`res_overrides.uhdm`).
@@ -1453,10 +1556,10 @@ pub(crate) struct MmapResOverrides {
 }
 
 impl MmapResOverrides {
-    /// Opens and validates `res_overrides.uhdm` in O(1) via `mmap`.
+    /// Opens `res_overrides.uhdm` via `mmap` if it carries `seal` (see `cache::StateKeys`).
     #[must_use]
-    pub(crate) fn open(path: &Path) -> Option<Self> {
-        let archive = FlatArchive::open(path).ok()?;
+    pub(crate) fn open(path: &Path, seal: Seal) -> Option<Self> {
+        let archive = FlatArchive::open_sealed(path, seal).ok()?;
         let meta = *archive
             .section_slice::<ResShardMetaRow>(TAG_RES_META)?
             .first()?;
@@ -1496,7 +1599,10 @@ impl MmapResOverrides {
     }
 
     /// Decodes override + generated-service edges, refreshing `line` from `index.callables`
-    /// whenever `edge.to` belongs to `dirty_files`. Returns `(overrides, generated, any_changed)`.
+    /// whenever the callable the line belongs to is in `dirty_files`: an override edge's line
+    /// is the overridden declaration's (`edge.from`, see `chain_override_edges`), and a
+    /// generated edge's the first line of the rpc, or of the checked-in stub method, it leaves
+    /// (`edge.from` too). Returns `(overrides, generated, any_changed)`.
     #[must_use]
     pub(crate) fn decode_and_refresh(
         &self,
@@ -1504,15 +1610,18 @@ impl MmapResOverrides {
         dirty_files: Option<&FxHashSet<FileId>>,
     ) -> (Vec<ResolvedEdge>, Vec<ResolvedEdge>, bool) {
         let mut any_changed = false;
-        let decode_slice = |rows: &[ResEdgeRow], changed: &mut bool| -> Vec<ResolvedEdge> {
+        let decode_slice = |rows: &[ResEdgeRow],
+                            line_owner: fn(&ResolvedEdge) -> CallableId,
+                            changed: &mut bool|
+         -> Vec<ResolvedEdge> {
             let mut out = Vec::with_capacity(rows.len());
             for &row in rows {
                 let mut edge = decode_res_edge_row(row);
                 if let (Some(ws), Some(dirty)) = (index, dirty_files)
-                    && let Some(callee) = ws.callables.get(edge.to.idx())
-                    && dirty.contains(&callee.file_id)
+                    && let Some(owner) = ws.callables.get(line_owner(&edge).idx())
+                    && dirty.contains(&owner.file_id)
                 {
-                    let new_line = callee.span.start_line;
+                    let new_line = owner.span.start_line;
                     if edge.line != new_line {
                         edge.line = new_line;
                         *changed = true;
@@ -1522,8 +1631,8 @@ impl MmapResOverrides {
             }
             out
         };
-        let overrides = decode_slice(self.override_edges(), &mut any_changed);
-        let generated = decode_slice(self.generated_edges(), &mut any_changed);
+        let overrides = decode_slice(self.override_edges(), |edge| edge.from, &mut any_changed);
+        let generated = decode_slice(self.generated_edges(), |edge| edge.from, &mut any_changed);
         (overrides, generated, any_changed)
     }
 }
@@ -1536,13 +1645,15 @@ pub(crate) enum ResShardSlot {
     Owned(ResolutionShard),
 }
 
-/// Saves one [`ResolutionShard`] to an 8-byte-aligned `.uhdm` archive atomically.
+/// Saves one [`ResolutionShard`] to an 8-byte-aligned `.uhdm` archive atomically, sealed with
+/// `seal`.
 pub(crate) fn save_res_shard_mmap(
     path: &Path,
     shard_idx: usize,
     num_shards: usize,
     file_range: Range<usize>,
     shard: &ResolutionShard,
+    seal: Seal,
 ) -> io::Result<()> {
     let meta = [ResShardMetaRow {
         schema_version: RES_SHARD_SCHEMA_VERSION,
@@ -1581,7 +1692,7 @@ pub(crate) fn save_res_shard_mmap(
             origin_str: pool.intern(&hit.origin),
             target_str: pool.intern(&hit.target),
             line: hit.line,
-            tags: pack_res_ext_tags(hit.kind, hit.possible),
+            tags: pack_res_ext_tags(hit.kind, hit.possible, hit.dispatch),
         });
     }
     let mut unres_rows = Vec::with_capacity(shard.unresolved.len());
@@ -1593,23 +1704,38 @@ pub(crate) fn save_res_shard_mmap(
             reason_str: pool.intern(&call.reason),
         });
     }
+    let mut opaque_words: Vec<u32> =
+        Vec::with_capacity(shard.opaque.len().saturating_mul(OPAQUE_ROW_WORDS));
+    for chain in &shard.opaque {
+        opaque_words.push(pool.intern(&chain.file));
+        opaque_words.push(chain.line);
+        opaque_words.push(pool.intern(&chain.expression));
+        opaque_words.push(pool.intern(&chain.head));
+        opaque_words.push(u32::from(encode_ext_kind_u8(chain.kind)));
+        opaque_words.push(chain.calls);
+    }
 
     let mut writer = FlatArchiveWriter::new();
     writer.push_slice(TAG_RES_META, &meta);
     writer.push_slice(TAG_RES_EDGES, &edge_rows);
     writer.push_slice(TAG_RES_EXTS, &ext_rows);
     writer.push_slice(TAG_RES_UNRES, &unres_rows);
+    if !opaque_words.is_empty() {
+        writer.push_slice(TAG_RES_OPAQUE, &opaque_words);
+    }
     writer.push_string_pool(TAG_RES_STR_OFFSETS, TAG_RES_STR_BYTES, &pool);
-    writer.write_atomic(path)
+    writer.write_sealed_atomic(path, seal)
 }
 
-/// Saves override edges and proto-generated service edges to `res_overrides.uhdm` atomically.
+/// Saves override edges and proto-generated service edges to `res_overrides.uhdm` atomically,
+/// sealed with `seal`.
 pub(crate) fn save_res_overrides_mmap(
     path: &Path,
     num_shards: usize,
     file_count: usize,
     overrides: &[ResolvedEdge],
     generated: &[ResolvedEdge],
+    seal: Seal,
 ) -> io::Result<()> {
     let meta = [ResShardMetaRow {
         schema_version: RES_SHARD_SCHEMA_VERSION,
@@ -1637,19 +1763,30 @@ pub(crate) fn save_res_overrides_mmap(
     writer.push_slice(TAG_RES_META, &meta);
     writer.push_slice(TAG_RES_EDGES, &ovr_rows);
     writer.push_slice(TAG_RES_GEN_EDGES, &gen_rows);
-    writer.write_atomic(path)
+    writer.write_sealed_atomic(path, seal)
 }
 
-/// Opens `res_overrides.uhdm` and all `res_00..NN.uhdm` shards via zero-copy `mmap` in O(shards).
+/// Opens `res_overrides.uhdm` (which must carry `overrides_seal`) and all `res_00..NN.uhdm`
+/// shards (each of which must carry `shard_seal(idx, num_shards)`) via zero-copy `mmap`.
 #[must_use]
-pub(crate) fn open_res_shards_mmap(
+pub(crate) fn open_res_shards_mmap<F>(
     repo_dir: &Path,
-) -> Option<(Vec<MmapResShard>, MmapResOverrides)> {
-    let overrides = MmapResOverrides::open(&res_overrides_path(repo_dir))?;
+    overrides_seal: Seal,
+    shard_seal: F,
+) -> Option<(Vec<MmapResShard>, MmapResOverrides)>
+where
+    F: Fn(usize, usize) -> Seal,
+{
+    let overrides = MmapResOverrides::open(&res_overrides_path(repo_dir), overrides_seal)?;
     let num_shards = overrides.num_shards();
     let mut shards = Vec::with_capacity(num_shards);
     for s_idx in 0..num_shards {
-        let shard = MmapResShard::open(&res_shard_path(repo_dir, s_idx), s_idx, num_shards)?;
+        let shard = MmapResShard::open(
+            &res_shard_path(repo_dir, s_idx),
+            s_idx,
+            num_shards,
+            shard_seal(s_idx, num_shards),
+        )?;
         shards.push(shard);
     }
     Some((shards, overrides))
@@ -1669,10 +1806,18 @@ pub(crate) fn assemble_resolution_from_slots(
         ResShardSlot::Mapped(mapped) => mapped.decode_filtered(boundaries),
         ResShardSlot::Owned(mut owned) => {
             match boundaries {
-                BoundaryMode::None => owned.externals.clear(),
-                BoundaryMode::ThirdParty => owned
-                    .externals
-                    .retain(|hit| keep_ext_kind(hit.kind, boundaries)),
+                BoundaryMode::None => {
+                    owned.externals.clear();
+                    owned.opaque.clear();
+                }
+                BoundaryMode::ThirdParty => {
+                    owned
+                        .externals
+                        .retain(|hit| keep_ext_kind(hit.kind, boundaries));
+                    owned
+                        .opaque
+                        .retain(|chain| chain.kind == ExternalKind::Dependency);
+                }
                 BoundaryMode::All => {}
             }
             owned
@@ -1712,6 +1857,7 @@ pub(crate) fn assemble_resolution_from_slots(
         out.edges.append(&mut shard.edges);
         out.externals.append(&mut shard.externals);
         out.unresolved.append(&mut shard.unresolved);
+        out.opaque.append(&mut shard.opaque);
     }
     out.edges.extend(overrides);
     out
@@ -1722,7 +1868,7 @@ pub(crate) fn assemble_resolution_from_slots(
 // ---------------------------------------------------------------------------
 
 /// Binary schema version for `symtab_XX.uhdm` and `symtab_tables.uhdm`.
-pub(crate) const SYMTAB_SHARD_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SYMTAB_SHARD_SCHEMA_VERSION: u32 = 15;
 
 /// Section tags for sharded symbol-table `.uhdm` archives.
 const TAG_SYMTAB_META: u32 = 301;
@@ -1787,10 +1933,10 @@ pub(crate) struct MmapSymtabTables {
 }
 
 impl MmapSymtabTables {
-    /// Opens and validates `symtab_tables.uhdm` in O(1) via `mmap`.
+    /// Opens `symtab_tables.uhdm` via `mmap` if it carries `seal` (see `cache::StateKeys`).
     #[must_use]
-    pub(crate) fn open(path: &Path) -> Option<Self> {
-        let archive = FlatArchive::open(path).ok()?;
+    pub(crate) fn open(path: &Path, seal: Seal) -> Option<Self> {
+        let archive = FlatArchive::open_sealed(path, seal).ok()?;
         let meta = *archive
             .section_slice::<SymtabShardMetaRow>(TAG_SYMTAB_META)?
             .first()?;
@@ -1831,13 +1977,15 @@ impl MmapSymtabTables {
     }
 }
 
-/// Saves `symtab_tables.uhdm` with flat zero-rehash `StringInterner` + global tables blob.
+/// Saves `symtab_tables.uhdm` with flat zero-rehash `StringInterner` + global tables blob,
+/// sealed with `seal`.
 pub(crate) fn save_symtab_tables_mmap(
     path: &Path,
     num_shards: usize,
     file_count: usize,
     interner: &StringInterner,
     tables_blob: &[u8],
+    seal: Seal,
 ) -> io::Result<()> {
     let meta = [SymtabShardMetaRow {
         schema_version: SYMTAB_SHARD_SCHEMA_VERSION,
@@ -1855,7 +2003,7 @@ pub(crate) fn save_symtab_tables_mmap(
     writer.push_slice(TAG_SYMTAB_INT_HASHES, &flat.hashes);
     writer.push_slice(TAG_SYMTAB_INT_BUCKETS, &flat.packed_buckets);
     writer.push_bytes(TAG_SYMTAB_TABLES_BLOB, tables_blob);
-    writer.write_atomic(path)
+    writer.write_sealed_atomic(path, seal)
 }
 
 /// Zero-copy `mmap`-backed symbol-table shard (`symtab_XX.uhdm`).
@@ -1866,14 +2014,15 @@ pub(crate) struct MmapSymtabShard {
 }
 
 impl MmapSymtabShard {
-    /// Opens and validates `symtab_XX.uhdm` in O(1) via `mmap`.
+    /// Opens `symtab_XX.uhdm` via `mmap` if it carries `seal` (see `cache::StateKeys`).
     #[must_use]
     pub(crate) fn open(
         path: &Path,
         expected_idx: usize,
         expected_num_shards: usize,
+        seal: Seal,
     ) -> Option<Self> {
-        let archive = FlatArchive::open(path).ok()?;
+        let archive = FlatArchive::open_sealed(path, seal).ok()?;
         let meta = *archive
             .section_slice::<SymtabShardMetaRow>(TAG_SYMTAB_META)?
             .first()?;
@@ -1977,6 +2126,7 @@ impl MmapSymtabShard {
                     alias: pool.get_opt(irow.alias_str).map(str::to_owned),
                     is_glob: (irow.flags & 0x01_u32) != 0,
                     is_private: (irow.flags & 0x02_u32) != 0,
+                    yields_to_package: (irow.flags & 0x04_u32) != 0,
                     span: Span::new(
                         irow.start_line,
                         irow.end_line,
@@ -2011,6 +2161,9 @@ impl MmapSymtabShard {
                         mrow.start_byte,
                         mrow.end_byte,
                     ),
+                    include_proto: (mrow.include_proto_str != NO_STR)
+                        .then(|| pool.get(mrow.include_proto_str).to_owned()),
+                    cfg_test: (mrow.flags & 0x04_u32) != 0,
                 })
                 .collect();
             let mod_file_start = u32_to_usize(frow.mod_files_start);
@@ -2032,6 +2185,11 @@ impl MmapSymtabShard {
                     value: pool.get_opt(erow.value_str).map(str::to_owned),
                 })
                 .collect();
+            let glob_exports = (frow.glob_exports_range != NO_STR).then(|| {
+                range_rows
+                    .get(u32_to_usize(frow.glob_exports_range))
+                    .map_or_else(Vec::new, |range| read_str_vec(range.start, range.len))
+            });
             let import_by_name = first_import_by_name(&imports);
             files.push(IndexedFile {
                 id: FileId(frow.file_id),
@@ -2057,6 +2215,13 @@ impl MmapSymtabShard {
                 mod_candidates: Vec::new(),
                 import_by_name,
                 default_export_members,
+                glob_exports,
+                stub_for: if (frow.flags & 0x80_u32) != 0 {
+                    vec![String::new()]
+                } else {
+                    Vec::new()
+                },
+                shadowed_stub: (frow.flags & 0x40_u32) != 0,
             });
         }
 
@@ -2100,6 +2265,9 @@ impl MmapSymtabShard {
                 is_property: (bf & 0x02_u32) != 0,
                 is_static: (bf & 0x04_u32) != 0,
                 consumes_self: (bf & 0x08_u32) != 0,
+                owner_is_ref: (crow.flags & (1_u32 << 17_u32)) != 0,
+                is_c_exported: (crow.flags & (1_u32 << 18_u32)) != 0,
+                c_abi_export: pool.get_opt(crow.c_abi_export_str).map(str::to_owned),
                 visibility,
                 is_variadic: (bf & 0x10_u32) != 0,
                 optional_params: crow.optional_params,
@@ -2108,6 +2276,8 @@ impl MmapSymtabShard {
                 is_virtual,
                 has_body: (bf & 0x40_u32) != 0,
                 is_declaration: (bf & 0x80_u32) != 0,
+                is_initializer: (crow.flags & (1_u32 << 16_u32)) != 0,
+                superseded_at: (crow.superseded_at != 0).then_some(crow.superseded_at),
                 implements: pool.get_opt(crow.implements_str).map(str::to_owned),
                 returned_values,
                 span: Span::new(
@@ -2198,6 +2368,7 @@ pub(crate) fn save_symtab_shard_mmap(
     shard_idx: usize,
     num_shards: usize,
     file_range: Range<usize>,
+    seal: Seal,
 ) -> io::Result<()> {
     let files_slice = index.files.get(file_range.clone()).unwrap_or(&[]);
     let mut callables: Vec<&IndexedCallable> = Vec::new();
@@ -2242,7 +2413,9 @@ pub(crate) fn save_symtab_shard_mmap(
     for file in files_slice {
         let imports_start = u32::try_from(import_rows.len()).unwrap_or(u32::MAX);
         for imp in &file.imports {
-            let iflags = u32::from(imp.is_glob) | (u32::from(imp.is_private) << 1_u32);
+            let iflags = u32::from(imp.is_glob)
+                | (u32::from(imp.is_private) << 1_u32)
+                | (u32::from(imp.yields_to_package) << 2_u32);
             import_rows.push(SymtabImportRow {
                 path_str: pool.intern(&imp.path),
                 symbol_str: pool.intern_opt(imp.symbol.as_deref()),
@@ -2283,7 +2456,9 @@ pub(crate) fn save_symtab_shard_mmap(
 
         let mod_decls_start = u32::try_from(mod_decl_rows.len()).unwrap_or(u32::MAX);
         for decl in &file.mod_decls {
-            let mflags = u32::from(decl.inline) | (u32::from(decl.macro_use) << 1_u32);
+            let mflags = u32::from(decl.inline)
+                | (u32::from(decl.macro_use) << 1_u32)
+                | (u32::from(decl.cfg_test) << 2_u32);
             mod_decl_rows.push(SymtabModDeclRow {
                 name_str: pool.intern(&decl.name),
                 flags: mflags,
@@ -2291,6 +2466,10 @@ pub(crate) fn save_symtab_shard_mmap(
                 end_line: decl.span.end_line,
                 start_byte: decl.span.start_byte,
                 end_byte: decl.span.end_byte,
+                include_proto_str: decl
+                    .include_proto
+                    .as_deref()
+                    .map_or(NO_STR, |package| pool.intern(package)),
             });
         }
         let mod_decls_len = u32::try_from(file.mod_decls.len()).unwrap_or(u32::MAX);
@@ -2309,6 +2488,18 @@ pub(crate) fn save_symtab_shard_mmap(
             });
         }
         let exports_len = u32::try_from(file.default_export_members.len()).unwrap_or(u32::MAX);
+        let glob_exports_range = file.glob_exports.as_ref().map_or(NO_STR, |names| {
+            let start = u32::try_from(str_lists.len()).unwrap_or(u32::MAX);
+            for name in names {
+                str_lists.push(pool.intern(name));
+            }
+            let range_idx = u32::try_from(range_rows.len()).unwrap_or(u32::MAX);
+            range_rows.push(SymtabRangeRow {
+                start,
+                len: u32::try_from(names.len()).unwrap_or(u32::MAX),
+            });
+            range_idx
+        });
 
         let sub_bits = match file.subtyping {
             Subtyping::Structural => 0_u32,
@@ -2321,6 +2512,8 @@ pub(crate) fn save_symtab_shard_mmap(
             | (u32::from(file.overloading) << 3_u32)
             | (u32::from(file.locals_type_earlier_uses) << 4_u32)
             | (u32::from(file.is_module) << 5_u32)
+            | (u32::from(file.shadowed_stub) << 6_u32)
+            | (u32::from(!file.stub_for.is_empty()) << 7_u32)
             | (sub_bits << 8_u32);
 
         file_rows.push(SymtabFileRow {
@@ -2345,7 +2538,7 @@ pub(crate) fn save_symtab_shard_mmap(
             mod_files_len,
             exports_start,
             exports_len,
-            reserved: 0,
+            glob_exports_range,
         });
     }
 
@@ -2366,7 +2559,13 @@ pub(crate) fn save_symtab_shard_mmap(
             | (u32::from(callable.is_final) << 5_u32)
             | (u32::from(callable.has_body) << 6_u32)
             | (u32::from(callable.is_declaration) << 7_u32);
-        let cflags = kind_bits | (vis_bits << 2_u32) | (virt_bits << 4_u32) | (bf << 8_u32);
+        let cflags = kind_bits
+            | (vis_bits << 2_u32)
+            | (virt_bits << 4_u32)
+            | (bf << 8_u32)
+            | (u32::from(callable.is_initializer) << 16_u32)
+            | (u32::from(callable.owner_is_ref) << 17_u32)
+            | (u32::from(callable.is_c_exported) << 18_u32);
 
         let type_params_start = u32::try_from(str_lists.len()).unwrap_or(u32::MAX);
         for tp in &callable.type_params {
@@ -2417,6 +2616,7 @@ pub(crate) fn save_symtab_shard_mmap(
             qname_str: pool.intern(&callable.qualified_name),
             owner_type_str: pool.intern_opt(callable.owner_type.as_deref()),
             implements_str: pool.intern_opt(callable.implements.as_deref()),
+            c_abi_export_str: pool.intern_opt(callable.c_abi_export.as_deref()),
             flags: cflags,
             optional_params: callable.optional_params,
             type_params_start,
@@ -2435,6 +2635,7 @@ pub(crate) fn save_symtab_shard_mmap(
             end_byte: callable.span.end_byte,
             owner_short_start: callable.owner_short_range.0,
             owner_short_end: callable.owner_short_range.1,
+            superseded_at: callable.superseded_at.unwrap_or(0),
         });
     }
 
@@ -2548,5 +2749,5 @@ pub(crate) fn save_symtab_shard_mmap(
     writer.push_slice(TAG_SYMTAB_U32_LISTS, &u32_lists);
     writer.push_bytes(TAG_SYMTAB_EXTRA_BYTES, &extra_bytes);
     writer.push_string_pool(TAG_SYMTAB_STR_OFFSETS, TAG_SYMTAB_STR_BYTES, &pool);
-    writer.write_atomic(path)
+    writer.write_sealed_atomic(path, seal)
 }

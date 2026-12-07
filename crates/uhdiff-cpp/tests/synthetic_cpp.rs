@@ -795,3 +795,89 @@ fn pair_elements_and_forward_declared_template_specialization() {
     assert_edge(&dag, "pairs.cc::process", "pairs.cc::Val.apply");
     assert_edge(&dag, "pairs.cc::process", "pairs.cc::Cell$T,void.load_val");
 }
+
+/// CPP-3 / RES-6: a `static` function of a sibling `.cc` has internal linkage; it never
+/// takes a bare call from another translation unit, which falls through to the header's
+/// external definition (or, with none, stays an honest unresolved call).
+#[test]
+fn cpp_static_sibling_does_not_swallow_bare_call() {
+    let dag = build_calls_dag(
+        "cpp_static_sibling_does_not_swallow_bare_call",
+        &[
+            (
+                "util/coding.h",
+                "bool GetSlice(const char** in, int* out);\n",
+            ),
+            (
+                "util/coding.cc",
+                "#include \"util/coding.h\"\nbool GetSlice(const char** in, int* out) { return true; }\n",
+            ),
+            (
+                "db/memtable.cc",
+                "static bool GetSlice(const char** in, int* out) { return false; }\n\
+                 static int parse_cfg(const char* p) { return 0; }\n",
+            ),
+            (
+                "db/version_edit.cc",
+                "#include \"util/coding.h\"\nbool Decode(const char** in) { int v; return GetSlice(in, &v); }\n\
+                 int Load() { return parse_cfg(\"a.ini\"); }\n",
+            ),
+        ],
+    );
+    assert_edge(
+        &dag,
+        "db/version_edit.cc::Decode",
+        "util/coding.cc::GetSlice",
+    );
+    uhdiff_test_harness::assert_no_edge_any_confidence(
+        &dag,
+        "db/version_edit.cc::Decode",
+        "db/memtable.cc::GetSlice",
+    );
+    uhdiff_test_harness::assert_unresolved_call(&dag, "db/version_edit.cc", "parse_cfg()");
+}
+
+/// RES-6: a `static` function of an included header is pasted into the including file, so
+/// it is visible there: the call links (it used to be dropped as invisible).
+#[test]
+fn cpp_static_header_function_is_visible_to_includer() {
+    use uhdiff_hir::edge::Confidence;
+    let dag = build_calls_dag(
+        "cpp_static_header_function_is_visible_to_includer",
+        &[
+            (
+                "lib/util.h",
+                "static inline int clamp_it(int x) { return x; }\n",
+            ),
+            (
+                "app/a.c",
+                "#include \"../lib/util.h\"\nint run(void) { return clamp_it(3); }\n",
+            ),
+        ],
+    );
+    uhdiff_test_harness::assert_edge_confidence(
+        &dag,
+        "app/a.c::run",
+        "lib/util.h::clamp_it",
+        Confidence::Certain,
+    );
+}
+
+/// RES-2: a pointer or value receiver named like a namespace (`Widget* util`) is a value:
+/// `util->reset()` never names `namespace util`'s free function `reset`.
+#[test]
+fn cpp_value_receiver_named_like_namespace_is_no_namespace() {
+    let dag = build_calls_dag(
+        "cpp_value_receiver_named_like_namespace_is_no_namespace",
+        &[
+            ("util.cpp", "namespace util {\nvoid reset() {}\n}\n"),
+            (
+                "main.cpp",
+                "#include \"thirdparty/widget.h\"\n\nvoid f(Widget* util) {\n    util->reset();\n}\n\
+                 void g() {\n    util::reset();\n}\n",
+            ),
+        ],
+    );
+    uhdiff_test_harness::assert_no_edge_any_confidence(&dag, "main.cpp::f", "util.cpp::util.reset");
+    assert_edge(&dag, "main.cpp::g", "util.cpp::util.reset");
+}

@@ -35,6 +35,7 @@ use uhdiff_hir::ids::{CallableId, FileId, TypeId};
 use uhdiff_hir::intern::{StringInterner, SymId};
 use uhdiff_hir::language::{Adapter, Subtyping};
 use uhdiff_hir::parse::discover::WorkspaceMeta;
+use uhdiff_hir::parse::js_modules::JsResolution;
 use uhdiff_hir::parse::treesitter::{ParseError, Span};
 
 /// Input bundle for one extracted file before global indexing.
@@ -64,6 +65,9 @@ pub struct ExtractedFile {
     pub mod_candidates: Vec<Vec<String>>,
     /// Adapter-declared module of the file ([`Adapter::file_module`]).
     pub module: Option<String>,
+    /// The implementation files the file is a declaration stub for
+    /// ([`Adapter::declaration_stub_for`]); empty for a file that is no stub.
+    pub stub_for: Vec<String>,
     /// How the file's types implement interfaces ([`Adapter::subtyping`]).
     pub subtyping: Subtyping,
     /// The adapter's per-file name-resolution properties.
@@ -110,6 +114,7 @@ impl ExtractedFile {
             member_candidates: Vec::new(),
             mod_candidates: Vec::new(),
             module: None,
+            stub_for: Vec::new(),
             subtyping: Subtyping::Structural,
             flags: FileFlags {
                 nested_simple_names: true,
@@ -136,6 +141,7 @@ impl ExtractedFile {
         let hir = adapter.extract(source)?;
         let os_tags = adapter.file_os_tags(&rel_path, source);
         let module = adapter.file_module(&rel_path);
+        let stub_for = adapter.declaration_stub_for(&rel_path);
         let import_candidates: Vec<Vec<String>> = hir
             .imports
             .iter()
@@ -179,6 +185,7 @@ impl ExtractedFile {
             import_candidates,
             member_candidates,
             mod_candidates,
+            stub_for,
             module,
             subtyping: adapter.subtyping(),
             flags: FileFlags {
@@ -338,6 +345,16 @@ pub struct IndexedFile {
     pub import_by_name: HashMap<String, usize>,
     /// Mirrors [`hir::File::default_export_members`].
     pub default_export_members: Vec<hir::ExportMember>,
+    /// Mirrors [`hir::File::glob_exports`].
+    pub glob_exports: Option<Vec<String>>,
+    /// Mirrors [`ExtractedFile::stub_for`] until [`Workspace::build`] derives
+    /// [`Self::shadowed_stub`] from it.
+    pub stub_for: Vec<String>,
+    /// Whether this is a declaration stub ([`ExtractedFile::stub_for`]: a Python `m.pyi`, a
+    /// TypeScript `m.d.ts`) of a module whose source (`m.py`, `m.ts` / `m.js`) is indexed
+    /// too: the stub only describes that module, so its callables are signatures, never
+    /// nodes or call targets. Derived from the file set by [`Workspace::build`].
+    pub shadowed_stub: bool,
 }
 
 /// How many base or embedding levels member lookups climb: deep enough for real hierarchies
@@ -434,6 +451,12 @@ pub struct IndexedCallable {
     pub is_static: bool,
     /// Whether this method takes its receiver by value (`self` / `mut self` in Rust).
     pub consumes_self: bool,
+    /// Mirrors [`hir::Callable::owner_is_ref`].
+    pub owner_is_ref: bool,
+    /// Mirrors [`hir::Callable::is_c_exported`].
+    pub is_c_exported: bool,
+    /// Mirrors [`hir::Callable::c_abi_export`].
+    pub c_abi_export: Option<String>,
     /// Declared access level.
     pub visibility: Visibility,
     /// Whether the last parameter is variadic.
@@ -455,6 +478,12 @@ pub struct IndexedCallable {
     pub implements: Option<String>,
     /// Mirrors [`hir::Callable::returned_values`].
     pub returned_values: Vec<hir::ReturnedValue>,
+    /// Mirrors [`hir::Callable::is_initializer`]: a synthetic initializer, never a call
+    /// target by name.
+    pub is_initializer: bool,
+    /// Mirrors [`hir::Callable::superseded_at`]: a later definition rebinds the name, so
+    /// name lookups skip this one.
+    pub superseded_at: Option<u32>,
     /// Source span of the declaration.
     pub span: Span,
     /// Byte range of [`normalize_type_name`] of `owner_type` within it, computed once at
@@ -500,6 +529,8 @@ pub struct IndexedType {
 pub struct IndexedBindingExtra {
     /// Mirrors [`hir::Binding::exclusive_with`].
     pub exclusive_with: Vec<Span>,
+    /// Mirrors [`hir::Binding::arm`].
+    pub arm: Option<Span>,
     /// Mirrors [`hir::Binding::bounds`].
     pub bounds: Vec<String>,
 }
@@ -536,6 +567,12 @@ impl IndexedBinding {
             .map_or(&[], |extra| extra.exclusive_with.as_slice())
     }
 
+    /// Mirrors [`hir::Binding::arm`].
+    #[must_use]
+    pub fn arm(&self) -> Option<Span> {
+        self.extra.as_deref()?.arm
+    }
+
     /// Mirrors [`hir::Binding::bounds`].
     #[must_use]
     pub fn bounds(&self) -> &[String] {
@@ -560,6 +597,8 @@ pub struct IndexedCallExtra {
     pub outer_receivers: Vec<String>,
     /// Mirrors [`crate::hir::CallSite::contextual_arg`].
     pub contextual_arg: Option<hir::ContextualArg>,
+    /// Mirrors [`crate::hir::CallSite::via_trait`].
+    pub via_trait: Option<String>,
 }
 
 /// Call site stored in [`Workspace`].
@@ -589,6 +628,12 @@ pub struct IndexedCall {
     pub constructs_this_class: bool,
     /// Mirrors [`crate::hir::CallSite::function_reference`].
     pub function_reference: bool,
+    /// Mirrors [`crate::hir::CallSite::runs_initializer`].
+    pub runs_initializer: bool,
+    /// Mirrors [`crate::hir::CallSite::receiver_is_ref`].
+    pub receiver_is_ref: Option<bool>,
+    /// Mirrors [`crate::hir::CallSite::is_field_call`].
+    pub is_field_call: bool,
     /// Source span of the call expression.
     pub span: Span,
     /// Rare call-site metadata, boxed when any field is populated.
@@ -646,6 +691,12 @@ impl IndexedCall {
     #[must_use]
     pub fn contextual_arg(&self) -> Option<hir::ContextualArg> {
         self.extra.as_deref()?.contextual_arg
+    }
+
+    /// Mirrors [`crate::hir::CallSite::via_trait`].
+    #[must_use]
+    pub fn via_trait(&self) -> Option<&str> {
+        self.extra.as_deref()?.via_trait.as_deref()
     }
 }
 
@@ -810,6 +861,103 @@ pub struct InPlaceSignatureDiff {
     pub changed_global_names: Vec<String>,
 }
 
+/// The generated-name facts beyond names and rpcs ([`hir::GeneratedName::returns`],
+/// registrars, build-file module bindings).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GeneratedExtras {
+    /// `(declaring type, language, generated name's last segment, member)` -> the shape
+    /// the member returns ([`hir::GENERATED_SHAPE_GRAMMAR`]).
+    pub returns: HashMap<(TypeId, String, String, String), String>,
+    /// `(declaring service, language, registrar's last name segment)` -> the position of
+    /// the argument that is the implementation ([`hir::GeneratedRole::Registrar`]).
+    pub impl_args: HashMap<(TypeId, String, String), u32>,
+    /// The last name segment of every [`hir::GeneratedRole::Registrar`] and
+    /// [`hir::GeneratedRole::Descriptor`]: a call site naming none registers nothing.
+    pub registrar_names: HashSet<String>,
+    /// Normalized import path -> the generated-module keys a build file binds it to
+    /// ([`hir::GENERATED_MODULE_BINDING`]: a Bazel `go_proto_library`'s `importpath`).
+    pub module_aliases: HashMap<String, Vec<String>>,
+    /// Workspace type -> the proto declarations it is the checked-in generated code of
+    /// (a `FooClient` interface in a committed `foo_grpc.pb.go`, a `FooStub` class in
+    /// `foo_pb2_grpc.py`): the type is declared under the very name, in the very module,
+    /// that the generator gives the declaration.
+    pub counterparts: HashMap<TypeId, Vec<TypeId>>,
+    /// Checked-in generated client stub method -> the rpcs it invokes: a method, named as
+    /// the generated rpc method, of a [`Self::counterparts`] type that is a client stub or
+    /// of a same-directory type implementing such an interface (Go's unexported
+    /// `fooClient` struct).
+    pub stub_methods: HashMap<CallableId, Vec<CallableId>>,
+    /// `(service declaration, workspace type)` pairs, sorted: the type is converted or
+    /// assigned to the service's generated server interface where the source says so
+    /// syntactically ([`hir::ImplementsEvidence`]: Go `var _ pb.FooServer = (*T)(nil)`).
+    pub server_evidence: Vec<(TypeId, TypeId)>,
+    /// `(directory of a Bazel root file, repository name)` -> the workspace directory that
+    /// repository's labels name ([`hir::GENERATED_REPO_BINDING`]): the root's own names for
+    /// itself map to its directory, a `local_path_override` to the overriding one.
+    pub repo_dirs: HashMap<(String, String), String>,
+    /// `(declaring type, language, generated name's last segment)` -> the [`hir::GeneratedRole`]
+    /// that generated name plays for that type.
+    pub roles: HashMap<(TypeId, String, String), hir::GeneratedRole>,
+    /// Normalized Go import paths of workspace-generated protobuf/gRPC packages (`go_package`
+    /// full paths, Bazel `go_proto_library(importpath = ...)`, and imported workspace `.proto`
+    /// package paths).
+    pub generated_go_modules: HashSet<String>,
+}
+
+impl GeneratedExtras {
+    /// The shape `member` of the generated name with last segment `face` returns, for the
+    /// declarations `ids` seen from `language`; `None` when the generator fixes none, or
+    /// when the declarations disagree.
+    #[must_use]
+    pub fn shape(&self, ids: &[TypeId], language: &str, face: &str, member: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for id in ids {
+            let key = (*id, language.to_owned(), face.to_owned(), member.to_owned());
+            let Some(shape) = self.returns.get(&key) else {
+                continue;
+            };
+            if found.is_some_and(|seen| seen != shape) {
+                return None;
+            }
+            found = Some(shape);
+        }
+        found
+    }
+
+    /// The [`hir::GeneratedRole`] of the generated name `name` (normalized to its last face
+    /// segment via [`generated_face`]) for `ids` seen from `language`, or `None` when none is
+    /// recorded or the declarations disagree.
+    #[must_use]
+    pub fn role_of(
+        &self,
+        ids: &[TypeId],
+        language: &str,
+        name: &str,
+    ) -> Option<hir::GeneratedRole> {
+        let face = generated_face(name);
+        let mut found: Option<hir::GeneratedRole> = None;
+        for id in ids {
+            let key = (*id, language.to_owned(), face.to_owned());
+            let Some(&role) = self.roles.get(&key) else {
+                continue;
+            };
+            if found.is_some_and(|seen| seen != role) {
+                return None;
+            }
+            found = Some(role);
+        }
+        found
+    }
+
+    /// Whether `import_path` names a workspace-generated Go protobuf/gRPC package.
+    #[must_use]
+    pub fn is_generated_go_module(&self, import_path: &str) -> bool {
+        let norm = normalize_generated_module(import_path);
+        self.generated_go_modules.contains(&norm)
+    }
+}
+
 /// Global workspace symbol table used by type propagation and call resolution.
 #[derive(Debug, Default)]
 #[expect(
@@ -890,13 +1038,18 @@ pub struct Workspace {
     /// `com/acme/cas/Blob`) is laid out as nested directories.
     pub source_roots: BTreeSet<String>,
     /// Generated names ([`hir::GeneratedName`]): `(language, normalized module, normalized
-    /// name)` -> the declarations they stand for.
+    /// name)` -> the declarations they stand for. A name with a [`hir::GeneratedRole`] other
+    /// than `Type` is indexed a second time under the language key `language#role`
+    /// (`go#server`), for [`Self::lookup_generated_as`].
     pub generated_types: HashMap<(String, Option<String>, String), Vec<TypeId>>,
     /// Languages that have at least one entry in [`Self::generated_types`].
     pub generated_languages: HashSet<String>,
     /// Generated rpc methods: `(declaring service type, language, generated method)` -> the
     /// rpc callables they invoke.
     pub generated_rpcs: HashMap<(TypeId, String, String), Vec<CallableId>>,
+    /// What generated members return, registrars and build-file module bindings
+    /// ([`GeneratedExtras`]).
+    pub generated_extras: GeneratedExtras,
     /// `(interface, concrete type)` pairs with [`hir::ImplementsEvidence`]: structural
     /// dispatch from the interface to the type is certain.
     pub dispatch_evidence: HashSet<(TypeId, TypeId)>,
@@ -1015,6 +1168,8 @@ pub struct CachedSymtabParts {
     pub generated_languages: HashSet<String>,
     /// Precomputed generated RPC methods.
     pub generated_rpcs: HashMap<(TypeId, String, String), Vec<CallableId>>,
+    /// Precomputed [`GeneratedExtras`].
+    pub generated_extras: GeneratedExtras,
     /// Precomputed dispatch evidence pairs.
     pub dispatch_evidence: HashSet<(TypeId, TypeId)>,
     /// Precomputed out-of-line module parents per file.
@@ -1252,8 +1407,102 @@ impl IndexedCallable {
     }
 }
 
-/// Languages whose unqualified type names resolve only within the file's own package.
-const PACKAGE_SCOPED_NAME_LANGUAGES: [&str; 1] = ["go"];
+/// First path segments of the Go standard library's import paths (plus cgo's `"C"`). In a
+/// module-less (GOPATH) tree the toolchain searches GOROOT before GOPATH, so an import whose
+/// first segment is one of these is the standard library, never a workspace directory.
+const GO_STD_TOP_LEVEL: &[&str] = &[
+    "C",
+    "archive",
+    "bufio",
+    "builtin",
+    "bytes",
+    "cmp",
+    "compress",
+    "container",
+    "context",
+    "crypto",
+    "database",
+    "debug",
+    "embed",
+    "encoding",
+    "errors",
+    "expvar",
+    "flag",
+    "fmt",
+    "go",
+    "hash",
+    "html",
+    "image",
+    "index",
+    "internal",
+    "io",
+    "iter",
+    "log",
+    "maps",
+    "math",
+    "mime",
+    "net",
+    "os",
+    "path",
+    "plugin",
+    "reflect",
+    "regexp",
+    "runtime",
+    "slices",
+    "sort",
+    "strconv",
+    "strings",
+    "structs",
+    "sync",
+    "syscall",
+    "testing",
+    "text",
+    "time",
+    "unicode",
+    "unique",
+    "unsafe",
+    "weak",
+];
+
+/// Where an unqualified type name written in a file may find a declaration once the file's
+/// own declarations and its explicit imports have been tried ([`Workspace::lookup_unqualified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnqualifiedScope {
+    /// Module-scoped languages: a name is visible only if the module declares it, imports
+    /// it (explicitly or through a real glob/star import), or it is a builtin/prelude name.
+    /// Another file of the same directory or a workspace-unique declaration is never a
+    /// candidate.
+    /// - Python / Starlark: module globals, `import`/`from .. import`, `from m import *`,
+    ///   builtins (`ConnectionError` is the builtin, not a workspace class of that name).
+    /// - Rust: the module's own items and its `use` items (including globs and the prelude);
+    ///   sibling files are other modules.
+    /// - TypeScript / JavaScript: ES module scope; only declarations in non-module script
+    ///   files (no `import`/`export`, e.g. ambient `.d.ts` globals) are global. A DOM/Node
+    ///   global (`Response`, `Event`) is never a workspace export.
+    /// - Zig: a file is a struct; names come from its own declarations and `@import`.
+    Module,
+    /// Package-scoped languages: the file's own package is visible without an import.
+    /// - Go: the files of the directory (one package); never another package.
+    /// - Java: the files declaring the same `package` (possibly in several source roots);
+    ///   other packages need a single-type or on-demand import (globs), and `java.lang` is
+    ///   resolved by the extractor.
+    Package,
+    /// Languages whose unqualified names may come from anywhere in the build unit the index
+    /// cannot see precisely (C/C++ transitive `#include`s, a Swift module spanning several
+    /// directories, proto packages): same directory, then a workspace-unique declaration.
+    Workspace,
+}
+
+/// The [`UnqualifiedScope`] of `language`.
+fn unqualified_scope(language: &str) -> UnqualifiedScope {
+    match language {
+        "python" | "starlark" | "rust" | "zig" | "ts" | "tsx" | "js" | "jsx" => {
+            UnqualifiedScope::Module
+        }
+        "go" | "java" => UnqualifiedScope::Package,
+        _ => UnqualifiedScope::Workspace,
+    }
+}
 
 /// Languages whose modules re-export the names they import (`from ._m import A` in a
 /// package `__init__`, `pub use walk::DirEntry` in a crate root): a name looked up in such
@@ -1400,6 +1649,80 @@ pub enum MethodLookup {
     NotFound,
 }
 
+/// Internal accumulator for [`Workspace::find_type_methods_sym`] distinguishing confirmed
+/// external embed matches (`Some(true)`), single unmodelled external fallbacks (`None`), and
+/// ambiguous multiple unmodelled embeds.
+enum MethodProbe {
+    /// Workspace methods found.
+    Found(Vec<CallableId>),
+    /// Confirmed external base (`Some(true)`) or unfiltered fallback.
+    ConfirmedExternal(String, String),
+    /// Single unknown external base (`None`).
+    UnknownExternal(String, String),
+    /// Two or more unknown external bases without a confirmed match.
+    AmbiguousExternal,
+    /// No match.
+    NotFound,
+}
+
+/// Builds the base key passed to `Adapter::external_base_member` from `(import_path, type_name)`.
+fn external_base_key(import_path: &str, type_name: &str) -> String {
+    let short = short_type_name(strip_type_wrappers(type_name));
+    if import_path.is_empty() {
+        return clean_type_path(type_name).into_owned();
+    }
+    if short.is_empty()
+        || import_path == short
+        || import_path
+            .strip_suffix(short)
+            .is_some_and(|prefix| prefix.ends_with(['.', '/', ':']))
+    {
+        return import_path.to_owned();
+    }
+    format!("{import_path}.{short}")
+}
+
+/// Predicate checking whether an external base type (`base`, `method_name`) declares a method.
+type ExternalBaseFilter<'filter> = &'filter dyn Fn(&str, &str) -> Option<bool>;
+
+/// Evaluates an embedded external base against `accepts_external`.
+fn classify_external_probe(
+    import_path: &str,
+    type_name: &str,
+    method_name: &str,
+    accepts_external: Option<ExternalBaseFilter<'_>>,
+) -> MethodProbe {
+    let Some(pred) = accepts_external else {
+        return MethodProbe::ConfirmedExternal(import_path.to_owned(), type_name.to_owned());
+    };
+    let base = external_base_key(import_path, type_name);
+    match pred(&base, method_name) {
+        Some(true) => MethodProbe::ConfirmedExternal(import_path.to_owned(), type_name.to_owned()),
+        Some(false) => MethodProbe::NotFound,
+        None => MethodProbe::UnknownExternal(import_path.to_owned(), type_name.to_owned()),
+    }
+}
+
+/// Combines external embed candidates: confirmed matches win over unknown ones, and two or
+/// more distinct unknown embeds become [`MethodProbe::AmbiguousExternal`].
+fn merge_external_probe(slot: &mut MethodProbe, next: MethodProbe) {
+    if matches!(*slot, MethodProbe::ConfirmedExternal(_, _)) {
+        return;
+    }
+    match next {
+        MethodProbe::ConfirmedExternal(_, _) => *slot = next,
+        MethodProbe::UnknownExternal(_, _) => match *slot {
+            MethodProbe::NotFound => *slot = next,
+            MethodProbe::UnknownExternal(_, _) | MethodProbe::AmbiguousExternal => {
+                *slot = MethodProbe::AmbiguousExternal;
+            }
+            MethodProbe::ConfirmedExternal(_, _) | MethodProbe::Found(_) => {}
+        },
+        MethodProbe::AmbiguousExternal => *slot = MethodProbe::AmbiguousExternal,
+        MethodProbe::NotFound | MethodProbe::Found(_) => {}
+    }
+}
+
 impl Workspace {
     /// Looks up callables by short name using the workspace string interner.
     #[must_use]
@@ -1530,7 +1853,7 @@ impl Workspace {
         } else {
             Self::ingest_files_parallel(extracted, meta, include_tests, workers)
         };
-        Self::finalize_after_ingest(index, &side)
+        Self::finalize_after_ingest(index, &side, include_tests)
     }
 
     /// Builds a [`Workspace`] from shared [`Arc<ExtractedFile>`] skeletons in parallel, reusing
@@ -1550,7 +1873,7 @@ impl Workspace {
         } else {
             Self::ingest_skeleton_arcs_parallel(files, meta, include_tests, workers, interner_seed)
         };
-        Self::finalize_after_ingest(index, &side)
+        Self::finalize_after_ingest(index, &side, include_tests)
     }
 
     /// Builds a [`Workspace`] directly from Phase-2 [`PrePreparedBatch`]es whose files were
@@ -1563,13 +1886,21 @@ impl Workspace {
         batches: Vec<PrePreparedBatch>,
         meta: WorkspaceMeta,
     ) -> Self {
+        let include_tests = !meta.tests_excluded;
         let (index, side) = ingest_prepared_batches(batches, meta);
-        Self::finalize_after_ingest(index, &side)
+        Self::finalize_after_ingest(index, &side, include_tests)
     }
 
     /// Runs all post-ingestion indexing passes (package layouts, imports, trait impls,
     /// subtyping, interface satisfaction, and dispatch evidence) on `index`.
-    fn finalize_after_ingest(mut index: Self, side: &IngestSideTables) -> Self {
+    fn finalize_after_ingest(
+        mut index: Self,
+        side: &IngestSideTables,
+        include_tests: bool,
+    ) -> Self {
+        index.bind_mod_files();
+        let excluded_cfg_tests = index.mark_cfg_test_modules(include_tests);
+        index.hide_unnameable_callables();
         for ((dir, alias), target) in &index.meta.package_aliases {
             drop(
                 index
@@ -1604,21 +1935,52 @@ impl Workspace {
         index.package_layouts = Some(pkg_layouts);
         index.swift_module_importers = index.index_swift_module_importers();
         index.bind_member_imports();
-        index.bind_mod_files();
+        index.bind_js_default_imports();
         index.import_target_memo = iter::repeat_with(OnceLock::new)
             .take(index.files.len())
             .collect();
         index.bind_reexported_module_imports();
         index.disambiguate_qualified_names();
+        index.collect_generated_go_modules();
+        let filtered_side = excluded_cfg_tests.as_ref().map(|excluded| {
+            let keep = |fid: FileId| !excluded.get(fid.idx()).copied().unwrap_or(false);
+            IngestSideTables {
+                evidence: side
+                    .evidence
+                    .iter()
+                    .filter(|(fid, _)| keep(*fid))
+                    .cloned()
+                    .collect(),
+                trait_impls: side
+                    .trait_impls
+                    .iter()
+                    .filter(|(fid, _)| keep(*fid))
+                    .cloned()
+                    .collect(),
+                unconstrained_blankets: side
+                    .unconstrained_blankets
+                    .iter()
+                    .filter(|(fid, _)| keep(*fid))
+                    .cloned()
+                    .collect(),
+                stdlib_blankets: side
+                    .stdlib_blankets
+                    .iter()
+                    .filter(|(fid, _, _)| keep(*fid))
+                    .cloned()
+                    .collect(),
+            }
+        });
+        let active_side = filtered_side.as_ref().unwrap_or(side);
         // Memoize `lookup_type` during `attach_trait_impls` (which does not mutate `index`
         // until after all lookups complete), then bump the epoch so post-attachment lookups
         // see the newly attached trait fields.
         index.lookup_memo_epoch = LOOKUP_MEMO_EPOCH
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        index.attach_trait_impls(&side.trait_impls);
-        index.resolve_unconstrained_blanket_traits(&side.unconstrained_blankets);
-        index.resolve_stdlib_blanket_traits(&side.stdlib_blankets);
+        index.attach_trait_impls(&active_side.trait_impls);
+        index.resolve_unconstrained_blanket_traits(&active_side.unconstrained_blankets);
+        index.resolve_stdlib_blanket_traits(&active_side.stdlib_blankets);
         index.lookup_memo_epoch = LOOKUP_MEMO_EPOCH
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
@@ -1631,7 +1993,8 @@ impl Workspace {
         index.interface_impl_ids = holding;
         index.possible_impls = possible;
         index.precompute_inherited_defaults();
-        index.resolve_dispatch_evidence(&side.evidence);
+        index.resolve_dispatch_evidence(&active_side.evidence);
+        index.resolve_generated_counterparts();
         index.collect_foreign_impls();
         index.has_generic_types = index.types.iter().any(|decl| !decl.type_params.is_empty());
         index.precompute_constrained_type_param_names();
@@ -1805,6 +2168,7 @@ impl Workspace {
             generated_types,
             generated_languages,
             generated_rpcs,
+            generated_extras,
             dispatch_evidence,
             mod_parents,
             workspace_trait_methods,
@@ -2073,6 +2437,7 @@ impl Workspace {
             generated_types,
             generated_languages,
             generated_rpcs,
+            generated_extras,
             dispatch_evidence,
             globals_by_name,
             bindings_by_file_name,
@@ -2123,7 +2488,95 @@ impl Workspace {
         index.dir_single_language = dir_langs;
         index.package_layouts = Some(pkg_layouts);
         index.swift_module_importers = index.index_swift_module_importers();
+        index.hide_unnameable_callables();
         index
+    }
+
+    /// Marks the declaration stubs whose module's source is indexed too
+    /// ([`IndexedFile::shadowed_stub`]), turns their callables into signatures (no body, no
+    /// declaration: neither a node nor a call target), and removes from the name lookup tables
+    /// every callable no name may bind: those signatures and the callables a later definition
+    /// supersedes ([`IndexedCallable::superseded_at`]). The callables stay in
+    /// [`Self::callables`] and [`Self::callables_by_file`]. A function of the file set and the
+    /// callables alone, so fresh and cached workspaces agree.
+    fn hide_unnameable_callables(&mut self) {
+        let mut any_hidden = false;
+        let mut ambient_stubs = vec![false; self.files.len()];
+        for idx in 0..self.files.len() {
+            // A file restored from a cached symbol table keeps the mark it was saved with.
+            let (shadowed, ambient_stub) = self.files.get(idx).map_or((false, false), |file| {
+                let shadowed = file.shadowed_stub
+                    || file
+                        .stub_for
+                        .iter()
+                        .any(|source| self.files_by_path.contains_key(source.as_str()));
+                let ambient_stub = !file.is_module && !file.stub_for.is_empty();
+                (shadowed, ambient_stub)
+            });
+            if let Some(file) = self.files.get_mut(idx) {
+                file.shadowed_stub = shadowed;
+            }
+            if let Some(slot) = ambient_stubs.get_mut(idx) {
+                *slot = ambient_stub;
+            }
+            any_hidden |= shadowed || ambient_stub;
+        }
+        let mut hidden: HashSet<CallableId> = HashSet::default();
+        for callable in &mut self.callables {
+            let file_idx = callable.file_id.idx();
+            let in_stub = any_hidden
+                && self
+                    .files
+                    .get(file_idx)
+                    .is_some_and(|file| file.shadowed_stub);
+            let in_ambient_stub = any_hidden
+                && ambient_stubs.get(file_idx).copied().unwrap_or(false)
+                && !callable.has_body;
+            if in_stub || in_ambient_stub {
+                callable.has_body = false;
+                callable.is_declaration = false;
+            }
+            if in_stub || in_ambient_stub || callable.superseded_at.is_some() {
+                let _: bool = hidden.insert(callable.id);
+            }
+        }
+        if hidden.is_empty() {
+            return;
+        }
+        let keep = |cid: &CallableId| !hidden.contains(cid);
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "filters each entry's own id list independently"
+        )]
+        for ids in self.callables_by_name.values_mut() {
+            ids.retain(keep);
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "filters each entry's own id list independently"
+        )]
+        for ids in self.callables_by_name_owner_short.values_mut() {
+            ids.retain(keep);
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "filters each entry's own id list independently"
+        )]
+        for ids in self.callables_by_owner_method.values_mut() {
+            ids.retain(keep);
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "filters each entry's own id list independently"
+        )]
+        for ids in self.callables_by_dir.values_mut() {
+            ids.retain(keep);
+        }
+        self.callables_by_name.retain(|_, ids| !ids.is_empty());
+        self.callables_by_name_owner_short
+            .retain(|_, ids| !ids.is_empty());
+        self.callables_by_owner_method
+            .retain(|_, ids| !ids.is_empty());
     }
 
     /// Patches declaration spans and inserts fresh local bindings + call sites for a set of
@@ -2159,6 +2612,11 @@ impl Workspace {
                 .iter_mut()
                 .zip(&extracted.hir.mod_decls)
             {
+                if dst.include_proto != src.include_proto || dst.cfg_test != src.cfg_test {
+                    // A proto package mount changes what generated names resolve to; a
+                    // test-only module changes which files are test code.
+                    return false;
+                }
                 dst.span = src.span;
             }
 
@@ -2270,13 +2728,16 @@ impl Workspace {
                 if let Some(file_map) = self.bindings_by_file_name.get_mut(file_idx) {
                     push_str_map_val(file_map, binding.name.as_str(), binding_idx);
                 }
-                let extra = (!binding.exclusive_with.is_empty() || !binding.bounds.is_empty())
-                    .then(|| {
-                        Box::new(IndexedBindingExtra {
-                            exclusive_with: binding.exclusive_with,
-                            bounds: binding.bounds,
-                        })
-                    });
+                let extra = (!binding.exclusive_with.is_empty()
+                    || binding.arm.is_some()
+                    || !binding.bounds.is_empty())
+                .then(|| {
+                    Box::new(IndexedBindingExtra {
+                        exclusive_with: binding.exclusive_with,
+                        arm: binding.arm,
+                        bounds: binding.bounds,
+                    })
+                });
                 self.bindings.push(IndexedBinding {
                     idx: u32::try_from(binding_idx).unwrap_or(u32::MAX),
                     file_id,
@@ -2316,7 +2777,8 @@ impl Workspace {
                     || call.arg_labels.is_some()
                     || !call.arg_types.is_empty()
                     || !call.outer_receivers.is_empty()
-                    || call.contextual_arg.is_some();
+                    || call.contextual_arg.is_some()
+                    || call.via_trait.is_some();
                 let extra = has_extra.then(|| {
                     Box::new(IndexedCallExtra {
                         type_args: call.type_args,
@@ -2325,6 +2787,7 @@ impl Workspace {
                         arg_types: call.arg_types,
                         outer_receivers: call.outer_receivers,
                         contextual_arg: call.contextual_arg,
+                        via_trait: call.via_trait,
                     })
                 });
                 self.calls.push(IndexedCall {
@@ -2338,6 +2801,9 @@ impl Workspace {
                     non_virtual: call.non_virtual,
                     constructs_this_class: call.constructs_this_class,
                     function_reference: call.function_reference,
+                    runs_initializer: call.runs_initializer,
+                    receiver_is_ref: call.receiver_is_ref,
+                    is_field_call: call.is_field_call,
                     span: call.span,
                     extra,
                 });
@@ -2387,7 +2853,13 @@ impl Workspace {
                 || file.is_module != extracted.hir.is_module
                 || file.os_tags != extracted.os_tags
                 || file.mod_decls.len() != extracted.hir.mod_decls.len()
+                || file
+                    .mod_decls
+                    .iter()
+                    .zip(&extracted.hir.mod_decls)
+                    .any(|(old, new)| old.cfg_test != new.cfg_test)
                 || file.default_export_members.len() != extracted.hir.default_export_members.len()
+                || file.glob_exports != extracted.hir.glob_exports
                 || file.imports.len() != extracted.hir.imports.len()
             {
                 return None;
@@ -2398,6 +2870,7 @@ impl Workspace {
                     || old_imp.alias != new_imp.alias
                     || old_imp.is_glob != new_imp.is_glob
                     || old_imp.is_private != new_imp.is_private
+                    || old_imp.yields_to_package != new_imp.yields_to_package
                 {
                     return None;
                 }
@@ -2460,6 +2933,7 @@ impl Workspace {
                     || old_c.is_declaration != new_is_decl
                     || old_c.is_test != callable_is_test
                     || old_c.type_params != new_c.type_params
+                    || old_c.superseded_at != new_c.superseded_at
                 {
                     return None;
                 }
@@ -2590,6 +3064,9 @@ impl Workspace {
                         || dst_c.return_types != src_c.return_types
                         || dst_c.is_property != src_c.is_property
                         || dst_c.consumes_self != src_c.consumes_self
+                        || dst_c.owner_is_ref != src_c.owner_is_ref
+                        || dst_c.is_c_exported != src_c.is_c_exported
+                        || dst_c.c_abi_export != src_c.c_abi_export
                         || dst_c.is_variadic != src_c.is_variadic
                         || dst_c.optional_params != src_c.optional_params
                         || dst_c.param_labels != src_c.param_labels;
@@ -2604,6 +3081,9 @@ impl Workspace {
                     dst_c.is_property = src_c.is_property;
                     dst_c.is_static = src_c.is_static;
                     dst_c.consumes_self = src_c.consumes_self;
+                    dst_c.owner_is_ref = src_c.owner_is_ref;
+                    dst_c.is_c_exported = src_c.is_c_exported;
+                    dst_c.c_abi_export.clone_from(&src_c.c_abi_export);
                     dst_c.visibility = src_c.visibility;
                     dst_c.is_variadic = src_c.is_variadic;
                     dst_c.optional_params = src_c.optional_params;
@@ -2677,10 +3157,12 @@ impl Workspace {
                         dst_b.span = binding.span;
                         dst_b.possible = binding.possible;
                         dst_b.extra = (!binding.exclusive_with.is_empty()
+                            || binding.arm.is_some()
                             || !binding.bounds.is_empty())
                         .then(|| {
                             Box::new(IndexedBindingExtra {
                                 exclusive_with: binding.exclusive_with.clone(),
+                                arm: binding.arm,
                                 bounds: binding.bounds.clone(),
                             })
                         });
@@ -2691,13 +3173,16 @@ impl Workspace {
                 if let Some(file_map) = self.bindings_by_file_name.get_mut(file_idx) {
                     push_str_map_val(file_map, binding.name.as_str(), binding_idx);
                 }
-                let extra = (!binding.exclusive_with.is_empty() || !binding.bounds.is_empty())
-                    .then(|| {
-                        Box::new(IndexedBindingExtra {
-                            exclusive_with: binding.exclusive_with.clone(),
-                            bounds: binding.bounds.clone(),
-                        })
-                    });
+                let extra = (!binding.exclusive_with.is_empty()
+                    || binding.arm.is_some()
+                    || !binding.bounds.is_empty())
+                .then(|| {
+                    Box::new(IndexedBindingExtra {
+                        exclusive_with: binding.exclusive_with.clone(),
+                        arm: binding.arm,
+                        bounds: binding.bounds.clone(),
+                    })
+                });
                 self.bindings.push(IndexedBinding {
                     idx: u32::try_from(binding_idx).unwrap_or(u32::MAX),
                     file_id: *file_id,
@@ -2733,7 +3218,8 @@ impl Workspace {
                     || call.arg_labels.is_some()
                     || !call.arg_types.is_empty()
                     || !call.outer_receivers.is_empty()
-                    || call.contextual_arg.is_some();
+                    || call.contextual_arg.is_some()
+                    || call.via_trait.is_some();
                 let extra = has_extra.then(|| {
                     Box::new(IndexedCallExtra {
                         type_args: call.type_args.clone(),
@@ -2742,6 +3228,7 @@ impl Workspace {
                         arg_types: call.arg_types.clone(),
                         outer_receivers: call.outer_receivers.clone(),
                         contextual_arg: call.contextual_arg,
+                        via_trait: call.via_trait.clone(),
                     })
                 });
                 self.calls.push(IndexedCall {
@@ -2755,6 +3242,9 @@ impl Workspace {
                     non_virtual: call.non_virtual,
                     constructs_this_class: call.constructs_this_class,
                     function_reference: call.function_reference,
+                    runs_initializer: call.runs_initializer,
+                    receiver_is_ref: call.receiver_is_ref,
+                    is_field_call: call.is_field_call,
                     span: call.span,
                     extra,
                 });
@@ -2836,13 +3326,16 @@ impl Workspace {
                 if let Some(file_map) = self.bindings_by_file_name.get_mut(file_idx) {
                     push_str_map_val(file_map, binding.name.as_str(), binding_idx);
                 }
-                let extra = (!binding.exclusive_with.is_empty() || !binding.bounds.is_empty())
-                    .then(|| {
-                        Box::new(IndexedBindingExtra {
-                            exclusive_with: binding.exclusive_with,
-                            bounds: binding.bounds,
-                        })
-                    });
+                let extra = (!binding.exclusive_with.is_empty()
+                    || binding.arm.is_some()
+                    || !binding.bounds.is_empty())
+                .then(|| {
+                    Box::new(IndexedBindingExtra {
+                        exclusive_with: binding.exclusive_with,
+                        arm: binding.arm,
+                        bounds: binding.bounds,
+                    })
+                });
                 self.bindings.push(IndexedBinding {
                     idx: u32::try_from(binding_idx).unwrap_or(u32::MAX),
                     file_id,
@@ -2879,7 +3372,8 @@ impl Workspace {
                     || call.arg_labels.is_some()
                     || !call.arg_types.is_empty()
                     || !call.outer_receivers.is_empty()
-                    || call.contextual_arg.is_some();
+                    || call.contextual_arg.is_some()
+                    || call.via_trait.is_some();
                 let extra = has_extra.then(|| {
                     Box::new(IndexedCallExtra {
                         type_args: call.type_args,
@@ -2888,6 +3382,7 @@ impl Workspace {
                         arg_types: call.arg_types,
                         outer_receivers: call.outer_receivers,
                         contextual_arg: call.contextual_arg,
+                        via_trait: call.via_trait,
                     })
                 });
                 self.calls.push(IndexedCall {
@@ -2901,6 +3396,9 @@ impl Workspace {
                     non_virtual: call.non_virtual,
                     constructs_this_class: call.constructs_this_class,
                     function_reference: call.function_reference,
+                    runs_initializer: call.runs_initializer,
+                    receiver_is_ref: call.receiver_is_ref,
+                    is_field_call: call.is_field_call,
                     span: call.span,
                     extra,
                 });
@@ -3158,6 +3656,347 @@ impl Workspace {
         external_extension_methods
     }
 
+    /// Marks as test code the files, types, and callables of every file that is only reached
+    /// through test-only module declarations ([`hir::ModDecl::cfg_test`],
+    /// `#[cfg(test)] mod name;`), and of the files of the out-of-line modules such a file
+    /// declares in turn. A file some declaration compiles outside tests is left alone.
+    ///
+    /// When `!include_tests`, strips all excluded declarations from the workspace tables and
+    /// returns the per-file exclusion mask so post-ingest side tables skip those files too.
+    fn mark_cfg_test_modules(&mut self, include_tests: bool) -> Option<Vec<bool>> {
+        let mut marked = vec![false; self.files.len()];
+        loop {
+            let mut changed = false;
+            for (child, parents) in self.mod_parents.iter().enumerate() {
+                if parents.is_empty() || marked.get(child).copied().unwrap_or(true) {
+                    continue;
+                }
+                let test_only = parents.iter().all(|&(parent, at)| {
+                    marked.get(parent.idx()).copied().unwrap_or(false)
+                        || self.files.get(parent.idx()).is_some_and(|file| {
+                            file.is_test || file.mod_decls.get(at).is_some_and(|decl| decl.cfg_test)
+                        })
+                });
+                if test_only && let Some(slot) = marked.get_mut(child) {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !marked.iter().any(|&flag| flag) {
+            return None;
+        }
+        for (file_idx, &is_marked) in marked.iter().enumerate() {
+            if !is_marked {
+                continue;
+            }
+            if let Some(file) = self.files.get_mut(file_idx) {
+                file.is_test = true;
+            }
+            if let Some(tids) = self.types_by_file.get(file_idx) {
+                for tid in tids {
+                    if let Some(decl) = self.types.get_mut(tid.idx()) {
+                        decl.is_test = true;
+                    }
+                }
+            }
+            if let Some(cids) = self.callables_by_file.get(file_idx) {
+                for cid in cids {
+                    if let Some(callable) = self.callables.get_mut(cid.idx()) {
+                        callable.is_test = true;
+                    }
+                }
+            }
+        }
+        if include_tests {
+            return None;
+        }
+        self.strip_excluded_test_decls(&marked);
+        Some(marked)
+    }
+
+    /// Removes types, callables, bindings, and call sites belonging to `excluded` files
+    /// (`cfg(test)`-only modules under `--exclude-tests`), compacting IDs and remapping
+    /// pre-finalize lookup tables in place.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cognitive_complexity,
+        reason = "compacts entity tables and remaps all pre-finalize indices in one pass"
+    )]
+    fn strip_excluded_test_decls(&mut self, excluded: &[bool]) {
+        let is_excluded = |fid: FileId| excluded.get(fid.idx()).copied().unwrap_or(false);
+
+        let mut type_remap: Vec<Option<TypeId>> = vec![None; self.types.len()];
+        let mut kept_types = Vec::with_capacity(self.types.len());
+        let mut kept_dotted = Vec::with_capacity(self.dotted_type_names.len());
+        let mut has_slash = false;
+        for (old_idx, (mut decl, dotted)) in mem::take(&mut self.types)
+            .into_iter()
+            .zip(mem::take(&mut self.dotted_type_names))
+            .enumerate()
+        {
+            if is_excluded(decl.file_id) {
+                continue;
+            }
+            let new_id = TypeId(to_u32(kept_types.len()));
+            decl.id = new_id;
+            has_slash |= decl.name.contains('/');
+            if let Some(slot) = type_remap.get_mut(old_idx) {
+                *slot = Some(new_id);
+            }
+            kept_types.push(decl);
+            kept_dotted.push(dotted);
+        }
+        self.types = kept_types;
+        self.dotted_type_names = kept_dotted;
+        self.has_slash_types = has_slash;
+
+        let remap_type_ids = |ids: &mut Vec<TypeId>| {
+            let mut write = 0_usize;
+            for read in 0..ids.len() {
+                if let Some(&old_id) = ids.get(read)
+                    && let Some(new_id) = type_remap.get(old_id.idx()).copied().flatten()
+                {
+                    if let Some(slot) = ids.get_mut(write) {
+                        *slot = new_id;
+                    }
+                    write = write.saturating_add(1);
+                }
+            }
+            ids.truncate(write);
+        };
+        for (f_idx, ids) in self.types_by_file.iter_mut().enumerate() {
+            if excluded.get(f_idx).copied().unwrap_or(false) {
+                ids.clear();
+            } else {
+                remap_type_ids(ids);
+            }
+        }
+        for (f_idx, map) in self.types_by_file_short.iter_mut().enumerate() {
+            if excluded.get(f_idx).copied().unwrap_or(false) {
+                map.clear();
+            } else {
+                #[expect(
+                    clippy::iter_over_hash_type,
+                    reason = "remaps each bucket's own TypeId slice independently"
+                )]
+                for ids in map.values_mut() {
+                    remap_type_ids(ids);
+                }
+                map.retain(|_, ids| !ids.is_empty());
+            }
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own TypeId slice independently"
+        )]
+        for ids in self.types_by_name.values_mut() {
+            remap_type_ids(ids);
+        }
+        self.types_by_name.retain(|_, ids| !ids.is_empty());
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own TypeId slice independently"
+        )]
+        for ids in self.types_by_short_name.values_mut() {
+            remap_type_ids(ids);
+        }
+        self.types_by_short_name.retain(|_, ids| !ids.is_empty());
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own TypeId slice independently"
+        )]
+        for ids in self.types_by_dir.values_mut() {
+            remap_type_ids(ids);
+        }
+        self.types_by_dir.retain(|_, ids| !ids.is_empty());
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own TypeId slice independently"
+        )]
+        for inner in self.types_by_dir_short.values_mut() {
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "remaps each bucket's own TypeId slice independently"
+            )]
+            for ids in inner.values_mut() {
+                remap_type_ids(ids);
+            }
+            inner.retain(|_, ids| !ids.is_empty());
+        }
+        self.types_by_dir_short.retain(|_, inner| !inner.is_empty());
+
+        let mut callable_remap: Vec<Option<CallableId>> = vec![None; self.callables.len()];
+        let mut kept_callables = Vec::with_capacity(self.callables.len());
+        for (old_idx, mut callable) in mem::take(&mut self.callables).into_iter().enumerate() {
+            if is_excluded(callable.file_id) {
+                continue;
+            }
+            let new_id = CallableId(to_u32(kept_callables.len()));
+            callable.id = new_id;
+            if let Some(slot) = callable_remap.get_mut(old_idx) {
+                *slot = Some(new_id);
+            }
+            kept_callables.push(callable);
+        }
+        self.callables = kept_callables;
+
+        let remap_callable_ids = |ids: &mut Vec<CallableId>| {
+            let mut write = 0_usize;
+            for read in 0..ids.len() {
+                if let Some(&old_id) = ids.get(read)
+                    && let Some(new_id) = callable_remap.get(old_id.idx()).copied().flatten()
+                {
+                    if let Some(slot) = ids.get_mut(write) {
+                        *slot = new_id;
+                    }
+                    write = write.saturating_add(1);
+                }
+            }
+            ids.truncate(write);
+        };
+        for (f_idx, ids) in self.callables_by_file.iter_mut().enumerate() {
+            if excluded.get(f_idx).copied().unwrap_or(false) {
+                ids.clear();
+            } else {
+                remap_callable_ids(ids);
+            }
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own CallableId slice independently"
+        )]
+        for ids in self.callables_by_name.values_mut() {
+            remap_callable_ids(ids);
+        }
+        self.callables_by_name.retain(|_, ids| !ids.is_empty());
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own CallableId slice independently"
+        )]
+        for ids in self.callables_by_name_owner_short.values_mut() {
+            remap_callable_ids(ids);
+        }
+        self.callables_by_name_owner_short
+            .retain(|_, ids| !ids.is_empty());
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own CallableId slice independently"
+        )]
+        for ids in self.callables_by_dir.values_mut() {
+            remap_callable_ids(ids);
+        }
+        self.callables_by_dir.retain(|_, ids| !ids.is_empty());
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each bucket's own CallableId slice independently"
+        )]
+        for ids in self.callables_by_owner_method.values_mut() {
+            remap_callable_ids(ids);
+        }
+        self.callables_by_owner_method
+            .retain(|_, ids| !ids.is_empty());
+
+        let mut binding_remap: Vec<Option<usize>> = vec![None; self.bindings.len()];
+        let mut kept_bindings = Vec::with_capacity(self.bindings.len());
+        for (old_idx, mut binding) in mem::take(&mut self.bindings).into_iter().enumerate() {
+            if is_excluded(binding.file_id) {
+                continue;
+            }
+            if let Some(old_cid) = binding.enclosing_callable {
+                let Some(new_cid) = callable_remap.get(old_cid.idx()).copied().flatten() else {
+                    continue;
+                };
+                binding.enclosing_callable = Some(new_cid);
+            }
+            let new_idx = kept_bindings.len();
+            binding.idx = to_u32(new_idx);
+            if let Some(slot) = binding_remap.get_mut(old_idx) {
+                *slot = Some(new_idx);
+            }
+            kept_bindings.push(binding);
+        }
+        self.bindings = kept_bindings;
+
+        let remap_usize = |ids: &mut Vec<usize>, table: &[Option<usize>]| {
+            let mut write = 0_usize;
+            for read in 0..ids.len() {
+                if let Some(&old_idx) = ids.get(read)
+                    && let Some(new_idx) = table.get(old_idx).copied().flatten()
+                {
+                    if let Some(slot) = ids.get_mut(write) {
+                        *slot = new_idx;
+                    }
+                    write = write.saturating_add(1);
+                }
+            }
+            ids.truncate(write);
+        };
+        for (f_idx, map) in self.bindings_by_file_name.iter_mut().enumerate() {
+            if excluded.get(f_idx).copied().unwrap_or(false) {
+                map.clear();
+            } else {
+                #[expect(
+                    clippy::iter_over_hash_type,
+                    reason = "remaps each binding bucket independently"
+                )]
+                for idxs in map.values_mut() {
+                    remap_usize(idxs, &binding_remap);
+                }
+                map.retain(|_, idxs| !idxs.is_empty());
+            }
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "remaps each global binding bucket independently"
+        )]
+        for idxs in self.globals_by_name.values_mut() {
+            remap_usize(idxs, &binding_remap);
+        }
+        self.globals_by_name.retain(|_, idxs| !idxs.is_empty());
+
+        let mut call_remap: Vec<Option<usize>> = vec![None; self.calls.len()];
+        let mut kept_calls = Vec::with_capacity(self.calls.len());
+        for (old_idx, mut call) in mem::take(&mut self.calls).into_iter().enumerate() {
+            if is_excluded(call.file_id) {
+                continue;
+            }
+            if let Some(old_cid) = call.enclosing_callable {
+                let Some(new_cid) = callable_remap.get(old_cid.idx()).copied().flatten() else {
+                    continue;
+                };
+                call.enclosing_callable = Some(new_cid);
+            }
+            let new_idx = kept_calls.len();
+            if let Some(slot) = call_remap.get_mut(old_idx) {
+                *slot = Some(new_idx);
+            }
+            kept_calls.push(call);
+        }
+        self.calls = kept_calls;
+        for (f_idx, starts) in self.calls_by_start.iter_mut().enumerate() {
+            if excluded.get(f_idx).copied().unwrap_or(false) {
+                starts.clear();
+            } else {
+                let mut write = 0_usize;
+                for read in 0..starts.len() {
+                    if let Some(&(byte, old_idx)) = starts.get(read)
+                        && let Some(new_idx) = call_remap.get(old_idx).copied().flatten()
+                    {
+                        if let Some(slot) = starts.get_mut(write) {
+                            *slot = (byte, new_idx);
+                        }
+                        write = write.saturating_add(1);
+                    }
+                }
+                starts.truncate(write);
+            }
+        }
+    }
+
     /// Binds each out-of-line `mod` item to its file ([`IndexedFile::mod_files`]): the one
     /// indexed file among its candidates, else none (several, as with a `foo.rs` beside a
     /// `foo/mod.rs`, are not a module Rust would compile).
@@ -3216,6 +4055,31 @@ impl Workspace {
         for (file_id, trait_impl) in impls {
             let owners = self.scoped_impl_owners(*file_id, &trait_impl.owner);
             let Some(supertype) = self.scoped_type(*file_id, &trait_impl.supertype) else {
+                // A conformance to a generated server base made in an extension (Swift
+                // `extension Provider: Foo_BarAsyncProvider` beside `Provider`'s own file)
+                // is the same declaration made at the type: the base is no workspace type,
+                // so it is carried by its written name, which the owner's file must read
+                // as that same generated name.
+                let role = hir::GeneratedRole::Server;
+                let services = self.lookup_generated_as(*file_id, &trait_impl.supertype, role);
+                if services.is_empty() {
+                    continue;
+                }
+                for owner in owners {
+                    let Some(owner_decl) = self.types.get(owner.idx()) else {
+                        continue;
+                    };
+                    let declared = owner_decl.fields.iter().any(|field| {
+                        field.name.is_none() && field.type_name == trait_impl.supertype
+                    });
+                    let same_from_owner =
+                        self.lookup_generated_as(owner_decl.file_id, &trait_impl.supertype, role)
+                            == services;
+                    if owner_decl.kind != TypeKind::Interface && !declared && same_from_owner {
+                        let base = trait_impl.supertype.clone();
+                        added.push((owner, hir::Field::new(None, base, trait_impl.span)));
+                    }
+                }
                 continue;
             };
             let Some(trait_decl) = self.types.get(supertype.idx()) else {
@@ -3559,7 +4423,7 @@ impl Workspace {
                         file.imports.get(import_idx).and_then(member_import)
                         && candidates.iter().any(|path| {
                             matches!(
-                                self.workspace_path_target(path),
+                                self.workspace_path_target_for(path, language_family(file.language_id)),
                                 Some(ImportTarget::File(target)) if self.declares_top_level(target, member)
                             )
                         })
@@ -3991,6 +4855,144 @@ impl Workspace {
         None
     }
 
+    /// The module that the Rust path of import `import_idx` of `viewer` names, found by
+    /// walking the path one segment at a time through the workspace's module tree: the file
+    /// the module is (or is declared in) and, for an inline `mod`, that module's item span
+    /// (`None`: the file's own module). Each segment is a module the one before declares
+    /// (`mod x;` or `mod x { .. }`), or a name it re-exports (`pub use inner::deep;`,
+    /// `pub use other as x;`, a glob). `None` for another language's import, or when some
+    /// segment is none of those (the path then names nothing the workspace shows).
+    #[must_use]
+    pub fn import_module(
+        &self,
+        viewer: FileId,
+        import_idx: usize,
+    ) -> Option<(FileId, Option<Span>)> {
+        let file = self.files.get(viewer.idx())?;
+        if file.language_id != "rust" {
+            return None;
+        }
+        let import = file.imports.get(import_idx)?;
+        self.walk_module_path(viewer, import_idx, &import.path, MAX_REEXPORT_HOPS)
+    }
+
+    /// The innermost inline `mod` of `file_id` strictly holding `span` (its item span), or
+    /// `None` when `span` is at the file's top level.
+    #[must_use]
+    pub fn enclosing_inline_mod(&self, file_id: FileId, span: Span) -> Option<Span> {
+        let file = self.files.get(file_id.idx())?;
+        file.mod_decls
+            .iter()
+            .filter(|decl| {
+                decl.inline
+                    && decl.span != span
+                    && decl.span.start_byte <= span.start_byte
+                    && span.end_byte <= decl.span.end_byte
+            })
+            .min_by_key(|decl| decl.span.end_byte.saturating_sub(decl.span.start_byte))
+            .map(|decl| decl.span)
+    }
+
+    /// Walks the module path `path`, written in the import `import_idx` of `viewer`, for
+    /// [`Self::import_module`].
+    fn walk_module_path(
+        &self,
+        viewer: FileId,
+        import_idx: usize,
+        path: &str,
+        hops: u8,
+    ) -> Option<(FileId, Option<Span>)> {
+        let mut segs = path
+            .split("::")
+            .map(trim_fast)
+            .filter(|seg| !seg.is_empty());
+        let first = segs.next()?;
+        let mut cur = if first == "super" {
+            self.module_parent(viewer)?
+        } else {
+            (self.module_walk_root(viewer, import_idx, first)?, None)
+        };
+        for seg in segs {
+            cur = match seg {
+                "self" => cur,
+                "super" => match cur.1 {
+                    Some(inner) => (cur.0, self.enclosing_inline_mod(cur.0, inner)),
+                    None => self.module_parent(cur.0)?,
+                },
+                _ => self.module_step_scoped(viewer, cur, seg, hops)?,
+            };
+        }
+        Some(cur)
+    }
+
+    /// The module declaring the out-of-line module file `file_id`: its file and the inline
+    /// `mod` of it holding the `mod x;` item.
+    fn module_parent(&self, file_id: FileId) -> Option<(FileId, Option<Span>)> {
+        dep::record_u32(TableTag::ModParents, file_id.0);
+        let &(parent, decl_idx) = self.mod_parents.get(file_id.idx())?.first()?;
+        let decl_span = self.files.get(parent.idx())?.mod_decls.get(decl_idx)?.span;
+        Some((parent, self.enclosing_inline_mod(parent, decl_span)))
+    }
+
+    /// Advances one path segment `name` from the module `(file, scope)` as `viewer` sees it,
+    /// for [`Self::walk_module_path`]: a module declared there, else a visible re-export of
+    /// that name, else a visible glob re-export offering it.
+    fn module_step_scoped(
+        &self,
+        viewer: FileId,
+        (file_id, scope): (FileId, Option<Span>),
+        name: &str,
+        hops: u8,
+    ) -> Option<(FileId, Option<Span>)> {
+        if hops == 0 {
+            return None;
+        }
+        dep::record_u32(TableTag::File, file_id.0);
+        let module = self.files.get(file_id.idx())?;
+        for (decl, mod_file) in module.mod_decls.iter().zip(&module.mod_files) {
+            if decl.name != name || self.enclosing_inline_mod(file_id, decl.span) != scope {
+                continue;
+            }
+            if decl.inline {
+                return Some((file_id, Some(decl.span)));
+            }
+            if let Some(child) = *mod_file {
+                return Some((child, None));
+            }
+        }
+        let next_hops = hops.saturating_sub(1);
+        let in_scope = |idx: usize, import: &hir::Import| {
+            self.enclosing_inline_mod(file_id, import.span) == scope
+                && self.import_visible(viewer, file_id, idx)
+        };
+        for (idx, import) in module.imports.iter().enumerate() {
+            if import.is_glob || import_local_name(import) != name || !in_scope(idx, import) {
+                continue;
+            }
+            let Some(base) = self.walk_module_path(file_id, idx, &import.path, next_hops) else {
+                continue;
+            };
+            let found = import.symbol.as_deref().map_or(Some(base), |symbol| {
+                self.module_step_scoped(file_id, base, symbol, next_hops)
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        for (idx, import) in module.imports.iter().enumerate() {
+            if !import.is_glob || !in_scope(idx, import) {
+                continue;
+            }
+            if let Some(base) = self.walk_module_path(file_id, idx, &import.path, next_hops)
+                && base != (file_id, scope)
+                && let Some(found) = self.module_step_scoped(file_id, base, name, next_hops)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Whether `file_id` declares an inline `mod <name> { .. }`.
     fn has_inline_mod(&self, file_id: FileId, name: &str) -> bool {
         dep::record_u32(TableTag::File, file_id.0);
@@ -4038,8 +5040,14 @@ impl Workspace {
                 })
     }
 
-    /// Fills [`Self::dispatch_evidence`]: each evidence entry whose interface and type both
-    /// resolve (uniquely) in their file, and whose type is a computed implementer.
+    /// Fills [`Self::dispatch_evidence`] and [`GeneratedExtras::server_evidence`]: each evidence
+    /// entry whose interface and type both resolve (uniquely) in their file, and whose type is
+    /// a computed implementer or concrete server implementing a generated server interface (or a
+    /// workspace wrapper interface embedding one).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds wrapper-interface map before scanning dispatch evidence"
+    )]
     fn resolve_dispatch_evidence(&mut self, evidence: &[(FileId, hir::ImplementsEvidence)]) {
         let unique = |index: &Self, file_id: FileId, raw: &str| -> Option<TypeId> {
             let cleaned = raw.trim_start_matches(['*', '&']).trim();
@@ -4050,13 +5058,95 @@ impl Workspace {
                 | TypeLookup::NotFound => None,
             }
         };
+        // Workspace interfaces that embed a generated server base or server interface
+        // (directly or up to 4 subtype hops) promote `ImplementsEvidence` for concrete types
+        // onto `server_evidence`.
+        let mut wrapper_services: HashMap<TypeId, Vec<TypeId>> = HashMap::default();
+        if !self.generated_rpcs.is_empty() {
+            for decl in &self.types {
+                if decl.kind != TypeKind::Interface {
+                    continue;
+                }
+                let mut services: Vec<TypeId> = Vec::new();
+                for field in decl.fields.iter().filter(|field| field.name.is_none()) {
+                    for role in [
+                        hir::GeneratedRole::Server,
+                        hir::GeneratedRole::ServerInterface,
+                    ] {
+                        for svc in self.lookup_generated_as(decl.file_id, &field.type_name, role) {
+                            if !services.contains(&svc) {
+                                services.push(svc);
+                            }
+                        }
+                    }
+                }
+                if !services.is_empty() {
+                    drop(wrapper_services.insert(decl.id, services));
+                }
+            }
+            for _ in 0..4_u8 {
+                let existing: Vec<(TypeId, Vec<TypeId>)> = wrapper_services
+                    .iter()
+                    .map(|(&iface, services)| (iface, services.clone()))
+                    .collect();
+                let mut changed = false;
+                for (base, services) in existing {
+                    for &sub in self.subtypes.get(&base).into_iter().flatten() {
+                        if self
+                            .types
+                            .get(sub.idx())
+                            .is_some_and(|decl| decl.kind == TypeKind::Interface)
+                        {
+                            let entry = wrapper_services.entry(sub).or_default();
+                            for &svc in &services {
+                                if !entry.contains(&svc) {
+                                    entry.push(svc);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let mut served: Vec<(TypeId, TypeId)> = Vec::new();
         for (file_id, entry) in evidence {
-            let (Some(iface), Some(impl_type)) = (
-                unique(self, *file_id, &entry.interface),
-                unique(self, *file_id, &entry.type_name),
-            ) else {
+            // A conversion to a generated server interface is evidence the type serves the
+            // service (the interface itself is declared by no workspace file, or by a
+            // checked-in generated one).
+            let impl_opt = unique(self, *file_id, &entry.type_name);
+            let is_concrete = impl_opt.is_some_and(|impl_type| {
+                self.types
+                    .get(impl_type.idx())
+                    .is_some_and(|decl| decl.kind != TypeKind::Interface)
+            });
+            if !self.generated_rpcs.is_empty()
+                && is_concrete
+                && let Some(impl_type) = impl_opt
+            {
+                let interface = entry.interface.trim_start_matches(['*', '&']).trim();
+                for role in [
+                    hir::GeneratedRole::Server,
+                    hir::GeneratedRole::ServerInterface,
+                ] {
+                    for service in self.lookup_generated_as(*file_id, interface, role) {
+                        served.push((service, impl_type));
+                    }
+                }
+            }
+            let (Some(iface), Some(impl_type)) =
+                (unique(self, *file_id, &entry.interface), impl_opt)
+            else {
                 continue;
             };
+            if is_concrete && let Some(services) = wrapper_services.get(&iface) {
+                for &service in services {
+                    served.push((service, impl_type));
+                }
+            }
             if self
                 .interface_impl_ids
                 .get(&iface)
@@ -4065,6 +5155,149 @@ impl Workspace {
                 let _: bool = self.dispatch_evidence.insert((iface, impl_type));
             }
         }
+        served.sort_unstable();
+        served.dedup();
+        self.generated_extras.server_evidence = served;
+    }
+
+    /// Fills [`GeneratedExtras::counterparts`] and [`GeneratedExtras::stub_methods`]: the
+    /// workspace types that are generated code checked into the workspace, found by the
+    /// name and module the generator gives a proto declaration, never by name alone:
+    /// - a fully qualified generated name (Java `pkg/FooGrpc$FooBlockingStub`) equal to the
+    ///   type's own name;
+    /// - a module named after the `.proto` file (Python `user_pb2_grpc`) equal to trailing
+    ///   segments of the type's file path;
+    /// - a Go package: an import path through which some workspace file imports the type's
+    ///   directory, matched as a reference through that import would be.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass per kind of counterpart evidence"
+    )]
+    fn resolve_generated_counterparts(&mut self) {
+        if self.generated_types.is_empty() {
+            return;
+        }
+        // Go: the import paths by which workspace files reach each workspace directory.
+        let mut reaching: HashMap<&str, Vec<&str>> = HashMap::default();
+        for (pos, file) in self.files.iter().enumerate() {
+            if file.language_id != "go" || !self.generated_languages.contains("go") {
+                continue;
+            }
+            let Ok(raw) = u32::try_from(pos) else {
+                continue;
+            };
+            for (idx, import) in file.imports.iter().enumerate() {
+                if let Some(ImportTarget::Dir(dir)) = self.import_target_ref(FileId(raw), idx) {
+                    let paths = reaching.entry(dir.as_str()).or_default();
+                    if !paths.contains(&import.path.as_str()) {
+                        paths.push(import.path.as_str());
+                    }
+                }
+            }
+        }
+        let mut counterparts: HashMap<TypeId, Vec<TypeId>> = HashMap::default();
+        let mut clients: Vec<(TypeId, Vec<TypeId>)> = Vec::new();
+        for decl in &self.types {
+            let Some(file) = self.files.get(decl.file_id.idx()) else {
+                continue;
+            };
+            let lang = file.language_id;
+            if lang == "proto" || !self.generated_languages.contains(lang) {
+                continue;
+            }
+            let mut modules: Vec<Option<String>> = vec![None];
+            if lang == "go" {
+                for path in reaching.get(file.dir_path.as_str()).into_iter().flatten() {
+                    let full = normalize_generated_module(path);
+                    if let Some(bound) = self.generated_extras.module_aliases.get(&full) {
+                        modules.extend(bound.iter().cloned().map(Some));
+                    }
+                    let mut rest = full.as_str();
+                    modules.push(Some(full.clone()));
+                    while let Some((_, tail)) = rest.split_once('/') {
+                        modules.push(Some(tail.to_owned()));
+                        rest = tail;
+                    }
+                }
+            } else {
+                let full =
+                    normalize_generated_module(&strip_extension(&file.rel_path).replace('.', "_"));
+                let mut rest = full.as_str();
+                modules.push(Some(full.clone()));
+                while let Some((_, tail)) = rest.split_once('/') {
+                    modules.push(Some(tail.to_owned()));
+                    rest = tail;
+                }
+            }
+            let name = normalize_generated_name(&decl.name);
+            let found = |key_lang: String| {
+                modules.iter().find_map(|module| {
+                    self.generated_types
+                        .get(&(key_lang.clone(), module.clone(), name.clone()))
+                        .cloned()
+                })
+            };
+            let Some(ids) = found(lang.to_owned()) else {
+                continue;
+            };
+            if found(generated_role_key(lang, hir::GeneratedRole::Client)).is_some() {
+                clients.push((decl.id, ids.clone()));
+            }
+            drop(counterparts.insert(decl.id, ids));
+        }
+        // The methods of each checked-in client stub, and of the same-directory types
+        // implementing a stub interface, that are named as a generated rpc method.
+        let mut stub_methods: HashMap<CallableId, Vec<CallableId>> = HashMap::default();
+        for (stub, services) in clients {
+            let Some(decl) = self.types.get(stub.idx()) else {
+                continue;
+            };
+            let Some(file) = self.files.get(decl.file_id.idx()) else {
+                continue;
+            };
+            let mut holders = vec![stub];
+            for &implementer in self.interface_impl_ids.get(&stub).into_iter().flatten() {
+                let same_dir = self
+                    .types
+                    .get(implementer.idx())
+                    .and_then(|other| self.files.get(other.file_id.idx()))
+                    .is_some_and(|other| other.dir_path == file.dir_path);
+                if same_dir && !holders.contains(&implementer) {
+                    holders.push(implementer);
+                }
+            }
+            for holder in holders {
+                for &sym in self.methods_of_type.get(holder.idx()).into_iter().flatten() {
+                    let method = self.interner.resolve(sym);
+                    let rpcs: Vec<CallableId> = services
+                        .iter()
+                        .filter_map(|service| {
+                            self.generated_rpcs.get(&(
+                                *service,
+                                file.language_id.to_owned(),
+                                method.to_owned(),
+                            ))
+                        })
+                        .flatten()
+                        .copied()
+                        .collect();
+                    if rpcs.is_empty() {
+                        continue;
+                    }
+                    for &cid in self.type_methods.get(&(holder, sym)).into_iter().flatten() {
+                        if self
+                            .callables
+                            .get(cid.idx())
+                            .is_some_and(|callable| callable.has_body)
+                        {
+                            drop(stub_methods.insert(cid, rpcs.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.generated_extras.counterparts = counterparts;
+        self.generated_extras.stub_methods = stub_methods;
     }
 
     /// Whether dispatch from `iface` to the methods of `impl_type` is certain: the interface is
@@ -4102,7 +5335,6 @@ impl Workspace {
         let mut bases_out: Vec<Vec<TypeBaseEntry>> = Vec::with_capacity(types.len());
         for decl in types {
             let mut entries: Vec<TypeBaseEntry> = Vec::new();
-            let mut has_external = false;
             for field in decl.fields.iter().filter(|field| field.name.is_none()) {
                 match self.lookup_type(decl.file_id, &field.type_name) {
                     TypeLookup::Found(found_bases) => {
@@ -4134,13 +5366,10 @@ impl Workspace {
                         }
                     }
                     TypeLookup::External { import_path } => {
-                        if !has_external {
-                            has_external = true;
-                            entries.push(TypeBaseEntry::ExternalEmbed {
-                                import_path,
-                                type_name: field.type_name.clone(),
-                            });
-                        }
+                        entries.push(TypeBaseEntry::ExternalEmbed {
+                            import_path,
+                            type_name: field.type_name.clone(),
+                        });
                     }
                     TypeLookup::NotFound => {}
                 }
@@ -4204,15 +5433,22 @@ impl Workspace {
         None
     }
 
-    /// Whether a call bound to `base` may run an override instead: never for a static,
-    /// final or constructor target; always for a bodyless requirement or an interface's
-    /// default method (Rust trait, Java `default`); otherwise not for a file-private target,
-    /// else its declared virtual-ness, else `language_default`.
+    /// Whether a call bound to `base` may run an override instead: never for a final or
+    /// constructor target; always for a bodyless requirement or an interface's default
+    /// method (Rust trait, Java `default`); otherwise not for a file-private target, else its
+    /// declared virtual-ness, else `language_default`.
+    ///
+    /// A static member dispatches only when it is a bodyless requirement of an interface
+    /// (a Swift `static func make() -> Self` protocol requirement) or explicitly virtual
+    /// (`is_virtual == Some(true)`: a Swift `class func`); other statics (Java, C++, TS)
+    /// are bound to their declaring type.
     #[must_use]
     pub fn dispatches_to_overrides(&self, base: CallableId, language_default: bool) -> bool {
         self.callables.get(base.idx()).is_some_and(|callable| {
             callable.owner_type.is_some()
-                && !callable.is_static
+                && (!callable.is_static
+                    || callable.is_virtual == Some(true)
+                    || !callable.has_body && self.owned_by_interface(callable))
                 && !callable.is_final
                 && callable.kind != CallableKind::Constructor
                 && (!callable.has_body
@@ -4326,6 +5562,11 @@ impl Workspace {
             .files
             .get(base_callable.file_id.idx())
             .is_some_and(|file| file.language_id == "swift");
+        // Go compares types by identity: an alias (`type ID = string`) is its target.
+        let by_identity = self
+            .files
+            .get(base_callable.file_id.idx())
+            .is_some_and(|file| file.subtyping == Subtyping::StructuralIdentical);
         for iface in ifaces.iter().copied().filter(|iface| ids.contains(iface)) {
             for impl_type in self.interface_impls_of(iface) {
                 let possible = self.dispatch_possible(iface, *impl_type);
@@ -4364,7 +5605,15 @@ impl Workspace {
                                     .param_types
                                     .iter()
                                     .zip(&base_callable.param_types)
-                                    .all(|(got, want)| param_type_overrides(got, want, &generics))
+                                    .all(|(got, want)| {
+                                        param_type_overrides(got, want, &generics)
+                                            || (by_identity
+                                                && self.go_identity_text_in(candidate.file_id, got)
+                                                    == self.go_identity_text_in(
+                                                        base_callable.file_id,
+                                                        want,
+                                                    ))
+                                    })
                         })
                     {
                         out.push((*cid, possible));
@@ -4862,6 +6111,9 @@ impl Workspace {
             mod_decls: extracted.hir.mod_decls,
             mod_candidates: extracted.mod_candidates,
             default_export_members: extracted.hir.default_export_members,
+            glob_exports: extracted.hir.glob_exports,
+            stub_for: extracted.stub_for,
+            shadowed_stub: false,
         });
 
         let mut file_types: Vec<TypeId> = if skip_file_types {
@@ -5091,6 +6343,9 @@ impl Workspace {
                 is_property: callable.is_property,
                 is_static: callable.is_static,
                 consumes_self: callable.consumes_self,
+                owner_is_ref: callable.owner_is_ref,
+                is_c_exported: callable.is_c_exported,
+                c_abi_export: callable.c_abi_export,
                 visibility: callable.visibility,
                 is_variadic: callable.is_variadic,
                 optional_params: callable.optional_params,
@@ -5101,6 +6356,8 @@ impl Workspace {
                 is_declaration,
                 implements: callable.implements,
                 returned_values: callable.returned_values,
+                is_initializer: callable.is_initializer,
+                superseded_at: callable.superseded_at,
                 span: callable.span,
                 owner_short_range,
             });
@@ -5652,8 +6909,51 @@ impl Workspace {
     }
 
     /// Indexes a file's [`hir::GeneratedName`]s against its own declarations and rpcs.
+    #[expect(clippy::too_many_lines, reason = "one arm per kind of generated name")]
     fn ingest_generated(&mut self, file_id: FileId, generated: Vec<hir::GeneratedName>) {
+        let (dir, rel_path) = self
+            .files
+            .get(file_id.idx())
+            .map_or_else(Default::default, |file| {
+                (file.dir_path.clone(), file.rel_path.clone())
+            });
+        let stem = file_stem(&rel_path);
         for entry in generated {
+            // A build file binding an import path to a `.proto` file's generated code.
+            if let Some(src) = entry.declared.strip_prefix(hir::GENERATED_MODULE_BINDING) {
+                if let Some(module) = entry.module.as_deref() {
+                    let target = generated_file_module(&entry.language, &join_rel(&dir, src));
+                    let norm_mod = normalize_generated_module(module);
+                    if entry.language == "go" || target.starts_with("#file:go:") {
+                        let _: bool = self
+                            .generated_extras
+                            .generated_go_modules
+                            .insert(norm_mod.clone());
+                    }
+                    let bound = self
+                        .generated_extras
+                        .module_aliases
+                        .entry(norm_mod)
+                        .or_default();
+                    if !bound.contains(&target) {
+                        bound.push(target);
+                    }
+                }
+                continue;
+            }
+            // A Bazel root file naming a repository whose files the workspace holds.
+            if entry.declared == hir::GENERATED_REPO_BINDING {
+                let target = entry.module.as_deref().unwrap_or("");
+                if let Some(target_dir) = join_normalized(&dir, target) {
+                    let key = (dir.clone(), entry.name);
+                    let _: &mut String = self
+                        .generated_extras
+                        .repo_dirs
+                        .entry(key)
+                        .or_insert(target_dir);
+                }
+                continue;
+            }
             let Some(type_id) = self.types_by_file.get(file_id.idx()).and_then(|ids| {
                 ids.iter().copied().find(|id| {
                     self.types
@@ -5663,15 +6963,102 @@ impl Workspace {
             }) else {
                 continue;
             };
-            let key = (
-                entry.language.clone(),
-                entry.module.as_deref().map(normalize_generated_module),
-                normalize_generated_name(&entry.name),
+            let modules: Vec<Option<String>> = entry.module.as_deref().map_or_else(
+                || vec![None],
+                |raw| {
+                    let by_path = raw.contains(hir::GENERATED_STEM);
+                    let filled = raw.replace(hir::GENERATED_STEM, stem);
+                    let in_dir = if dir.is_empty() {
+                        normalize_generated_module(&filled)
+                    } else {
+                        normalize_generated_module(&format!("{dir}/{filled}"))
+                    };
+                    if entry.language == "go" {
+                        // A relative Go module (`go_package = "foopb"`, or none at all:
+                        // Bazel sets the real `importpath`, conventionally `<module>/<the
+                        // .proto's dir>/foopb`) is keyed by the `.proto`'s directory too;
+                        // [`Self::lookup_generated_as`] matches it against the trailing
+                        // segments of an import path. Each file's names are also keyed by
+                        // the file, for a build file's binding of its import path.
+                        let relative = !filled
+                            .split('/')
+                            .next()
+                            .is_some_and(|head| head.contains('.'));
+                        let module = if relative {
+                            for go_mod in &self.meta.go_modules {
+                                let qualified = if in_dir.is_empty() {
+                                    normalize_generated_module(go_mod)
+                                } else {
+                                    normalize_generated_module(&format!("{go_mod}/{in_dir}"))
+                                };
+                                let _: bool =
+                                    self.generated_extras.generated_go_modules.insert(qualified);
+                            }
+                            in_dir
+                        } else {
+                            let full_mod = normalize_generated_module(&filled);
+                            let _: bool = self
+                                .generated_extras
+                                .generated_go_modules
+                                .insert(full_mod.clone());
+                            full_mod
+                        };
+                        vec![
+                            Some(module),
+                            Some(generated_file_module(&entry.language, &rel_path)),
+                        ]
+                    } else if by_path {
+                        // A module named after the file (Python `user_pb2`) is generated
+                        // into a directory of the caller's choosing: keyed by every
+                        // trailing run of its path segments.
+                        let mut tails = vec![Some(in_dir.clone())];
+                        let mut rest = in_dir.as_str();
+                        while let Some((_, tail)) = rest.split_once('/') {
+                            tails.push(Some(tail.to_owned()));
+                            rest = tail;
+                        }
+                        tails
+                    } else {
+                        vec![Some(normalize_generated_module(&filled))]
+                    }
+                },
             );
+            let name = normalize_generated_name(&entry.name);
             let _: bool = self.generated_languages.insert(entry.language.clone());
-            let ids = self.generated_types.entry(key).or_default();
-            if !ids.contains(&type_id) {
-                ids.push(type_id);
+            let mut keys = vec![entry.language.clone()];
+            if entry.role != hir::GeneratedRole::Type {
+                keys.push(generated_role_key(&entry.language, entry.role));
+            }
+            for module in &modules {
+                for lang_key in &keys {
+                    let ids = self
+                        .generated_types
+                        .entry((lang_key.clone(), module.clone(), name.clone()))
+                        .or_default();
+                    if !ids.contains(&type_id) {
+                        ids.push(type_id);
+                    }
+                }
+            }
+            let face = generated_face(&entry.name).to_owned();
+            let _: hir::GeneratedRole = *self
+                .generated_extras
+                .roles
+                .entry((type_id, entry.language.clone(), face.clone()))
+                .or_insert(entry.role);
+            for (member, shape) in entry.returns {
+                let key = (type_id, entry.language.clone(), face.clone(), member);
+                let _: &mut String = self.generated_extras.returns.entry(key).or_insert(shape);
+            }
+            if matches!(
+                entry.role,
+                hir::GeneratedRole::Registrar | hir::GeneratedRole::Descriptor
+            ) {
+                let _: bool = self.generated_extras.registrar_names.insert(face.clone());
+            }
+            if let Some(arg) = entry.impl_arg {
+                let key = (type_id, entry.language.clone(), face);
+                let _: &mut u32 = self.generated_extras.impl_args.entry(key).or_insert(arg);
             }
             for (method, rpc) in entry.rpcs {
                 let Some(rpc_ids) = self.owner_methods_named(&entry.declared, &rpc) else {
@@ -5705,6 +7092,18 @@ impl Workspace {
     /// matches by short name alone.
     #[must_use]
     pub fn lookup_generated(&self, file_id: FileId, raw: &str) -> Vec<TypeId> {
+        self.lookup_generated_as(file_id, raw, hir::GeneratedRole::Type)
+    }
+
+    /// [`Self::lookup_generated`] restricted to generated names that play `role`
+    /// ([`hir::GeneratedRole`]); [`hir::GeneratedRole::Type`] accepts every name.
+    #[must_use]
+    pub fn lookup_generated_as(
+        &self,
+        file_id: FileId,
+        raw: &str,
+        role: hir::GeneratedRole,
+    ) -> Vec<TypeId> {
         if self.generated_types.is_empty() {
             return Vec::new();
         }
@@ -5714,7 +7113,7 @@ impl Workspace {
         if !self.generated_languages.contains(file.language_id) {
             return Vec::new();
         }
-        let lang = file.language_id.to_owned();
+        let lang = generated_role_key(file.language_id, role);
         let path = normalize_generated_name(&clean_type_path(raw));
         let get = |module: Option<String>, name: &str| {
             self.generated_types
@@ -5724,14 +7123,12 @@ impl Workspace {
         if let Some(ids) = get(None, &path) {
             return ids;
         }
+        let keys_of = |raw_path: &str| self.generated_module_keys(file.language_id, raw_path);
         let modules_of = |import: &hir::Import| {
-            let mut modules = vec![normalize_generated_module(&import.path)];
-            if let Some(symbol) = import.symbol.as_deref() {
-                modules.push(normalize_generated_module(&format!(
-                    "{}/{symbol}",
-                    import.path
-                )));
-            }
+            let mut modules = import.symbol.as_deref().map_or_else(Vec::new, |symbol| {
+                keys_of(&format!("{}/{symbol}", import.path))
+            });
+            modules.extend(keys_of(&import.path));
             modules
         };
         // `q.Name` through the import bound to `q`.
@@ -5751,12 +7148,316 @@ impl Workspace {
             .and_then(|idx| file.imports.get(idx))
         {
             let symbol = import.symbol.as_deref().unwrap_or(&path);
-            let module = normalize_generated_module(&import.path);
-            if let Some(ids) = get(Some(module), symbol) {
+            if let Some(ids) = keys_of(&import.path)
+                .into_iter()
+                .find_map(|module| get(Some(module), symbol))
+            {
                 return ids;
             }
         }
+        self.lookup_qualified_generated(file_id, file, &path, &lang)
+    }
+
+    /// Generated-module keys an import path `raw_path` may name from `language_id`, most specific
+    /// first.
+    fn generated_module_keys(&self, language_id: &str, raw_path: &str) -> Vec<String> {
+        let full = normalize_generated_module(raw_path);
+        // The path a build file binds to a `.proto` file's generated code (a Bazel
+        // `go_proto_library`'s `importpath`).
+        let mut modules: Vec<String> = self
+            .generated_extras
+            .module_aliases
+            .get(&full)
+            .cloned()
+            .unwrap_or_default();
+        modules.push(full.clone());
+        // A relative `go_package` (`"buildbuddy_service"`, as Bazel repos write it, whose
+        // `importpath` the BUILD file sets), keyed with its `.proto`'s directory
+        // (`proto/buildbuddy_service`, [`Self::ingest_generated`]), names the trailing
+        // segments of the import path, longest first. A full `go_package`
+        // (`example.com/..`) only ever matches exactly: its domain is the import path's
+        // first segment. Only a remote module path (a domain first: `github.com/..`) is
+        // probed so, never the standard library (`net/http` is no `go_package = "http"`).
+        // A module named after its `.proto` file (Python `gen.user_pb2`) is keyed by
+        // every trailing run of its segments, and is probed the same way.
+        let remote = raw_path
+            .split('/')
+            .next()
+            .is_some_and(|head| head.contains('.'))
+            && raw_path.contains('/');
+        let by_tail = remote || language_id != "go";
+        // The last segment alone (a `.proto` in the workspace root, keyed by no
+        // directory) says too little about a Go import path of another module
+        // (`google.golang.org/genproto/googleapis/bytestream`): it only names the
+        // workspace's own generated package under one of the workspace's Go modules.
+        let own_module = language_id != "go"
+            || self.meta.go_modules.iter().any(|module| {
+                raw_path
+                    .strip_prefix(module.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+        let mut rest = full.as_str();
+        while by_tail && let Some((_, tail)) = rest.split_once('/') {
+            if own_module || tail.contains('/') {
+                modules.push(tail.to_owned());
+            }
+            rest = tail;
+        }
+        modules
+    }
+
+    /// Records into [`GeneratedExtras::generated_go_modules`] every Go import path in the
+    /// workspace that resolves to a Go generated-code module.
+    fn collect_generated_go_modules(&mut self) {
+        if !self.generated_languages.contains("go") || self.generated_types.is_empty() {
+            return;
+        }
+        let go_modules_in_types: HashSet<&str> = self
+            .generated_types
+            .keys()
+            .filter_map(|(lang, module, _)| (lang == "go").then_some(module.as_deref()).flatten())
+            .collect();
+        if go_modules_in_types.is_empty() {
+            return;
+        }
+        let mut found: Vec<String> = Vec::new();
+        for file in &self.files {
+            if file.language_id != "go" {
+                continue;
+            }
+            for import in &file.imports {
+                let norm = normalize_generated_module(&import.path);
+                if self.generated_extras.generated_go_modules.contains(&norm) {
+                    continue;
+                }
+                if self
+                    .generated_module_keys("go", &import.path)
+                    .iter()
+                    .any(|key| go_modules_in_types.contains(key.as_str()))
+                {
+                    found.push(norm);
+                }
+            }
+        }
+        for module in found {
+            let _: bool = self.generated_extras.generated_go_modules.insert(module);
+        }
+    }
+
+    /// The fully qualified probes of [`Self::lookup_generated`] for languages whose generated
+    /// names carry their package (Rust, Java, C++, Swift: [`hir::GeneratedName::module`] is
+    /// `None`), given the reference `path` ([`normalize_generated_name`]) as written in
+    /// `file`. Each probe rebuilds a fully qualified name the language's own lookup would
+    /// reach, and must match a generated name exactly:
+    /// - the import bound to the qualifier `q` of `q.Rest` (or to the whole unqualified name):
+    ///   `<import path>[.<symbol>].Rest` (Rust `use user::v1::user_service_client` or the
+    ///   extractor's synthetic path import; C++ `using user::v1::User`);
+    /// - every glob / on-demand import: `<glob path>.<path>` (Java `import pkg.*;`, Rust
+    ///   `use pkg::*`, C++ `using namespace pkg`);
+    /// - Java: a name the extractor placed in the file's own package for want of a
+    ///   single-type import (`app/UserServiceGrpc$Stub`), re-qualified by each on-demand
+    ///   import (JLS 7.5.2);
+    /// - C++: the enclosing namespaces of the file's declarations, innermost first
+    ///   (`namespace user::v1 { .. UserService::Service .. }`);
+    /// - Rust: the path with leading module segments dropped (`crate::proto::user::v1::User`
+    ///   for a package `user.v1` mounted under `crate::proto`), so the package segments still
+    ///   match in full. A mount whose module path does not end in the package's own segments
+    ///   (`mod pb { tonic::include_proto!("user.v1"); }`) needs the extractor to report the
+    ///   `include_proto!` package and is not matched here.
+    ///
+    /// `key_lang` is the [`Self::generated_types`] language key ([`generated_role_key`]).
+    fn lookup_qualified_generated(
+        &self,
+        file_id: FileId,
+        file: &IndexedFile,
+        path: &str,
+        key_lang: &str,
+    ) -> Vec<TypeId> {
+        let lang = file.language_id;
+        let java = lang == "java";
+        let key = |prefix: &str, rest: &str| -> String {
+            if java {
+                format!("{}/{rest}", prefix.trim().replace('.', "/"))
+            } else {
+                normalize_generated_name(&format!("{prefix}.{rest}"))
+            }
+        };
+        let get = |name: &str| {
+            self.generated_types
+                .get(&(key_lang.to_owned(), None, name.to_owned()))
+                .cloned()
+        };
+        let rust_suffixes = |full: &str| -> Option<Vec<TypeId>> {
+            if lang != "rust" {
+                return None;
+            }
+            let mut rest = full;
+            while let Some((_, tail)) = rest.split_once('.') {
+                if let Some(ids) = get(tail) {
+                    return Some(ids);
+                }
+                rest = tail;
+            }
+            None
+        };
+        let mut fulls: Vec<String> = Vec::new();
+        if let Some((qualifier, rest)) = path.split_once('.')
+            && let Some(import) = self
+                .find_import(file_id, qualifier)
+                .and_then(|idx| file.imports.get(idx))
+        {
+            let prefix = import.symbol.as_deref().map_or_else(
+                || import.path.clone(),
+                |symbol| format!("{}.{symbol}", import.path),
+            );
+            fulls.push(key(&prefix, rest));
+        }
+        if let Some(import) = self
+            .find_import(file_id, path)
+            .and_then(|idx| file.imports.get(idx))
+        {
+            match import.symbol.as_deref() {
+                Some(symbol) => fulls.push(key(&import.path, symbol)),
+                // A Java whole-package import names no single declaration.
+                None if java => {}
+                None => fulls.push(normalize_generated_name(&import.path)),
+            }
+        }
+        if lang == "rust" {
+            fulls.push(path.to_owned());
+        }
+        for full in &fulls {
+            if let Some(ids) = get(full).or_else(|| rust_suffixes(full)) {
+                return ids;
+            }
+        }
+        if let Some(ids) = self.rust_proto_mounted(lang, &fulls, &get) {
+            return ids;
+        }
+        let globs = file.imports.iter().filter(|import| import.is_glob);
+        let own_package_rest = java
+            .then(|| self.java_own_package_rest(file_id, file, path))
+            .flatten();
+        for glob in globs {
+            let mut probes = vec![key(&glob.path, path)];
+            if let Some(rest) = own_package_rest {
+                probes.push(key(&glob.path, rest));
+            }
+            for probe in &probes {
+                if let Some(ids) = get(probe).or_else(|| rust_suffixes(probe)) {
+                    return ids;
+                }
+            }
+        }
+        if lang == "cpp" {
+            let mut namespaces: Vec<&str> = self
+                .types_by_file
+                .get(file_id.idx())
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.types.get(id.idx())?.namespace.as_deref())
+                .collect();
+            namespaces
+                .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+            namespaces.dedup();
+            for namespace in namespaces {
+                let mut scope = normalize_generated_name(namespace);
+                loop {
+                    if let Some(ids) = get(&key(&scope, path)) {
+                        return ids;
+                    }
+                    let Some((outer, _)) = scope.rsplit_once('.') else {
+                        break;
+                    };
+                    scope = outer.to_owned();
+                }
+            }
+        }
         Vec::new()
+    }
+
+    /// Rust: the generated declarations the paths `fulls` ([`normalize_generated_name`]) name
+    /// through a module that mounts a proto package ([`hir::ModDecl::include_proto`]:
+    /// `mod pb { tonic::include_proto!("user.v1"); }` makes `crate::pb::User` the prost name
+    /// `user::v1::User`). Every segment of a path equal to a mounting module's name is tried
+    /// as that module, and the rest must then match a generated name of the mounted package
+    /// exactly; every mount that matches contributes (two mounts of one name are ambiguous).
+    /// `None` for another `lang` than Rust, or when nothing matches.
+    fn rust_proto_mounted(
+        &self,
+        lang: &str,
+        fulls: &[String],
+        get: &dyn Fn(&str) -> Option<Vec<TypeId>>,
+    ) -> Option<Vec<TypeId>> {
+        if lang != "rust" {
+            return None;
+        }
+        let mut mounts: Vec<(&str, String)> = self
+            .files
+            .iter()
+            .filter(|file| file.language_id == "rust")
+            .flat_map(|file| &file.mod_decls)
+            .filter_map(|decl| {
+                let package = decl.include_proto.as_deref()?;
+                Some((decl.name.as_str(), normalize_generated_name(package)))
+            })
+            .collect();
+        if mounts.is_empty() {
+            return None;
+        }
+        mounts.sort_unstable();
+        mounts.dedup();
+        let mut out: Vec<TypeId> = Vec::new();
+        for full in fulls {
+            let segments: Vec<&str> = full.split('.').collect();
+            for (at, segment) in segments.iter().enumerate() {
+                let Some(tail) = segments
+                    .get(at.saturating_add(1)..)
+                    .filter(|tail| !tail.is_empty())
+                else {
+                    continue;
+                };
+                let rest = tail.join(".");
+                for (name, package) in &mounts {
+                    if name == segment
+                        && let Some(ids) = get(&format!("{package}.{rest}"))
+                    {
+                        out.extend(ids);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// For a Java reference `path` (`app/UserServiceGrpc.Stub`) that the extractor placed in
+    /// `file`'s own package, the part after the package (`UserServiceGrpc.Stub`).
+    fn java_own_package_rest<'path>(
+        &self,
+        file_id: FileId,
+        file: &IndexedFile,
+        path: &'path str,
+    ) -> Option<&'path str> {
+        let (package, rest) = path.rsplit_once('/')?;
+        let own = file
+            .package
+            .as_deref()
+            .map(|pkg| pkg.replace('.', "/"))
+            .or_else(|| {
+                self.types_by_file
+                    .get(file_id.idx())?
+                    .iter()
+                    .find_map(|id| {
+                        let name = &self.types.get(id.idx())?.name;
+                        name.rsplit_once('/').map(|(pkg, _)| pkg.to_owned())
+                    })
+            })?;
+        (own == package).then_some(rest)
     }
 
     /// Whether `ids` are declarations of another language than `file_id`'s, i.e. a reference
@@ -5800,13 +7501,16 @@ impl Workspace {
                     .or_default()
                     .push(binding_idx);
             }
-            let extra =
-                (!binding.exclusive_with.is_empty() || !binding.bounds.is_empty()).then(|| {
-                    Box::new(IndexedBindingExtra {
-                        exclusive_with: binding.exclusive_with,
-                        bounds: binding.bounds,
-                    })
-                });
+            let extra = (!binding.exclusive_with.is_empty()
+                || binding.arm.is_some()
+                || !binding.bounds.is_empty())
+            .then(|| {
+                Box::new(IndexedBindingExtra {
+                    exclusive_with: binding.exclusive_with,
+                    arm: binding.arm,
+                    bounds: binding.bounds,
+                })
+            });
             self.bindings.push(IndexedBinding {
                 idx: u32::try_from(binding_idx).unwrap_or(u32::MAX),
                 file_id,
@@ -5884,7 +7588,8 @@ impl Workspace {
                 || call.arg_labels.is_some()
                 || !call.arg_types.is_empty()
                 || !call.outer_receivers.is_empty()
-                || call.contextual_arg.is_some();
+                || call.contextual_arg.is_some()
+                || call.via_trait.is_some();
             let extra = has_extra.then(|| {
                 Box::new(IndexedCallExtra {
                     type_args: call.type_args,
@@ -5893,6 +7598,7 @@ impl Workspace {
                     arg_types: call.arg_types,
                     outer_receivers: call.outer_receivers,
                     contextual_arg: call.contextual_arg,
+                    via_trait: call.via_trait,
                 })
             });
             self.calls.push(IndexedCall {
@@ -5906,6 +7612,9 @@ impl Workspace {
                 non_virtual: call.non_virtual,
                 constructs_this_class: call.constructs_this_class,
                 function_reference: call.function_reference,
+                runs_initializer: call.runs_initializer,
+                receiver_is_ref: call.receiver_is_ref,
+                is_field_call: call.is_field_call,
                 span: call.span,
                 extra,
             });
@@ -5993,6 +7702,14 @@ impl Workspace {
             let Some(name_sym) = self.interner.get(&callable.name) else {
                 continue;
             };
+            if callable.superseded_at.is_some()
+                || self
+                    .files
+                    .get(callable.file_id.idx())
+                    .is_some_and(|file| file.shadowed_stub)
+            {
+                continue;
+            }
             if last_key == Some((callable.file_id, owner)) {
                 if let Some((_, methods)) = groups.last_mut() {
                     methods.push((name_sym, callable.id));
@@ -6001,8 +7718,13 @@ impl Workspace {
             }
             let resolved = match self.lookup_type(callable.file_id, owner) {
                 TypeLookup::Found(found) => found,
-                TypeLookup::External { import_path: _ } | TypeLookup::NotFound => {
-                    self.same_language_types_named(callable.file_id, normalize_type_name(owner))
+                TypeLookup::External { import_path: _ } => Vec::new(),
+                TypeLookup::NotFound => {
+                    if clean_type_path(owner).contains('.') {
+                        Vec::new()
+                    } else {
+                        self.same_language_types_named(callable.file_id, normalize_type_name(owner))
+                    }
                 }
             };
             last_key = Some((callable.file_id, owner));
@@ -6097,6 +7819,26 @@ impl Workspace {
                         !STATIC_OFF_INSTANCE_LANGUAGES.contains(&file.language_id)
                     })
             })
+    }
+
+    /// Whether `type_id` is declared in a TS/JS script file (no `import`/`export`, e.g. an
+    /// ambient `.d.ts`), whose top-level declarations are global and visible from every file.
+    fn is_script_global_type(&self, type_id: TypeId) -> bool {
+        self.types
+            .get(type_id.idx())
+            .and_then(|decl| self.files.get(decl.file_id.idx()))
+            .is_some_and(|file| language_family(file.language_id) == "ts" && !file.is_module)
+    }
+
+    /// Whether `type_id` is declared under the same (non-empty) `package` as `file`.
+    fn same_package_type(&self, file: &IndexedFile, type_id: TypeId) -> bool {
+        let Some(package) = file.package.as_deref().filter(|pkg| !pkg.is_empty()) else {
+            return false;
+        };
+        self.types
+            .get(type_id.idx())
+            .and_then(|decl| self.files.get(decl.file_id.idx()))
+            .is_some_and(|other| other.package.as_deref() == Some(package))
     }
 
     /// Returns the [`language_family`] of the file declaring `type_id`.
@@ -6386,9 +8128,10 @@ impl Workspace {
     /// [`Subtyping::StructuralIdentical`]: as many parameters and results, each pair the
     /// same type. A pair whose types both resolve to workspace declarations matches when they
     /// share one and the wrappers (`*`, `[]`, `...`) agree. A parameter whose normalized name
-    /// is one of the interface's `generics` matches anything; any other pair (builtin, external, generic or
-    /// compound) falls back to comparing normalized names, as [`interface_satisfied`] does,
-    /// and such a result pair is not compared.
+    /// is one of the interface's `generics` matches anything. A pair mentioning the method's own
+    /// type parameters falls back to comparing normalized names (parameters only). Any other
+    /// pair (builtin, external or compound), parameter or result, must have the same
+    /// [`go_type_identity_text`]: Go's identical-types rule never equates `*int` with `int`.
     fn signature_identical(
         &self,
         (req_file, req): (FileId, &MethodSig),
@@ -6418,19 +8161,24 @@ impl Workspace {
             if mentions_generic(normalize_type_name(want), generics) {
                 return true;
             }
-            let shapes = (!mentions_generic(have, &own_generics))
-                .then(|| {
-                    Some((
-                        self.declared_type_shape(req_file, want)?,
-                        self.declared_type_shape(callable.file_id, have)?,
-                    ))
-                })
-                .flatten();
+            if mentions_generic(have, &own_generics) {
+                return !by_name || normalize_type_name(want) == normalize_type_name(have);
+            }
+            let shapes = self.declared_type_shape(req_file, want).and_then(|wanted| {
+                Some((wanted, self.declared_type_shape(callable.file_id, have)?))
+            });
+            // Identical types: every constructor (`*`, `[]`, `...`, `map[..]`, `chan`) must
+            // agree, for results as for parameters, once aliases (`type ID = string`) are
+            // expanded: an alias is its target ([`Self::go_identity_text_in`]).
+            let identical_text = || {
+                self.go_identity_text_in(req_file, want)
+                    == self.go_identity_text_in(callable.file_id, have)
+            };
             match shapes {
                 Some(((want_wrap, want_ids), (have_wrap, have_ids))) => {
-                    want_wrap == have_wrap && !want_ids.is_disjoint(&have_ids)
+                    (want_wrap == have_wrap && !want_ids.is_disjoint(&have_ids)) || identical_text()
                 }
-                None => !by_name || normalize_type_name(want) == normalize_type_name(have),
+                None => identical_text(),
             }
         };
         let params = callable
@@ -6472,7 +8220,7 @@ impl Workspace {
             return None;
         };
         let identities = self
-            .expand_aliases(&ids)
+            .expand_transparent_aliases(&ids)
             .into_iter()
             .filter_map(|id| {
                 let decl = self.types.get(id.idx())?;
@@ -6481,6 +8229,125 @@ impl Workspace {
             })
             .collect();
         Some((wrapper, identities))
+    }
+
+    /// `ids` followed by the declarations their transparent aliases
+    /// ([`hir::TRANSPARENT_ALIAS_FIELD`]: Go `type A = B`) denote, transitively (up to 4 hops).
+    /// A defined type (`type A B`) is a type of its own and is not followed.
+    fn expand_transparent_aliases(&self, ids: &[TypeId]) -> Vec<TypeId> {
+        let mut out: Vec<TypeId> = ids.to_vec();
+        let mut frontier: Vec<TypeId> = ids.to_vec();
+        for _ in 0..4_u8 {
+            let mut next = Vec::new();
+            for id in &frontier {
+                let Some((decl_file, target)) = self.transparent_alias_target(*id) else {
+                    continue;
+                };
+                if let TypeLookup::Found(found) = self.lookup_type(decl_file, target) {
+                    for target_id in found {
+                        if !out.contains(&target_id) {
+                            out.push(target_id);
+                            next.push(target_id);
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        out
+    }
+
+    /// The declaring file and target type text of `id` when it is a transparent alias
+    /// ([`hir::TRANSPARENT_ALIAS_FIELD`]).
+    fn transparent_alias_target(&self, id: TypeId) -> Option<(FileId, &str)> {
+        let decl = self.types.get(id.idx())?;
+        let target = decl.alias_target.as_deref()?;
+        decl.fields
+            .iter()
+            .any(|field| field.name.as_deref() == Some(hir::TRANSPARENT_ALIAS_FIELD))
+            .then_some((decl.file_id, target))
+    }
+
+    /// The Go type `raw`, written in `file_id`, as text for type identity
+    /// ([`go_type_identity_text`]) after expanding the workspace's transparent aliases
+    /// (`type ID = string`: `ID` -> `string`, the target read in the alias's own file, up to 4
+    /// levels) and spelling every other workspace type it names by its package and name (so
+    /// `a.Key` and `b.Key` differ, and a qualified and an unqualified spelling of one type
+    /// agree). A defined type (`type ID string`) stays its own type. Names outside the
+    /// workspace are kept as written (their qualifier dropped, as [`go_type_identity_text`]
+    /// does).
+    #[must_use]
+    pub fn go_identity_text_in(&self, file_id: FileId, raw: &str) -> String {
+        go_type_identity_text(&self.go_alias_expanded(file_id, raw, 0))
+    }
+
+    /// [`Self::go_identity_text_in`] before canonicalization: `raw` with each workspace type
+    /// name replaced by its alias target or its package-qualified identity token.
+    fn go_alias_expanded(&self, file_id: FileId, raw: &str, depth: u8) -> String {
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(ch) = rest.chars().next() {
+            if !(ch.is_alphabetic() || ch == '_') {
+                out.push(ch);
+                rest = rest.get(ch.len_utf8()..).unwrap_or_default();
+                continue;
+            }
+            // A name, possibly package-qualified (`pkg.Name`).
+            let mut len = rest.find(|next: char| !is_word(next)).unwrap_or(rest.len());
+            if rest.get(len..).is_some_and(|tail| {
+                tail.strip_prefix('.')
+                    .is_some_and(|name| name.starts_with(|next: char| next.is_alphabetic()))
+            }) {
+                let tail = rest.get(len.saturating_add(1)..).unwrap_or_default();
+                len = len
+                    .saturating_add(1)
+                    .saturating_add(tail.find(|next: char| !is_word(next)).unwrap_or(tail.len()));
+            }
+            let (name, after) = rest.split_at(len);
+            rest = after;
+            if matches!(name, "map" | "chan" | "func" | "interface" | "struct") {
+                out.push_str(name);
+                continue;
+            }
+            let TypeLookup::Found(mut ids) = self.lookup_type(file_id, name) else {
+                out.push_str(name);
+                continue;
+            };
+            ids.sort_unstable();
+            let aliases: Option<Vec<(FileId, &str)>> = ids
+                .iter()
+                .map(|id| self.transparent_alias_target(*id))
+                .collect();
+            match aliases.as_deref() {
+                Some([(decl_file, target), ..]) if depth < 4 => {
+                    out.push_str(&self.go_alias_expanded(
+                        *decl_file,
+                        target,
+                        depth.saturating_add(1),
+                    ));
+                }
+                _ => {
+                    let identity = ids.first().and_then(|id| {
+                        let decl = self.types.get(id.idx())?;
+                        let module = &self.files.get(decl.file_id.idx())?.module;
+                        Some(format!("{module}::{}", decl.name))
+                    });
+                    match identity {
+                        Some(token) => out.extend(
+                            token
+                                .chars()
+                                .map(|tok_ch| if is_word(tok_ch) { tok_ch } else { '_' }),
+                        ),
+                        None => out.push_str(name),
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Returns `method name -> (owner, method)` for a concrete type, including methods promoted
@@ -6631,26 +8498,86 @@ impl Workspace {
         }
     }
 
-    /// Resolves a workspace import path (e.g. `"example.com/app/internal/util"`) to its
-    /// relative workspace directory (e.g. `"internal/util"`), ONLY if that directory
-    /// actually contains indexed files in the workspace.
+    /// Resolves the raw import path `import_path` written in a file of language `language`
+    /// to the workspace directory it names, ONLY if that directory actually contains indexed
+    /// files of `language`'s family ([`Self::dir_holds_family`]).
+    ///
+    /// This is the last resort after the adapter's own candidates
+    /// ([`IndexedFile::import_candidates`], which already carry `go.mod` / `go.work` /
+    /// `replace` mappings), so it follows each language's loader:
+    /// - Go: with a `go.mod` in the workspace an import path is workspace code only when a
+    ///   module path is its prefix (`example.com/app/internal/util` -> `internal/util`); a
+    ///   path such as `"errors"` or `"net/http"` is then the standard library even when an
+    ///   `errors/` directory exists (that directory is `example.com/app/errors`). Without any
+    ///   `go.mod` (GOPATH layout) the import path is the directory path, except that the
+    ///   standard library wins (GOROOT is searched before GOPATH): an import whose first
+    ///   segment is a standard-library top-level package ([`GO_STD_TOP_LEVEL`]) is never a
+    ///   workspace directory.
+    /// - Rust: a path's first segment is a crate, never a directory; crates are found through
+    ///   Cargo metadata ([`Self::workspace_package_target`]), so there is no raw fallback.
+    /// - Zig: `@import("name")` names a file or a build-system module, never a directory.
+    /// - Every other language (Python, Java, Starlark, TS, C/C++, Swift): the raw path may name
+    ///   a directory of the same language.
     #[must_use]
-    pub fn resolve_workspace_import_dir(&self, import_path: &str) -> Option<String> {
-        for module in &self.meta.go_modules {
-            if import_path == module && self.indexed_dirs.contains("") {
-                return Some(String::new());
+    pub fn resolve_workspace_import_dir(
+        &self,
+        language: &'static str,
+        import_path: &str,
+    ) -> Option<String> {
+        let family = language_family(language);
+        if family == "go" {
+            for module in &self.meta.go_modules {
+                if import_path == module
+                    && self.indexed_dirs.contains("")
+                    && self.dir_holds_family("", family)
+                {
+                    return Some(String::new());
+                }
+                if let Some(rest) = import_path.strip_prefix(module.as_str())
+                    && let Some(sub) = rest.strip_prefix('/')
+                    && self.indexed_dirs.contains(sub)
+                    && self.dir_holds_family(sub, family)
+                {
+                    return Some(sub.to_owned());
+                }
             }
-            if let Some(rest) = import_path.strip_prefix(module.as_str())
-                && let Some(sub) = rest.strip_prefix('/')
-                && self.indexed_dirs.contains(sub)
-            {
-                return Some(sub.to_owned());
+            if !self.meta.go_modules.is_empty() {
+                return None;
+            }
+            let first = import_path.split('/').next().unwrap_or(import_path);
+            if GO_STD_TOP_LEVEL.contains(&first) {
+                return None;
             }
         }
-        if self.indexed_dirs.contains(import_path) {
-            return Some(import_path.to_owned());
+        if matches!(family, "rust" | "zig") {
+            return None;
         }
-        None
+        (self.indexed_dirs.contains(import_path) && self.dir_holds_family(import_path, family))
+            .then(|| import_path.to_owned())
+    }
+
+    /// The directory, relative to its module's root, of a package that the import path
+    /// `import_path` written in a file of `language` names inside one of the workspace's own
+    /// Go modules (`example.com/app/internal/testdata` -> `internal/testdata` with the module
+    /// `example.com/app`), whether or not that directory holds indexed files; `None` for any
+    /// other path or language. Such a package is workspace code, never an external dependency.
+    #[must_use]
+    pub fn workspace_module_package<'path>(
+        &self,
+        language: &'static str,
+        import_path: &'path str,
+    ) -> Option<&'path str> {
+        if language_family(language) != "go" {
+            return None;
+        }
+        self.meta.go_modules.iter().find_map(|module| {
+            let rest = import_path.strip_prefix(module.as_str())?;
+            if rest.is_empty() {
+                Some(rest)
+            } else {
+                rest.strip_prefix('/')
+            }
+        })
     }
 
     /// Borrowed lookup into [`Self::import_target_memo`], lazily resolving all imports of
@@ -6713,43 +8640,301 @@ impl Workspace {
             .unwrap_or_else(|| self.compute_import_target(file_id, import_idx))
     }
 
+    /// For a Starlark package-relative label (`load(":f.bzl")`, whose candidates walk from
+    /// the importer's directory up to the root, ending with the bare `f.bzl`), the one
+    /// candidate in the importer's Bazel package: the nearest directory, its own or an
+    /// ancestor, holding a `BUILD` or `BUILD.bazel` file. `None` (every candidate stays) for
+    /// other imports or when no such directory exists.
+    fn bazel_package_candidate<'cand>(
+        &self,
+        file: &IndexedFile,
+        candidates: &'cand [String],
+    ) -> Option<&'cand [String]> {
+        if file.language_id != "starlark" || candidates.len() < 2 {
+            return None;
+        }
+        let target = candidates.last()?;
+        let mut dir = file.dir_path.as_str();
+        loop {
+            let join = |name: &str| {
+                if dir.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{dir}/{name}")
+                }
+            };
+            if ["BUILD", "BUILD.bazel"]
+                .iter()
+                .any(|marker| self.files_by_path.contains_key(&join(marker)))
+            {
+                let expected = join(target);
+                let at = candidates.iter().position(|cand| *cand == expected)?;
+                return candidates.get(at..=at);
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = dir.rsplit_once('/').map_or("", |(parent, _child)| parent);
+        }
+    }
+
+    /// The directory of the Bazel repository the directory `dir` belongs to: `dir` itself or
+    /// its nearest ancestor holding a repository boundary file (`MODULE.bazel`, `WORKSPACE`,
+    /// `WORKSPACE.bazel`, `WORKSPACE.bzlmod`, `REPO.bazel`), else the scan root (`""`). A
+    /// ruleset's `examples/demo/` with its own `MODULE.bazel` is a repository of its own.
+    fn bazel_repo_root<'dir>(&self, dir: &'dir str) -> &'dir str {
+        let mut current = dir;
+        loop {
+            let holds_marker = [
+                "MODULE.bazel",
+                "WORKSPACE",
+                "WORKSPACE.bazel",
+                "WORKSPACE.bzlmod",
+                "REPO.bazel",
+            ]
+            .iter()
+            .any(|marker| self.files_by_path.contains_key(&join_rel(current, marker)));
+            if holds_marker || current.is_empty() {
+                return current;
+            }
+            current = current
+                .rsplit_once('/')
+                .map_or("", |(parent, _child)| parent);
+        }
+    }
+
+    /// Where the Bazel label `spec`, written in the Starlark file `file`, points:
+    /// - `Some(Some(path))`: the workspace path it names. A label of the file's own
+    ///   repository (`//pkg:f`) is relative to the root of the repository `file` is in
+    ///   ([`Self::bazel_repo_root`]), not to the scan root; a main-repository label
+    ///   (`@//pkg:f`, `@@//pkg:f`) to that root or an enclosing one; `@name//pkg:f` is one too when
+    ///   `name` is a name that repository has for itself, or for another workspace directory
+    ///   ([`GeneratedExtras::repo_dirs`]). The file may not exist: the label is then a
+    ///   missing workspace file, never an external dependency.
+    /// - `Some(None)`: a label of a repository whose files the workspace does not hold: any
+    ///   `//` or package-relative label of a build file written for another repository
+    ///   ([`is_bazel_overlay_name`]).
+    /// - `None`: not decided here (another language, a package-relative label, a label of a
+    ///   repository unknown to the workspace).
+    #[expect(
+        clippy::option_option,
+        reason = "three outcomes, documented above: a path, a foreign repository, undecided"
+    )]
+    fn bazel_label_path(&self, file: &IndexedFile, spec: &str) -> Option<Option<String>> {
+        if file.language_id != "starlark" {
+            return None;
+        }
+        let label = spec.trim();
+        let name = file.rel_path.rsplit('/').next().unwrap_or("");
+        let overlay = is_bazel_overlay_name(name);
+        let root = self.bazel_repo_root(&file.dir_path);
+        let (repo_dir, rest) = if let Some(rest) = label
+            .strip_prefix("@@//")
+            .or_else(|| label.strip_prefix("@//"))
+            .or_else(|| label.strip_prefix("//"))
+        {
+            if overlay {
+                return Some(None);
+            }
+            (root.to_owned(), rest)
+        } else if let Some(named) = label.strip_prefix('@') {
+            let (repo, rest) = named.trim_start_matches('@').split_once("//")?;
+            let key = (root.to_owned(), repo.to_owned());
+            let dir = self
+                .generated_extras
+                .repo_dirs
+                .get(&key)
+                .cloned()
+                .or_else(|| {
+                    (root.is_empty() && self.meta.bazel_module_name.as_deref() == Some(repo))
+                        .then(String::new)
+                })?;
+            (dir, rest)
+        } else {
+            return (overlay && !label.is_empty()).then_some(None);
+        };
+        let path = match rest.split_once(':') {
+            Some(("", target)) => target.to_owned(),
+            Some((pkg, target)) => format!("{}/{target}", pkg.trim_end_matches('/')),
+            None => rest.to_owned(),
+        };
+        // `@//` and `@@//` name the main repository, the one the build is run from: for a
+        // file of a nested repository that is its own repository, or an outer one that uses
+        // it as a dependency (rules_pkg's `tests/mappings/external_repo`, whose packages
+        // load `@//pkg:install.bzl` of the ruleset around them). The nearest enclosing
+        // repository that holds the file is the one meant.
+        if label.starts_with('@') && label.trim_start_matches('@').starts_with("//") {
+            let mut outer = repo_dir.as_str();
+            while !outer.is_empty() {
+                if self.files_by_path.contains_key(&join_rel(outer, &path)) {
+                    break;
+                }
+                let parent = outer.rsplit_once('/').map_or("", |(parent, _child)| parent);
+                outer = self.bazel_repo_root(parent);
+            }
+            if self.files_by_path.contains_key(&join_rel(outer, &path)) {
+                return Some(Some(join_rel(outer, &path)));
+            }
+        }
+        Some(Some(join_rel(&repo_dir, &path)))
+    }
+
+    /// Whether the import path `spec` written in `file_id` is a Bazel label naming a file of
+    /// the workspace ([`Self::bazel_label_path`]), found or not: what such a label names is
+    /// workspace code, so a name it does not supply is unresolved, never a dependency.
+    #[must_use]
+    pub fn names_workspace_label(&self, file_id: FileId, spec: &str) -> bool {
+        self.files
+            .get(file_id.idx())
+            .and_then(|file| self.bazel_label_path(file, spec))
+            .flatten()
+            .is_some()
+    }
+
+    /// The workspace file a bare module specifier `spec` written in the TS/JS file `file`
+    /// names through a workspace manifest
+    /// ([`uhdiff_hir::parse::js_modules::JsModules::resolve`]: `tsconfig` `paths` and
+    /// `baseUrl`, a workspace package, a `#` subpath import): the first mapped candidate the
+    /// workspace indexes as a file of the family. `None` for another language or when no
+    /// mapped file exists.
+    fn js_mapped_file(&self, file: &IndexedFile, spec: &str) -> Option<FileId> {
+        let family = language_family(file.language_id);
+        if family != "ts" || self.meta.js_modules.is_empty() {
+            return None;
+        }
+        let JsResolution::Mapped {
+            candidates,
+            mapping: _,
+        } = self.meta.js_modules.resolve(&file.rel_path, spec)
+        else {
+            return None;
+        };
+        candidates.iter().find_map(|path| {
+            let &target = self.files_by_path.get(path.as_str())?;
+            self.target_holds_family(&ImportTarget::File(target), family)
+                .then_some(target)
+        })
+    }
+
+    /// TS/JS `import x from 'spec'` is recorded as binding the module's `default` export.
+    /// For a bare specifier that names no workspace file through a workspace manifest (a
+    /// package of `node_modules`, `import path from "path"`), the default export is the
+    /// module object under `CommonJS` interop: the import binds like `import * as x`, so the
+    /// `default` symbol is dropped. A mapped specifier keeps it, as a relative one does.
+    fn bind_js_default_imports(&mut self) {
+        let mut dropped: Vec<(usize, usize)> = Vec::new();
+        for (file_idx, file) in self.files.iter().enumerate() {
+            if language_family(file.language_id) != "ts" {
+                continue;
+            }
+            for (import_idx, import) in file.imports.iter().enumerate() {
+                if import.symbol.as_deref() == Some("default")
+                    && import.alias.is_some()
+                    && !import.is_glob
+                    && !import.path.starts_with('.')
+                    && !import.path.starts_with('/')
+                    && self.js_mapped_file(file, &import.path).is_none()
+                {
+                    dropped.push((file_idx, import_idx));
+                }
+            }
+        }
+        for (file_idx, import_idx) in dropped {
+            if let Some(import) = self
+                .files
+                .get_mut(file_idx)
+                .and_then(|file| file.imports.get_mut(import_idx))
+            {
+                import.symbol = None;
+            }
+        }
+    }
+
+    /// The workspace manifest mapping (`tsconfig.json "paths" "@app/*"`, `workspace package
+    /// "@x/core" (packages/core/package.json)`) that claims the bare TS/JS specifier `spec`
+    /// written in `file_id` for the workspace although it names no file the workspace holds:
+    /// what such an import names is missing workspace code, never a dependency. `None` when
+    /// the specifier resolves, or no mapping claims it.
+    #[must_use]
+    pub fn unmapped_workspace_import(&self, file_id: FileId, spec: &str) -> Option<String> {
+        let file = self.files.get(file_id.idx())?;
+        if self.js_mapped_file(file, spec).is_some() {
+            return None;
+        }
+        if language_family(file.language_id) != "ts" {
+            return None;
+        }
+        if let JsResolution::Mapped {
+            candidates: _,
+            mapping: Some(mapping),
+        } = self.meta.js_modules.resolve(&file.rel_path, spec)
+        {
+            Some(mapping)
+        } else {
+            None
+        }
+    }
+
     /// [`Self::import_target`] without the memo.
     fn compute_import_target(&self, file_id: FileId, import_idx: usize) -> ImportTarget {
         let Some(file) = self.files.get(file_id.idx()) else {
             return ImportTarget::External;
         };
-        let candidates = file
+        let family = language_family(file.language_id);
+        if let Some(decided) = file
+            .imports
+            .get(import_idx)
+            .and_then(|import| self.bazel_label_path(file, &import.path))
+        {
+            return decided
+                .and_then(|path| self.workspace_path_target_for(&path, family))
+                .unwrap_or(ImportTarget::External);
+        }
+        let all_candidates = file
             .import_candidates
             .get(import_idx)
             .map_or(&[][..], Vec::as_slice);
+        let candidates = self
+            .bazel_package_candidate(file, all_candidates)
+            .unwrap_or(all_candidates);
         for path in candidates {
-            if let Some(target) = self.workspace_path_target(path) {
+            if let Some(target) = self.workspace_path_target_for(path, family) {
                 return target;
             }
         }
         if let Some(Some(resolved)) = file.import_resolutions.get(import_idx)
-            && !candidates.contains(resolved)
-            && let Some(target) = self.workspace_path_target(resolved)
+            && !all_candidates.contains(resolved)
+            && let Some(target) = self.workspace_path_target_for(resolved, family)
         {
             return target;
         }
         let Some(import) = file.imports.get(import_idx) else {
             return ImportTarget::External;
         };
-        if let Some(dir) = self.resolve_workspace_import_dir(&import.path) {
+        if let Some(target) = self.js_mapped_file(file, &import.path) {
+            return ImportTarget::File(target);
+        }
+        if let Some(dir) = self.resolve_workspace_import_dir(file.language_id, &import.path) {
             return ImportTarget::Dir(dir);
         }
-        if let Some(&target) = self.files_by_path.get(import.path.as_str()) {
+        if let Some(&target) = self.files_by_path.get(import.path.as_str())
+            && self.target_holds_family(&ImportTarget::File(target), family)
+        {
             return ImportTarget::File(target);
         }
         let spec = canonical_self_label(&import.path, &self.meta);
         if let Some(label) = spec.strip_prefix("//") {
             let path = label.replacen(':', "/", 1);
-            if let Some(target) = self.workspace_path_target(path.trim_start_matches('/')) {
+            if let Some(target) =
+                self.workspace_path_target_for(path.trim_start_matches('/'), family)
+            {
                 return target;
             }
         }
-        if let Some(target) = self.workspace_package_target(file_id, &import.path) {
+        if let Some(target) = self
+            .workspace_package_target(file_id, &import.path)
+            .filter(|target| self.target_holds_family(target, family))
+        {
             return target;
         }
         if let Some(target) = self.module_path_target(file_id, &import.path) {
@@ -7218,6 +9403,58 @@ impl Workspace {
             .then(|| ImportTarget::Dir(cleaned.to_owned()))
     }
 
+    /// [`Self::workspace_path_target`] restricted to targets a file of language `family`
+    /// ([`language_family`]) can import ([`Self::target_holds_family`]).
+    fn workspace_path_target_for(&self, path: &str, family: &str) -> Option<ImportTarget> {
+        self.workspace_path_target(path)
+            .filter(|target| self.target_holds_family(target, family))
+    }
+
+    /// Whether an import written in a file of language `family` ([`language_family`]) may
+    /// bind `target`.
+    ///
+    /// An import statement is resolved by its own language's loader, so it only ever
+    /// reaches code of that language: Python `import yaml` loads a Python module or
+    /// package (never a `yaml/` directory of TypeScript), a Go import path names a
+    /// directory only when that directory holds Go files, a Rust `use` names Rust modules,
+    /// Java imports Java types, and so on. A [`ImportTarget::File`] must be of `family`; a
+    /// [`ImportTarget::Dir`] must hold at least one file (or, for a package laid out away
+    /// from its directory, one type) of `family`. Cross-language bridges (proto `generated`
+    /// code, the C ABI) never go through import targets.
+    #[must_use]
+    pub fn target_holds_family(&self, target: &ImportTarget, family: &str) -> bool {
+        match target {
+            ImportTarget::External => true,
+            ImportTarget::File(file_id) => self
+                .files
+                .get(file_id.idx())
+                .is_some_and(|file| language_family(file.language_id) == family),
+            ImportTarget::Dir(dir) => self.dir_holds_family(dir, family),
+        }
+    }
+
+    /// Whether directory (or package scope) `dir` declares code of language `family`
+    /// ([`language_family`]): a file of that family directly in `dir`, or a type of that
+    /// family whose package key is `dir` (a Java/Kotlin package laid out elsewhere).
+    #[must_use]
+    pub fn dir_holds_family(&self, dir: &str, family: &str) -> bool {
+        dep::record_str(TableTag::FilesByDir, dir);
+        let in_files = self.files_by_dir.get(dir).is_some_and(|ids| {
+            ids.iter().any(|id| {
+                self.files
+                    .get(id.idx())
+                    .is_some_and(|file| language_family(file.language_id) == family)
+            })
+        });
+        if in_files {
+            return true;
+        }
+        dep::record_str(TableTag::TypesByDir, dir);
+        self.types_by_dir
+            .get(dir)
+            .is_some_and(|ids| ids.iter().any(|id| self.type_language(*id) == Some(family)))
+    }
+
     /// Callables declared in a package scope: an indexed file path (a file-binding import such
     /// as Zig `@import("queue.zig")` or a Rust module file) or a directory.
     #[must_use]
@@ -7543,12 +9780,32 @@ impl Workspace {
             }
             other @ (TypeLookup::External { import_path: _ } | TypeLookup::NotFound) => {
                 let generated = self.lookup_generated(file_id, key);
-                if generated.is_empty() {
-                    other
-                } else {
-                    TypeLookup::Found(generated)
+                if !generated.is_empty() {
+                    return TypeLookup::Found(generated);
                 }
+                self.proto_enclosing_package_type(file_id, key)
+                    .map_or(other, TypeLookup::Found)
             }
+        }
+    }
+
+    /// Protobuf scoping for a relative reference `key` (`User`, `sub.Thing`) the file's own
+    /// declarations do not resolve: the file's package and each enclosing package, innermost
+    /// first (`a.sub.User`, then `a.User` from `package a.sub;`), as protoc searches them.
+    fn proto_enclosing_package_type(&self, file_id: FileId, key: &str) -> Option<Vec<TypeId>> {
+        let file = self.files.get(file_id.idx())?;
+        if file.language_id != "proto" || key.starts_with('.') {
+            return None;
+        }
+        let mut scope = file.package.as_deref()?;
+        loop {
+            if let TypeLookup::Found(ids) =
+                self.lookup_type_any_os_normalized(file_id, &format!("{scope}.{key}"))
+                && !ids.is_empty()
+            {
+                return Some(ids);
+            }
+            scope = scope.rsplit_once('.')?.0;
         }
     }
 
@@ -7579,30 +9836,14 @@ impl Workspace {
             if path_str.is_empty() {
                 return TypeLookup::NotFound;
             }
-            let found = self.lookup_unqualified(file_id, path_str);
-            if found == TypeLookup::NotFound && path_str.contains('~') {
-                let tilde_segs: Vec<&str> =
-                    path_str.split('~').filter(|seg| !seg.is_empty()).collect();
-                if let Some(aliased) = self.alias_nested_type_sep(file_id, &tilde_segs, '~') {
-                    return TypeLookup::Found(aliased);
-                }
-            }
-            return found;
+            return self.lookup_single_segment(file_id, path_str);
         }
         let segments: Vec<&str> = path_str.split('.').filter(|seg| !seg.is_empty()).collect();
         let Some((&first, rest)) = segments.split_first() else {
             return TypeLookup::NotFound;
         };
         if rest.is_empty() {
-            let found = self.lookup_unqualified(file_id, first);
-            if found == TypeLookup::NotFound && first.contains('~') {
-                let tilde_segs: Vec<&str> =
-                    first.split('~').filter(|seg| !seg.is_empty()).collect();
-                if let Some(aliased) = self.alias_nested_type_sep(file_id, &tilde_segs, '~') {
-                    return TypeLookup::Found(aliased);
-                }
-            }
-            return found;
+            return self.lookup_single_segment(file_id, first);
         }
         if let Some(import_idx) = self.find_import(file_id, first) {
             let member: Cow<'_, str> = match rest {
@@ -7627,10 +9868,25 @@ impl Workspace {
                 ),
             };
         }
-        // Dotted nested names and namespace paths: try the longest suffix that names a type.
-        // When a qualifier is dropped, the match must live in a file whose package, directory
-        // or file name carries that qualifier (so `std.ArrayList` never binds to a workspace
-        // `ArrayList`, while `sample::details::X` and `crate::foo::Bar` still resolve).
+        if let Some(found) = self.lookup_qualified_suffix_types(file_id, path_str, &segments) {
+            return found;
+        }
+        if let Some(found) = self.alias_nested_type(file_id, &segments) {
+            return TypeLookup::Found(found);
+        }
+        found_or_none(self.package_qualified_types(file_id, &segments))
+    }
+
+    /// Dotted nested names and namespace paths: tries the longest suffix that names a type.
+    /// When a qualifier is dropped, the match must live in a file whose package, directory or
+    /// file name carries that qualifier (so `std.ArrayList` never binds to a workspace
+    /// `ArrayList`, while `sample::details::X` and `crate::foo::Bar` still resolve).
+    fn lookup_qualified_suffix_types(
+        &self,
+        file_id: FileId,
+        path_str: &str,
+        segments: &[&str],
+    ) -> Option<TypeLookup> {
         let no_empty_segs = !path_str.contains("..");
         for start in 0..segments.len() {
             let tail = segments.get(start..).unwrap_or(&[]);
@@ -7639,11 +9895,16 @@ impl Workspace {
                 _ if start == 0 && no_empty_segs => Cow::Borrowed(path_str),
                 _ => Cow::Owned(tail.join(".")),
             };
-            if let TypeLookup::Found(ids) = self.lookup_unqualified(file_id, &name) {
-                let qualifier = start
-                    .checked_sub(1)
-                    .and_then(|idx| segments.get(idx))
-                    .copied();
+            let qualifier = start
+                .checked_sub(1)
+                .and_then(|idx| segments.get(idx))
+                .copied();
+            // A written qualifier (`crate::foo::Bar`, `sample::details::X`) names the
+            // declaring module explicitly, so the suffix may come from anywhere in the
+            // workspace as long as its file carries that qualifier; only a bare name is held
+            // to the language's unqualified scope.
+            let scope = qualifier.map(|_| UnqualifiedScope::Workspace);
+            if let TypeLookup::Found(ids) = self.lookup_unqualified_in(file_id, &name, scope) {
                 let kept: Vec<TypeId> = ids
                     .into_iter()
                     .filter(|id| {
@@ -7651,14 +9912,42 @@ impl Workspace {
                     })
                     .collect();
                 if !kept.is_empty() {
-                    return TypeLookup::Found(kept);
+                    return Some(TypeLookup::Found(kept));
+                }
+            }
+            if let Some(qual) = qualifier
+                && !matches!(qual, "crate" | "self" | "super" | "Self" | "this")
+            {
+                let prefix = segments.get(..start).unwrap_or(&[]);
+                let kept: Vec<TypeId> = self
+                    .same_language_types_named(file_id, &name)
+                    .into_iter()
+                    .filter(|id| {
+                        prefix
+                            .iter()
+                            .all(|seg| self.type_carries_qualifier(*id, seg))
+                    })
+                    .collect();
+                if !kept.is_empty() {
+                    return Some(TypeLookup::Found(kept));
                 }
             }
         }
-        if let Some(found) = self.alias_nested_type(file_id, &segments) {
-            return TypeLookup::Found(found);
+        None
+    }
+
+    /// Looks up a type name with no `.` qualifier in the scope of `file_id`; a name the
+    /// unqualified lookup misses that carries `~`-separated nesting (`Outer~Inner`) is retried as
+    /// a nested type reached through an alias.
+    fn lookup_single_segment(&self, file_id: FileId, name: &str) -> TypeLookup {
+        let found = self.lookup_unqualified(file_id, name);
+        if found == TypeLookup::NotFound && name.contains('~') {
+            let tilde_segs: Vec<&str> = name.split('~').filter(|seg| !seg.is_empty()).collect();
+            if let Some(aliased) = self.alias_nested_type_sep(file_id, &tilde_segs, '~') {
+                return TypeLookup::Found(aliased);
+            }
         }
-        found_or_none(self.package_qualified_types(file_id, &segments))
+        found
     }
 
     /// Resolves a member type `member` qualified by an import `import_idx` targeting `target`.
@@ -7944,15 +10233,52 @@ impl Workspace {
         })
     }
 
-    /// Unqualified lookup: same file, then binding import, then same directory, then a
-    /// workspace-unique same-language declaration.
+    /// Unqualified lookup: same file, then binding import, then the scopes the language makes
+    /// visible without an import ([`unqualified_scope`]):
+    /// - [`UnqualifiedScope::Module`] (Python, Starlark, Rust, TS/JS, Zig): glob/star
+    ///   imports only (plus, for TS/JS, declarations of non-module script files, which are
+    ///   global); never another file of the directory or a workspace-unique type.
+    /// - [`UnqualifiedScope::Package`]: Go, the same directory (its package) and dot imports;
+    ///   Java, the same directory, then the unique type of that name declared under the same
+    ///   `package` elsewhere (another source root), then on-demand imports.
+    /// - [`UnqualifiedScope::Workspace`] (C/C++, Swift, others): included files (C/C++), the
+    ///   same directory, then a workspace-unique same-language declaration, then globs.
+    ///
+    /// In the same-file tier Rust matches names exactly: an inline `mod inner { struct S }`
+    /// is `inner.S`, never reachable as bare `S` from the enclosing module (Rust has no
+    /// nested types, so a dotted suffix match would bind the wrong module's type).
     fn lookup_unqualified(&self, file_id: FileId, name: &str) -> TypeLookup {
+        self.lookup_unqualified_in(file_id, name, None)
+    }
+
+    /// [`Self::lookup_unqualified`] with the language's [`UnqualifiedScope`] replaced by
+    /// `scope` when given (a suffix of an explicitly qualified path).
+    fn lookup_unqualified_in(
+        &self,
+        file_id: FileId,
+        name: &str,
+        scope_override: Option<UnqualifiedScope>,
+    ) -> TypeLookup {
         let Some(file) = self.files.get(file_id.idx()) else {
             return TypeLookup::NotFound;
         };
+        // A package-qualified key (Java `q/Cache$Builder`) is not a bare name: its package is
+        // written out, so it is looked up workspace-wide like any qualified path.
+        let mut scope = scope_override.unwrap_or_else(|| {
+            if name.contains('/') {
+                UnqualifiedScope::Workspace
+            } else {
+                unqualified_scope(file.language_id)
+            }
+        });
         let short_sym = self.interner.get(short_type_name(name));
         if let Some(sym) = short_sym {
-            let same_file = self.types_in(file_id, self.file_types_short_sym(file_id, sym), name);
+            let candidates = self.file_types_short_sym(file_id, sym);
+            let same_file = if file.language_id == "rust" {
+                self.types_in_exact(file_id, candidates, name)
+            } else {
+                self.types_in(file_id, candidates, name)
+            };
             if !same_file.is_empty() {
                 return TypeLookup::Found(same_file);
             }
@@ -7965,12 +10291,26 @@ impl Workspace {
         let mut external_import: Option<String> = None;
         let mut package_spec: Option<&str> = None;
         if let Some(import_idx) = self.find_import(file_id, name) {
+            // A name that reached the file through an on-demand import denotes the type of
+            // the file's own package when there is one (JLS 6.4.1).
+            if let Some(shadowing) = self.package_type_shadowing(file_id, import_idx, name) {
+                return TypeLookup::Found(shadowing);
+            }
             let symbol = file
                 .imports
                 .get(import_idx)
                 .and_then(|import| import.symbol.as_deref())
                 .unwrap_or(name);
             let resolved_target = self.import_target_cow(file_id, import_idx);
+            // An import binding the name to a workspace module that does not declare it
+            // (a barrel `export * from`, a re-exporting `__init__.py` the index cannot
+            // follow) still says the name is workspace code: a module-scoped language may
+            // then take the workspace's unique declaration of it.
+            if scope == UnqualifiedScope::Module
+                && !matches!(resolved_target.as_ref(), ImportTarget::External)
+            {
+                scope = UnqualifiedScope::Workspace;
+            }
             match resolved_target.as_ref() {
                 ImportTarget::Dir(dir) => {
                     let found = self.types_in(file_id, self.dir_types_short(dir, symbol), symbol);
@@ -7979,25 +10319,10 @@ impl Workspace {
                     }
                 }
                 &ImportTarget::File(target) => {
-                    let mut found =
-                        self.types_in_exact(file_id, self.file_types_short(target, symbol), symbol);
-                    if found.is_empty() {
-                        // `from pkg import A` where `pkg/__init__.py` or an inline `mod` re-exports `A`.
-                        found =
-                            self.reexported_types_for_import(file_id, import_idx, target, symbol);
-                    }
-                    if found.is_empty() && file.language_id != "zig" {
-                        found =
-                            self.types_in(file_id, self.file_types_short(target, symbol), symbol);
-                    }
-                    if !found.is_empty() {
-                        return TypeLookup::Found(found);
-                    }
-                    // `use crate::body::Body` where `body` has `pub use http_body::Body`: the
-                    // module's explicit external import binds the name, so a same-named
-                    // workspace type is shadowed.
-                    if let Some(import_path) = self.external_symbol_import(target, symbol) {
-                        return TypeLookup::External { import_path };
+                    if let Some(found) = self
+                        .lookup_symbol_imported_from_file(file_id, file, import_idx, target, symbol)
+                    {
+                        return found;
                     }
                 }
                 ImportTarget::External => {
@@ -8017,25 +10342,21 @@ impl Workspace {
                 }
             }
         }
-        if let Some(sym) = short_sym {
-            if matches!(file.language_id, "c" | "cpp") {
-                let included = self.included_file_types(file_id, name, sym);
-                if !included.is_empty() {
-                    return TypeLookup::Found(included);
-                }
-            }
-            let same_dir: Vec<TypeId> = self
-                .types_in(file_id, self.dir_types_short_sym(&file.dir_path, sym), name)
-                .into_iter()
-                .filter(|id| {
-                    file.is_test || self.types.get(id.idx()).is_some_and(|decl| !decl.is_test)
-                })
-                .collect();
-            if !same_dir.is_empty() {
-                return TypeLookup::Found(same_dir);
+        if scope == UnqualifiedScope::Module {
+            // An extractor that rewrites an aliased import (`use crate::x::Thing as Run;`
+            // in an inline `mod`) to the symbol it names (`Thing`) refers to that import.
+            let aliased = self.aliased_import_symbol_types(file_id, file, name);
+            if !aliased.is_empty() {
+                return TypeLookup::Found(aliased);
             }
         }
-        if let Some(found) = self.lookup_global_type(file_id, file, name, short_sym) {
+        if let Some(sym) = short_sym {
+            let nearby = self.included_or_same_dir_types(file_id, file, name, sym, scope);
+            if !nearby.is_empty() {
+                return TypeLookup::Found(nearby);
+            }
+        }
+        if let Some(found) = self.lookup_global_type(file_id, file, name, short_sym, scope) {
             return TypeLookup::Found(found);
         }
         if let Some(found) = package_spec.and_then(|spec| self.unique_in_package(file_id, spec)) {
@@ -8047,6 +10368,101 @@ impl Workspace {
         external_import.map_or(TypeLookup::NotFound, |import_path| TypeLookup::External {
             import_path,
         })
+    }
+
+    /// The lookup of `symbol` bound by import `import_idx` of `file` whose target is the
+    /// workspace file `target`: the declaration there (exactly, then through a re-export, then by
+    /// suffix outside Zig), or the module's own explicit external import of that name; `None`
+    /// when the target neither declares nor imports it.
+    fn lookup_symbol_imported_from_file(
+        &self,
+        file_id: FileId,
+        file: &IndexedFile,
+        import_idx: usize,
+        target: FileId,
+        symbol: &str,
+    ) -> Option<TypeLookup> {
+        let mut found = self.types_in_exact(file_id, self.file_types_short(target, symbol), symbol);
+        if found.is_empty() {
+            // `from pkg import A` where `pkg/__init__.py` or an inline `mod` re-exports `A`.
+            found = self.reexported_types_for_import(file_id, import_idx, target, symbol);
+        }
+        if found.is_empty() && file.language_id != "zig" {
+            found = self.types_in(file_id, self.file_types_short(target, symbol), symbol);
+        }
+        if !found.is_empty() {
+            return Some(TypeLookup::Found(found));
+        }
+        // `use crate::body::Body` where `body` has `pub use http_body::Body`: the module's
+        // explicit external import binds the name, so a same-named workspace type is shadowed.
+        self.external_symbol_import(target, symbol)
+            .map(|import_path| TypeLookup::External { import_path })
+    }
+
+    /// Types named `name` (short symbol `sym`) visible next to `file`: those of the files it
+    /// includes (C/C++), else those declared in its directory, skipping test-only types from a
+    /// non-test file and, under [`UnqualifiedScope::Module`], types that are not script globals.
+    fn included_or_same_dir_types(
+        &self,
+        file_id: FileId,
+        file: &IndexedFile,
+        name: &str,
+        sym: SymId,
+        scope: UnqualifiedScope,
+    ) -> Vec<TypeId> {
+        if matches!(file.language_id, "c" | "cpp") {
+            let included = self.included_file_types(file_id, name, sym);
+            if !included.is_empty() {
+                return included;
+            }
+        }
+        self.types_in(file_id, self.dir_types_short_sym(&file.dir_path, sym), name)
+            .into_iter()
+            .filter(|id| {
+                (file.is_test || self.types.get(id.idx()).is_some_and(|decl| !decl.is_test))
+                    && (scope != UnqualifiedScope::Module || self.is_script_global_type(*id))
+            })
+            .collect()
+    }
+
+    /// The workspace types an aliased, non-glob import of `file` whose original symbol is
+    /// `name` (`use crate::x::Thing as Run;`) names, in import order.
+    fn aliased_import_symbol_types(
+        &self,
+        file_id: FileId,
+        file: &IndexedFile,
+        name: &str,
+    ) -> Vec<TypeId> {
+        let mut found: Vec<TypeId> = Vec::new();
+        for (import_idx, import) in file.imports.iter().enumerate() {
+            if import.is_glob
+                || import.symbol.as_deref() != Some(name)
+                || import.alias.as_deref().is_none_or(|alias| alias == name)
+            {
+                continue;
+            }
+            let ids = match self.import_target_cow(file_id, import_idx).as_ref() {
+                ImportTarget::Dir(dir) => {
+                    self.types_in(file_id, self.dir_types_short(dir, name), name)
+                }
+                &ImportTarget::File(target) => {
+                    let own =
+                        self.types_in_exact(file_id, self.file_types_short(target, name), name);
+                    if own.is_empty() {
+                        self.reexported_types_for_import(file_id, import_idx, target, name)
+                    } else {
+                        own
+                    }
+                }
+                ImportTarget::External => Vec::new(),
+            };
+            for id in ids {
+                if !found.contains(&id) {
+                    found.push(id);
+                }
+            }
+        }
+        found
     }
 
     /// `pkg/Outer$Member` of a workspace `Outer` declaring no such nested type: the member
@@ -8079,6 +10495,7 @@ impl Workspace {
         file: &IndexedFile,
         name: &str,
         short_sym: Option<SymId>,
+        scope: UnqualifiedScope,
     ) -> Option<Vec<TypeId>> {
         let has_globs = self
             .file_has_glob_imports
@@ -8086,12 +10503,23 @@ impl Workspace {
             .copied()
             .unwrap_or_else(|| file.imports.iter().any(|import| import.is_glob));
         if let Some(sym) = short_sym {
-            // In Go an unqualified name never leaves its package (save a dot import), so a type of
-            // that name elsewhere in the workspace is not a candidate.
-            let package_scoped =
-                PACKAGE_SCOPED_NAME_LANGUAGES.contains(&file.language_id) && !has_globs;
-            if !package_scoped && let Some(found) = self.unique_global_type(file, name, sym) {
-                return Some(found);
+            // In Go an unqualified name never leaves its package (save a dot import, handled
+            // as a glob below), so a type of that name elsewhere in the workspace is not a
+            // candidate. Java sees its own package, which may span several source roots.
+            // Module-scoped languages see no other module's names, except TS/JS script
+            // globals.
+            let found = match scope {
+                UnqualifiedScope::Workspace => self.unique_global_type(file, name, sym),
+                UnqualifiedScope::Package if file.language_id == "java" => self
+                    .unique_global_type(file, name, sym)
+                    .filter(|ids| ids.iter().all(|id| self.same_package_type(file, *id))),
+                UnqualifiedScope::Package => None,
+                UnqualifiedScope::Module => self
+                    .unique_global_type(file, name, sym)
+                    .filter(|ids| ids.iter().all(|id| self.is_script_global_type(*id))),
+            };
+            if found.is_some() {
+                return found;
             }
         }
         if !has_globs {
@@ -8233,6 +10661,44 @@ impl Workspace {
             frontier = next_frontier;
         }
         Vec::new()
+    }
+
+    /// The types that shadow `name`, the package-qualified name (`java/util/Optional`) that
+    /// import `import_idx` of `file_id` binds, when that import yields to the importing
+    /// file's package ([`hir::Import::yields_to_package`]).
+    ///
+    /// They are the type of the same simple name in the package of the types `file_id`
+    /// declares (`com/acme/Optional` seen from `com/acme/Use`), or the member type of that
+    /// name a class of the file inherits. `None` when the import does not yield or the
+    /// package has no such type, so the import binds the name.
+    fn package_type_shadowing(
+        &self,
+        file_id: FileId,
+        import_idx: usize,
+        name: &str,
+    ) -> Option<Vec<TypeId>> {
+        let import = self.files.get(file_id.idx())?.imports.get(import_idx)?;
+        if !import.yields_to_package {
+            return None;
+        }
+        let (_, simple) = name.rsplit_once('/')?;
+        let package = self
+            .types_by_file
+            .get(file_id.idx())?
+            .iter()
+            .find_map(|id| {
+                let decl = self.types.get(id.idx())?;
+                decl.name.rsplit_once('/').map(|(package, _)| package)
+            })?;
+        let candidate = format!("{package}/{simple}");
+        if candidate == name {
+            return None;
+        }
+        if let TypeLookup::Found(found) = self.lookup_type(file_id, &candidate) {
+            Some(found)
+        } else {
+            None
+        }
     }
 
     /// A Java simple name its adapter wrote as the file's own package's `pkg/Name`, which no
@@ -8543,6 +11009,7 @@ impl Workspace {
         {
             if let &ImportTarget::File(source) = self.import_target_cow(module, import_idx).as_ref()
                 && source != module
+                && self.glob_export_listed(source, name)
             {
                 for id in self.module_binding(module, source, name, next) {
                     if !offered.contains(&id) {
@@ -8552,6 +11019,18 @@ impl Workspace {
             }
         }
         offered
+    }
+
+    /// Whether the export list of `file_id` ([`IndexedFile::glob_exports`], Python's
+    /// `__all__`) lets a glob import of it bring in `name` (compared by its last segment).
+    /// `true` when the file states no list: the language's default rule then applies.
+    #[must_use]
+    pub fn glob_export_listed(&self, file_id: FileId, name: &str) -> bool {
+        let short = name.rsplit(['.', '/']).next().unwrap_or(name);
+        self.files
+            .get(file_id.idx())
+            .and_then(|file| file.glob_exports.as_ref())
+            .is_none_or(|names| names.iter().any(|listed| listed == short))
     }
 
     /// Types an on-demand import (`import a.b.*`) brings in for a name the adapter wrote in the
@@ -8581,12 +11060,32 @@ impl Workspace {
                 if !import.is_glob {
                     continue;
                 }
-                if let ImportTarget::Dir(dir) = self.import_target_cow(file_id, import_idx).as_ref()
-                {
-                    for id in self.types_in(file_id, self.dir_types_short_sym(dir, sym), name) {
-                        if !dir_found.contains(&id) {
-                            dir_found.push(id);
+                let found = match self.import_target_cow(file_id, import_idx).as_ref() {
+                    ImportTarget::Dir(dir) => {
+                        self.types_in(file_id, self.dir_types_short_sym(dir, sym), name)
+                    }
+                    // A glob of one module (Rust `use self::sub::*`, Python `from m import *`):
+                    // its own declarations, else what it re-exports.
+                    &ImportTarget::File(target) if !self.glob_export_listed(target, name) => {
+                        Vec::new()
+                    }
+                    &ImportTarget::File(target) => {
+                        let own = self.types_in_exact(
+                            file_id,
+                            self.file_types_short_sym(target, sym),
+                            name,
+                        );
+                        if own.is_empty() {
+                            self.reexported_types_for_import(file_id, import_idx, target, name)
+                        } else {
+                            own
                         }
+                    }
+                    ImportTarget::External => Vec::new(),
+                };
+                for id in found {
+                    if !dir_found.contains(&id) {
+                        dir_found.push(id);
                     }
                 }
             }
@@ -8947,9 +11446,149 @@ impl Workspace {
     /// targets (resolved in each declaring file's context) up to [`MAX_BASE_DEPTH`] hops.
     #[must_use]
     pub fn find_type_methods(&self, ids: &[TypeId], method_name: &str, depth: u8) -> MethodLookup {
+        self.find_type_methods_with(ids, method_name, depth, None)
+    }
+
+    /// Looks up `method_name` on `ids`, filtering embedded external bases through
+    /// `accepts_external(base, method_name)` (`Some(true)` = confirmed match, `Some(false)` =
+    /// surely lacks `method_name`, `None` = unknown unmodelled base used only as a single fallback).
+    #[must_use]
+    pub fn find_type_methods_matching(
+        &self,
+        ids: &[TypeId],
+        method_name: &str,
+        depth: u8,
+        accepts_external: &dyn Fn(&str, &str) -> Option<bool>,
+    ) -> MethodLookup {
+        self.find_type_methods_with(ids, method_name, depth, Some(accepts_external))
+    }
+
+    /// Shared worker for [`Self::find_type_methods`] and [`Self::find_type_methods_matching`].
+    fn find_type_methods_with(
+        &self,
+        ids: &[TypeId],
+        method_name: &str,
+        depth: u8,
+        accepts_external: Option<ExternalBaseFilter<'_>>,
+    ) -> MethodLookup {
         let method_sym = self.interner.get(method_name);
+        if let (Some(sym), &[single]) = (method_sym, ids)
+            && let Some(found) = self.find_python_mro_method(single, method_name, sym)
+        {
+            return MethodLookup::Found(found);
+        }
         let mut visited = VisitedTypeIds::new();
-        self.find_type_methods_sym(ids, method_name, method_sym, depth, &mut visited)
+        match self.find_type_methods_sym(
+            ids,
+            method_name,
+            method_sym,
+            depth,
+            &mut visited,
+            accepts_external,
+        ) {
+            MethodProbe::Found(found) => MethodLookup::Found(found),
+            MethodProbe::ConfirmedExternal(import_path, type_name)
+            | MethodProbe::UnknownExternal(import_path, type_name) => MethodLookup::ExternalEmbed {
+                import_path,
+                type_name,
+            },
+            MethodProbe::AmbiguousExternal | MethodProbe::NotFound => MethodLookup::NotFound,
+        }
+    }
+
+    /// Python method lookup along the C3 method resolution order of class `id`: the first
+    /// class in the MRO declaring `method_name` wins (`class D(B, C)` with `B(A)` and `C(A)`
+    /// searches `D, B, C, A`, so `C.save` overrides `A.save` for a `D`). `None` when `id` is not
+    /// a Python class, its workspace bases are ambiguous or inconsistent (no C3 order), or no
+    /// class in the order declares the method; [`Self::find_type_methods`] then falls back to
+    /// its depth-first walk (which also reports external bases).
+    ///
+    /// Other languages keep the depth-first walk: Java and Swift have single class
+    /// inheritance with interface/protocol defaults behind it, Go embeds promote by depth, and
+    /// C++ multiple inheritance makes an ambiguous name ill-formed rather than ordered.
+    fn find_python_mro_method(
+        &self,
+        id: TypeId,
+        method_name: &str,
+        sym: SymId,
+    ) -> Option<Vec<CallableId>> {
+        let decl = self.types.get(id.idx())?;
+        if self.files.get(decl.file_id.idx())?.language_id != "python" {
+            return None;
+        }
+        let mut memo: HashMap<TypeId, Option<Vec<TypeId>>> = HashMap::default();
+        let mro = self.python_c3_mro(id, 0, &mut memo)?;
+        for class in mro {
+            dep::record_u32_str(TableTag::TypeMethods, class.0, method_name);
+            if let Some(cids) = self.type_methods.get(&(class, sym))
+                && !cids.is_empty()
+            {
+                let mut found = cids.clone();
+                found.sort();
+                found.dedup();
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// The C3 linearization of Python class `id` over its resolved workspace bases (external
+    /// bases are skipped), or `None` when a base resolves ambiguously, the hierarchy is
+    /// cyclic or deeper than [`MAX_BASE_DEPTH`], or no consistent order exists.
+    fn python_c3_mro(
+        &self,
+        id: TypeId,
+        depth: u8,
+        memo: &mut HashMap<TypeId, Option<Vec<TypeId>>>,
+    ) -> Option<Vec<TypeId>> {
+        if let Some(done) = memo.get(&id) {
+            return done.clone();
+        }
+        if depth >= MAX_BASE_DEPTH {
+            return None;
+        }
+        // Provisional `None` breaks inheritance cycles.
+        drop(memo.insert(id, None));
+        dep::record_u32(TableTag::TypeBases, id.0);
+        let mut direct: Vec<TypeId> = Vec::new();
+        for entry in self.type_bases.get(id.idx()).into_iter().flatten() {
+            if let TypeBaseEntry::Workspace(bases) = entry {
+                let &[base] = bases.as_slice() else {
+                    return None;
+                };
+                if base == id || direct.contains(&base) {
+                    return None;
+                }
+                direct.push(base);
+            }
+        }
+        let mut seqs: Vec<Vec<TypeId>> = Vec::with_capacity(direct.len().saturating_add(1));
+        for base in &direct {
+            seqs.push(self.python_c3_mro(*base, depth.saturating_add(1), memo)?);
+        }
+        seqs.push(direct);
+        let mut out = vec![id];
+        loop {
+            seqs.retain(|seq| !seq.is_empty());
+            if seqs.is_empty() {
+                break;
+            }
+            let head = seqs
+                .iter()
+                .filter_map(|seq| seq.first().copied())
+                .find(|cand| {
+                    seqs.iter()
+                        .all(|seq| !seq.get(1..).unwrap_or_default().contains(cand))
+                })?;
+            out.push(head);
+            for seq in &mut seqs {
+                if seq.first() == Some(&head) {
+                    let _: TypeId = seq.remove(0);
+                }
+            }
+        }
+        drop(memo.insert(id, Some(out.clone())));
+        Some(out)
     }
 
     /// Recursive worker for [`Self::find_type_methods`] using an already-interned method symbol,
@@ -8965,7 +11604,8 @@ impl Workspace {
         method_sym: Option<SymId>,
         depth: u8,
         visited: &mut VisitedTypeIds,
-    ) -> MethodLookup {
+        accepts_external: Option<ExternalBaseFilter<'_>>,
+    ) -> MethodProbe {
         if dep::is_recording() {
             for id in ids {
                 if !visited.contains(*id) {
@@ -8986,13 +11626,13 @@ impl Workspace {
             if !found.is_empty() {
                 found.sort();
                 found.dedup();
-                return MethodLookup::Found(found);
+                return MethodProbe::Found(found);
             }
         }
         if depth >= MAX_BASE_DEPTH {
-            return MethodLookup::NotFound;
+            return MethodProbe::NotFound;
         }
-        let mut external: Option<MethodLookup> = None;
+        let mut external = MethodProbe::NotFound;
         for id in ids {
             if !visited.insert(*id) {
                 continue;
@@ -9008,30 +11648,24 @@ impl Workspace {
                                 method_sym,
                                 depth.saturating_add(1),
                                 visited,
+                                accepts_external,
                             );
-                            match promoted {
-                                MethodLookup::Found(_) => return promoted,
-                                MethodLookup::ExternalEmbed {
-                                    import_path: _,
-                                    type_name: _,
-                                } => {
-                                    if external.is_none() {
-                                        external = Some(promoted);
-                                    }
-                                }
-                                MethodLookup::NotFound => {}
+                            if matches!(promoted, MethodProbe::Found(_)) {
+                                return promoted;
                             }
+                            merge_external_probe(&mut external, promoted);
                         }
                         TypeBaseEntry::ExternalEmbed {
                             import_path,
                             type_name,
                         } => {
-                            if external.is_none() {
-                                external = Some(MethodLookup::ExternalEmbed {
-                                    import_path: import_path.clone(),
-                                    type_name: type_name.clone(),
-                                });
-                            }
+                            let candidate = classify_external_probe(
+                                import_path,
+                                type_name,
+                                method_name,
+                                accepts_external,
+                            );
+                            merge_external_probe(&mut external, candidate);
                         }
                     }
                 }
@@ -9056,37 +11690,33 @@ impl Workspace {
                             method_sym,
                             depth.saturating_add(1),
                             visited,
+                            accepts_external,
                         );
-                        match promoted {
-                            MethodLookup::Found(_) => return promoted,
-                            MethodLookup::ExternalEmbed {
-                                import_path: _,
-                                type_name: _,
-                            } => {
-                                if external.is_none() {
-                                    external = Some(promoted);
-                                }
-                            }
-                            MethodLookup::NotFound => {}
+                        if matches!(promoted, MethodProbe::Found(_)) {
+                            return promoted;
                         }
+                        merge_external_probe(&mut external, promoted);
                     }
                     TypeLookup::External { import_path } => {
                         let is_embed = decl
                             .fields
                             .iter()
                             .any(|field| field.name.is_none() && field.type_name == type_name);
-                        if is_embed && external.is_none() {
-                            external = Some(MethodLookup::ExternalEmbed {
-                                import_path,
-                                type_name: type_name.to_owned(),
-                            });
+                        if is_embed {
+                            let candidate = classify_external_probe(
+                                &import_path,
+                                type_name,
+                                method_name,
+                                accepts_external,
+                            );
+                            merge_external_probe(&mut external, candidate);
                         }
                     }
                     TypeLookup::NotFound => {}
                 }
             }
         }
-        external.unwrap_or(MethodLookup::NotFound)
+        external
     }
 
     /// Returns `ids` followed by the declarations their alias targets resolve to (transitively,
@@ -9369,11 +11999,12 @@ fn interface_satisfied(
         if req_params.is_empty() {
             return !generics.is_empty() || cand_params.is_empty();
         }
+        // An unannotated parameter (gradual typing: Python, JS) is `Any` and agrees with
+        // whatever the other side declares.
         cand_params.len() == req_params.len()
-            && cand_params
-                .iter()
-                .zip(req_params)
-                .all(|(got, want)| got == want || mentions_generic(want, generics))
+            && cand_params.iter().zip(req_params).all(|(got, want)| {
+                got == want || got.is_empty() || want.is_empty() || mentions_generic(want, generics)
+            })
     })
 }
 
@@ -9837,6 +12468,9 @@ fn prepare_file_into_chunk(
         mod_decls: extracted.hir.mod_decls,
         mod_candidates: extracted.mod_candidates,
         default_export_members: extracted.hir.default_export_members,
+        glob_exports: extracted.hir.glob_exports,
+        stub_for: extracted.stub_for,
+        shadowed_stub: false,
     });
 
     prepare_file_types(
@@ -10074,6 +12708,9 @@ fn prepare_file_callables(
             is_property: callable.is_property,
             is_static: callable.is_static,
             consumes_self: callable.consumes_self,
+            owner_is_ref: callable.owner_is_ref,
+            is_c_exported: callable.is_c_exported,
+            c_abi_export: callable.c_abi_export,
             visibility: callable.visibility,
             is_variadic: callable.is_variadic,
             optional_params: callable.optional_params,
@@ -10084,6 +12721,8 @@ fn prepare_file_callables(
             is_declaration,
             implements: callable.implements,
             returned_values: callable.returned_values,
+            is_initializer: callable.is_initializer,
+            superseded_at: callable.superseded_at,
             span: callable.span,
             owner_short_range,
         });
@@ -10128,9 +12767,13 @@ fn prepare_file_bindings(
                 .global_binding_entries
                 .push((binding_sym, binding_idx));
         }
-        let extra = (!binding.exclusive_with.is_empty() || !binding.bounds.is_empty()).then(|| {
+        let extra = (!binding.exclusive_with.is_empty()
+            || binding.arm.is_some()
+            || !binding.bounds.is_empty())
+        .then(|| {
             Box::new(IndexedBindingExtra {
                 exclusive_with: binding.exclusive_with,
+                arm: binding.arm,
                 bounds: binding.bounds,
             })
         });
@@ -10214,7 +12857,8 @@ fn prepare_file_calls(
             || call.arg_labels.is_some()
             || !call.arg_types.is_empty()
             || !call.outer_receivers.is_empty()
-            || call.contextual_arg.is_some();
+            || call.contextual_arg.is_some()
+            || call.via_trait.is_some();
         let extra = has_extra.then(|| {
             Box::new(IndexedCallExtra {
                 type_args: call.type_args,
@@ -10223,6 +12867,7 @@ fn prepare_file_calls(
                 arg_types: call.arg_types,
                 outer_receivers: call.outer_receivers,
                 contextual_arg: call.contextual_arg,
+                via_trait: call.via_trait,
             })
         });
         chunk.calls.push(IndexedCall {
@@ -10236,6 +12881,9 @@ fn prepare_file_calls(
             non_virtual: call.non_virtual,
             constructs_this_class: call.constructs_this_class,
             function_reference: call.function_reference,
+            runs_initializer: call.runs_initializer,
+            receiver_is_ref: call.receiver_is_ref,
+            is_field_call: call.is_field_call,
             span: call.span,
             extra,
         });
@@ -10637,6 +13285,44 @@ pub fn first_import_by_name(imports: &[hir::Import]) -> HashMap<String, usize> {
     by_name
 }
 
+/// The [`Workspace::generated_types`] language key of `language`'s generated names that play
+/// `role`: the language itself for [`hir::GeneratedRole::Type`] (every name is indexed under
+/// it), else `language#role` (`go#server`), under which only the names of that role are
+/// indexed again.
+fn generated_role_key(language: &str, role: hir::GeneratedRole) -> String {
+    let suffix = match role {
+        hir::GeneratedRole::Type => return language.to_owned(),
+        hir::GeneratedRole::Client => "client",
+        hir::GeneratedRole::Server => "server",
+        hir::GeneratedRole::ServerInterface => "server_interface",
+        hir::GeneratedRole::Function => "function",
+        hir::GeneratedRole::Registrar => "registrar",
+        hir::GeneratedRole::Descriptor => "descriptor",
+    };
+    format!("{language}#{suffix}")
+}
+
+/// The last segment of a generated name.
+///
+/// `FooBlockingStub` for the Java key `pkg/FooGrpc$FooBlockingStub`, `Stub` for C++
+/// `pkg::Foo::Stub`: what a reference to it is called once resolved, and the key of its
+/// [`GeneratedExtras::returns`].
+#[must_use]
+pub fn generated_face(name: &str) -> &str {
+    let cleaned = strip_type_wrappers(name);
+    cleaned
+        .rsplit(['.', ':', '$', '/'])
+        .next()
+        .map_or(cleaned, str::trim)
+}
+
+/// The [`Workspace::generated_types`] module key of the generated code of the proto file at
+/// `rel_path` for `language`, whatever import path a build file binds to it
+/// ([`GeneratedExtras::module_aliases`]).
+fn generated_file_module(language: &str, rel_path: &str) -> String {
+    format!("#file:{language}:{rel_path}")
+}
+
 /// Normalizes a generated module path for comparison (`.`, `::` and `/` alike).
 fn normalize_generated_module(module: &str) -> String {
     module
@@ -10859,6 +13545,68 @@ pub fn clean_type_path(raw: &str) -> Cow<'_, str> {
     clean_stripped_type_path(strip_type_wrappers(raw))
 }
 
+/// A Go type expression as text for type identity when neither side names a workspace
+/// declaration.
+///
+/// Whitespace is canonicalized (one space only between two word characters, as in
+/// `chan T`), package qualifiers dropped (`*sync.Mutex` and `*Mutex` compare equal; the
+/// declared-type comparison catches real package mismatches), and predeclared aliases unified
+/// (`byte` = `uint8`, `rune` = `int32`, `interface{}` = `any`). Every type constructor is kept:
+/// `*T`, `[]T`, `[N]T`, `...T`, `map[K]V`, `chan T`, `func(..)`, so `*int` and `int`,
+/// `[]string` and `string`, `...any` and `[]any` all differ, as Go's identical-types rule
+/// requires.
+#[must_use]
+pub fn go_type_identity_text(raw: &str) -> String {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut out = String::with_capacity(raw.len());
+    let mut word = String::new();
+    let mut pending_space = false;
+    let flush = |pending: &mut String, text: &mut String| {
+        match pending.as_str() {
+            "byte" => text.push_str("uint8"),
+            "rune" => text.push_str("int32"),
+            other => text.push_str(other),
+        }
+        pending.clear();
+    };
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            flush(&mut word, &mut out);
+            pending_space = true;
+            continue;
+        }
+        if is_word(ch) {
+            if word.is_empty() {
+                if pending_space && out.chars().next_back().is_some_and(is_word) {
+                    out.push(' ');
+                }
+                pending_space = false;
+            }
+            word.push(ch);
+            continue;
+        }
+        pending_space = false;
+        if ch == '.'
+            && !word.is_empty()
+            && chars
+                .peek()
+                .is_some_and(|next| next.is_alphabetic() || *next == '_')
+        {
+            // `pkg.Name`: drop the qualifier.
+            word.clear();
+            continue;
+        }
+        flush(&mut word, &mut out);
+        out.push(ch);
+    }
+    flush(&mut word, &mut out);
+    if out.contains("interface{}") {
+        out = out.replace("interface{}", "any");
+    }
+    out
+}
+
 /// Normalizes a raw type string (e.g. `"*pkg.Server[T]"` -> `"Server"`, `"map[K]*Flag"` -> `"Flag"`).
 #[must_use]
 pub fn normalize_type_name(raw: &str) -> &str {
@@ -10891,6 +13639,38 @@ fn join_rel(base: &str, tail: &str) -> String {
     } else {
         format!("{base}/{tail}")
     }
+}
+
+/// Joins a repo-relative directory and a relative path that may step with `.` and `..`
+/// (`examples/demo` + `../lib` -> `examples/lib`); `None` for an absolute path or one that
+/// leaves the workspace.
+fn join_normalized(base: &str, tail: &str) -> Option<String> {
+    if tail.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
+    for part in tail.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _: &str = parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether a file named `name` is a Bazel build file written for another repository (the
+/// `build_file` of a repository rule: `zlib.BUILD`, `BUILD.zlib`, `zlib.BUILD.bazel`): its
+/// `//` and package-relative labels name that repository's files, never the workspace's.
+fn is_bazel_overlay_name(name: &str) -> bool {
+    !matches!(name, "BUILD" | "BUILD.bazel")
+        && (name.starts_with("BUILD.")
+            || name
+                .strip_suffix(".BUILD")
+                .or_else(|| name.strip_suffix(".BUILD.bazel"))
+                .is_some())
 }
 
 /// Returns `true` when `rel_path` is the Rust module file for module segment `seg`
@@ -11134,6 +13914,9 @@ fn empty_indexed_file() -> IndexedFile {
         mod_candidates: Vec::new(),
         import_by_name: HashMap::default(),
         default_export_members: Vec::new(),
+        glob_exports: None,
+        stub_for: Vec::new(),
+        shadowed_stub: false,
     }
 }
 
@@ -11173,6 +13956,9 @@ const fn empty_indexed_callable() -> IndexedCallable {
         is_property: false,
         is_static: false,
         consumes_self: false,
+        owner_is_ref: false,
+        is_c_exported: false,
+        c_abi_export: None,
         visibility: Visibility::Public,
         is_variadic: false,
         optional_params: 0,
@@ -11183,6 +13969,8 @@ const fn empty_indexed_callable() -> IndexedCallable {
         is_declaration: false,
         implements: None,
         returned_values: Vec::new(),
+        is_initializer: false,
+        superseded_at: None,
         span: Span::new(0, 0, 0, 0),
         owner_short_range: (0, 0),
     }
@@ -11218,6 +14006,9 @@ const fn empty_indexed_call() -> IndexedCall {
         non_virtual: false,
         constructs_this_class: false,
         function_reference: false,
+        runs_initializer: false,
+        receiver_is_ref: None,
+        is_field_call: false,
         span: Span::new(0, 0, 0, 0),
         extra: None,
     }
@@ -12617,5 +15408,446 @@ mod cargo_import_tests {
             ws.find_type_methods(cycle_ids, "missing_method", 0),
             super::MethodLookup::NotFound
         ));
+    }
+
+    /// GO-4: Go type identity keeps every type constructor and drops only qualifiers.
+    #[test]
+    fn go_type_identity_text_keeps_constructors() {
+        use super::go_type_identity_text as text;
+        assert_ne!(text("*int"), text("int"));
+        assert_ne!(text("[]string"), text("string"));
+        assert_ne!(text("...any"), text("[]any"));
+        assert_ne!(text("map[string]int"), text("int"));
+        assert_eq!(text("...interface{}"), text("...any"));
+        assert_eq!(text("*sync.Mutex"), text("*Mutex"));
+        assert_eq!(text("[]byte"), text("[]uint8"));
+        assert_eq!(text("chan  pkg.T"), text("chan T"));
+        assert_eq!(text("map[string] *a.Config"), text("map[string]*Config"));
+    }
+
+    #[test]
+    fn multi_external_embeds_and_find_type_methods_matching() {
+        let span = Span::new(1, 1, 0, 1);
+        let go_file = hir::File {
+            imports: vec![
+                Import::new("io".to_owned(), None, None, false, span),
+                Import::new("example.com/third".to_owned(), None, None, false, span),
+                Import::new("example.com/other".to_owned(), None, None, false, span),
+            ],
+            types: vec![
+                TypeDecl::new(
+                    "RC".to_owned(),
+                    TypeKind::Interface,
+                    Vec::new(),
+                    vec![
+                        hir::Field::new(None, "io.Writer".to_owned(), span),
+                        hir::Field::new(None, "io.Reader".to_owned(), span),
+                        hir::Field::new(None, "io.Closer".to_owned(), span),
+                    ],
+                    Vec::new(),
+                    None,
+                    span,
+                ),
+                TypeDecl::new(
+                    "TwoUnknown".to_owned(),
+                    TypeKind::Struct,
+                    Vec::new(),
+                    vec![
+                        hir::Field::new(None, "third.A".to_owned(), span),
+                        hir::Field::new(None, "other.B".to_owned(), span),
+                    ],
+                    Vec::new(),
+                    None,
+                    span,
+                ),
+                TypeDecl::new(
+                    "OneUnknown".to_owned(),
+                    TypeKind::Struct,
+                    Vec::new(),
+                    vec![hir::Field::new(None, "third.A".to_owned(), span)],
+                    Vec::new(),
+                    None,
+                    span,
+                ),
+            ],
+            ..hir::File::default()
+        };
+        let ws = Workspace::build(
+            vec![ExtractedFile::new(
+                "pkg/rc.go".to_owned(),
+                "go",
+                false,
+                go_file,
+            )],
+            WorkspaceMeta::default(),
+            true,
+        );
+        let pred = |base: &str, method: &str| match base {
+            "io.Reader" => Some(method == "Read"),
+            "io.Writer" => Some(method == "Write"),
+            "io.Closer" => Some(method == "Close"),
+            _ => None,
+        };
+        let rc_ids = ws.types_named("RC").expect("RC should exist");
+        assert_eq!(
+            ws.find_type_methods_matching(rc_ids, "Read", 0, &pred),
+            super::MethodLookup::ExternalEmbed {
+                import_path: "io".to_owned(),
+                type_name: "io.Reader".to_owned(),
+            }
+        );
+        assert_eq!(
+            ws.find_type_methods_matching(rc_ids, "Close", 0, &pred),
+            super::MethodLookup::ExternalEmbed {
+                import_path: "io".to_owned(),
+                type_name: "io.Closer".to_owned(),
+            }
+        );
+        assert_eq!(
+            ws.find_type_methods_matching(rc_ids, "Missing", 0, &pred),
+            super::MethodLookup::NotFound
+        );
+        let two_ids = ws
+            .types_named("TwoUnknown")
+            .expect("TwoUnknown should exist");
+        assert_eq!(
+            ws.find_type_methods_matching(two_ids, "Foo", 0, &pred),
+            super::MethodLookup::NotFound
+        );
+        let one_ids = ws
+            .types_named("OneUnknown")
+            .expect("OneUnknown should exist");
+        assert_eq!(
+            ws.find_type_methods_matching(one_ids, "Foo", 0, &pred),
+            super::MethodLookup::ExternalEmbed {
+                import_path: "example.com/third".to_owned(),
+                type_name: "third.A".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn lone_ambient_dts_hides_bodyless_declarations_while_module_dts_keeps_them() {
+        let span = Span::new(1, 1, 0, 1);
+        let mut ambient = ExtractedFile::new(
+            "globals.d.ts".to_owned(),
+            "ts",
+            false,
+            hir::File {
+                types: vec![TypeDecl::new(
+                    "Window".to_owned(),
+                    TypeKind::Interface,
+                    Vec::new(),
+                    Vec::new(),
+                    vec!["uhTrack".to_owned()],
+                    None,
+                    span,
+                )],
+                callables: vec![
+                    hir::Callable::new(
+                        "uhTrack".to_owned(),
+                        super::CallableKind::Method,
+                        Some("Window".to_owned()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        span,
+                    )
+                    .with_body(false),
+                ],
+                is_module: false,
+                ..hir::File::default()
+            },
+        );
+        ambient.stub_for = vec!["globals.ts".to_owned()];
+
+        let mut mod_dts = ExtractedFile::new(
+            "alone.d.ts".to_owned(),
+            "ts",
+            false,
+            hir::File {
+                types: vec![TypeDecl::new(
+                    "Lone".to_owned(),
+                    TypeKind::Interface,
+                    Vec::new(),
+                    Vec::new(),
+                    vec!["go".to_owned()],
+                    None,
+                    span,
+                )],
+                callables: vec![
+                    hir::Callable::new(
+                        "go".to_owned(),
+                        super::CallableKind::Method,
+                        Some("Lone".to_owned()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        span,
+                    )
+                    .with_body(false),
+                ],
+                is_module: true,
+                ..hir::File::default()
+            },
+        );
+        mod_dts.stub_for = vec!["alone.ts".to_owned()];
+
+        let ws = Workspace::build(vec![ambient, mod_dts], WorkspaceMeta::default(), true);
+        assert!(ws.callables_named("uhTrack").is_none());
+        let uh_track = ws
+            .callables
+            .iter()
+            .find(|callable| callable.name == "uhTrack")
+            .expect("uhTrack callable remains in flat Vec");
+        assert!(!uh_track.is_declaration);
+        assert!(!uh_track.has_body);
+
+        let go_cids = ws
+            .callables_named("go")
+            .expect("module .d.ts Lone.go stays visible");
+        assert_eq!(go_cids.len(), 1);
+        let go_callable = ws.callables.get(go_cids[0].idx()).expect("valid id");
+        assert!(go_callable.is_declaration);
+    }
+
+    #[test]
+    fn generated_extras_roles_go_modules_and_wrapper_server_evidence() {
+        let span = Span::new(1, 1, 0, 1);
+        let mut proto = hir::File::default();
+        proto.types.push(TypeDecl::new(
+            "ApiService".to_owned(),
+            TypeKind::Interface,
+            Vec::new(),
+            Vec::new(),
+            vec!["Get".to_owned()],
+            None,
+            span,
+        ));
+        proto.callables.push(
+            hir::Callable::new(
+                "Get".to_owned(),
+                super::CallableKind::Method,
+                Some("ApiService".to_owned()),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                span,
+            )
+            .with_body(false),
+        );
+        proto.generated.push(
+            hir::GeneratedName::new(
+                "go".to_owned(),
+                Some("example.com/acme/apipb".to_owned()),
+                "ApiServiceServer".to_owned(),
+                "ApiService".to_owned(),
+            )
+            .with_role(hir::GeneratedRole::ServerInterface)
+            .with_rpcs(vec![("Get".to_owned(), "Get".to_owned())]),
+        );
+
+        let go_wrapper = hir::File {
+            imports: vec![Import::new(
+                "example.com/acme/apipb".to_owned(),
+                None,
+                Some("apipb".to_owned()),
+                false,
+                span,
+            )],
+            types: vec![
+                TypeDecl::new(
+                    "WrapperIface".to_owned(),
+                    TypeKind::Interface,
+                    Vec::new(),
+                    vec![hir::Field::new(
+                        None,
+                        "apipb.ApiServiceServer".to_owned(),
+                        span,
+                    )],
+                    Vec::new(),
+                    None,
+                    span,
+                ),
+                struct_decl("ConcreteServer", span),
+            ],
+            implementations: vec![hir::ImplementsEvidence::new(
+                "*ConcreteServer".to_owned(),
+                "WrapperIface".to_owned(),
+            )],
+            ..hir::File::default()
+        };
+
+        let ws = Workspace::build(
+            vec![
+                ExtractedFile::new("proto/api.proto".to_owned(), "proto", false, proto),
+                ExtractedFile::new("server/api.go".to_owned(), "go", false, go_wrapper),
+            ],
+            WorkspaceMeta::default(),
+            true,
+        );
+        assert!(
+            ws.generated_extras
+                .is_generated_go_module("example.com/acme/apipb")
+        );
+        assert!(!ws.generated_extras.is_generated_go_module("net/http"));
+
+        let go_file_id = FileId(1);
+        let svc_ids = ws.lookup_generated_as(
+            go_file_id,
+            "apipb.ApiServiceServer",
+            hir::GeneratedRole::ServerInterface,
+        );
+        assert_eq!(svc_ids.len(), 1);
+        assert_eq!(
+            ws.generated_extras
+                .role_of(&svc_ids, "go", "*apipb.ApiServiceServer"),
+            Some(hir::GeneratedRole::ServerInterface)
+        );
+        let concrete_id = ws
+            .types_named("ConcreteServer")
+            .expect("ConcreteServer exists")[0];
+        assert!(
+            ws.generated_extras
+                .server_evidence
+                .contains(&(svc_ids[0], concrete_id))
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs multi-file cfg(test) module tree and verifies both modes"
+    )]
+    fn exclude_tests_strips_cfg_test_only_modules_and_keeps_shared_modules() {
+        let span = Span::new(1, 1, 0, 1);
+        let mut lib_hir = hir::File::default();
+        lib_hir
+            .mod_decls
+            .push(ModDecl::new("checks".to_owned(), false, false, span).with_cfg_test(true));
+        lib_hir
+            .mod_decls
+            .push(ModDecl::new("unit".to_owned(), false, false, span).with_cfg_test(true));
+        lib_hir
+            .mod_decls
+            .push(ModDecl::new("shared".to_owned(), false, false, span));
+        lib_hir
+            .mod_decls
+            .push(ModDecl::new("shared_test".to_owned(), false, false, span).with_cfg_test(true));
+        lib_hir.types.push(struct_decl("ProdType", span));
+        lib_hir.callables.push(hir::Callable::new(
+            "prod_fn".to_owned(),
+            super::CallableKind::Function,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            span,
+        ));
+
+        let checks_hir = hir::File {
+            types: vec![struct_decl("CheckType", span)],
+            callables: vec![hir::Callable::new(
+                "check_helper".to_owned(),
+                super::CallableKind::Function,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                span,
+            )],
+            calls: vec![hir::CallSite::new(
+                "prod_fn".to_owned(),
+                None,
+                Vec::new(),
+                Some(0),
+                span,
+            )],
+            ..hir::File::default()
+        };
+
+        let mut unit_hir = hir::File::default();
+        unit_hir
+            .mod_decls
+            .push(ModDecl::new("helpers".to_owned(), false, false, span));
+
+        let helpers_hir = hir::File {
+            types: vec![struct_decl("HelperType", span)],
+            callables: vec![hir::Callable::new(
+                "helper_fn".to_owned(),
+                super::CallableKind::Function,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                span,
+            )],
+            ..hir::File::default()
+        };
+
+        let shared_hir = hir::File {
+            types: vec![struct_decl("SharedType", span)],
+            callables: vec![hir::Callable::new(
+                "used_in_prod".to_owned(),
+                super::CallableKind::Function,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                span,
+            )],
+            ..hir::File::default()
+        };
+
+        let files = vec![
+            rust_file(
+                "src/lib.rs",
+                lib_hir,
+                vec![
+                    vec!["src/checks.rs".to_owned()],
+                    vec!["src/unit/mod.rs".to_owned()],
+                    vec!["src/shared.rs".to_owned()],
+                    vec!["src/shared.rs".to_owned()],
+                ],
+            ),
+            rust_file("src/checks.rs", checks_hir, Vec::new()),
+            rust_file(
+                "src/unit/mod.rs",
+                unit_hir,
+                vec![vec!["src/unit/helpers.rs".to_owned()]],
+            ),
+            rust_file("src/unit/helpers.rs", helpers_hir, Vec::new()),
+            rust_file("src/shared.rs", shared_hir, Vec::new()),
+        ];
+
+        let excluded_meta = WorkspaceMeta {
+            tests_excluded: true,
+            ..WorkspaceMeta::default()
+        };
+        let ws_excluded = Workspace::build(files.clone(), excluded_meta, false);
+        assert!(ws_excluded.files[1].is_test);
+        assert!(ws_excluded.files[2].is_test);
+        assert!(ws_excluded.files[3].is_test);
+        assert!(!ws_excluded.files[4].is_test);
+        assert!(ws_excluded.types_named("CheckType").is_none());
+        assert!(ws_excluded.types_named("HelperType").is_none());
+        assert!(ws_excluded.callables_named("check_helper").is_none());
+        assert!(ws_excluded.callables_named("helper_fn").is_none());
+        assert!(ws_excluded.types_named("ProdType").is_some());
+        assert!(ws_excluded.types_named("SharedType").is_some());
+        assert!(ws_excluded.callables_named("used_in_prod").is_some());
+
+        let ws_included = Workspace::build(files, WorkspaceMeta::default(), true);
+        assert!(ws_included.files[1].is_test);
+        assert!(ws_included.files[3].is_test);
+        assert!(!ws_included.files[4].is_test);
+        let check_type_id = ws_included
+            .types_named("CheckType")
+            .expect("CheckType exists with tests")[0];
+        assert!(ws_included.types[check_type_id.idx()].is_test);
+        let check_fn_id = ws_included
+            .callables_named("check_helper")
+            .expect("check_helper exists with tests")[0];
+        assert!(ws_included.callables[check_fn_id.idx()].is_test);
     }
 }

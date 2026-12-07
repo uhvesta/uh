@@ -35,11 +35,13 @@ use crate::ast::{
     AstNode, field_ids, for_each_named_child, four_fields, kinds, parse_with, three_fields,
     two_fields,
 };
-use crate::body::{self, BodyWalker};
+use crate::body::{self, BodyWalker, find_kind};
 use crate::context::{
-    FileCtx, PathRoot, collect_use_tree_entries, extract_derive_paths, is_cfg_test_attr,
-    is_primitive, macro_declared_types, parse_trait_alias, path_segments,
+    FileCtx, MOD_AT_PATH, MOD_NESTED, PathRoot, collect_use_tree_entries,
+    extract_attr_string_value, extract_derive_paths, is_cfg_test_attr, is_no_mangle_attr,
+    is_primitive, is_type_like, macro_declared_types, parse_trait_alias, path_segments,
 };
+use crate::std_sigs::RTy;
 
 /// Suffix marking a synthetic element field or binding (`fields#elem`).
 pub(crate) const ELEM: &str = "#elem";
@@ -52,6 +54,10 @@ pub(crate) const ERR: &str = "#err";
 
 /// Maximum number of tuple element companions (`#0`, `#1`, ...) emitted per field or binding.
 pub(crate) const MAX_TUPLE_ELEMS: usize = 4;
+
+/// The first return slot holding the `Option`/`Result` wrapper of a tuple element (slot
+/// `4 + i` holds the peeled element `i`, slot `TUPLE_WRAPPER_SLOT + i` its wrapper or `""`).
+pub(crate) const TUPLE_WRAPPER_SLOT: usize = 4 + MAX_TUPLE_ELEMS;
 
 /// Maximum nesting of synthetic `#elem` levels emitted per field or binding.
 const ELEM_DEPTH: u8 = 3;
@@ -72,7 +78,7 @@ pub fn file(source: &str) -> Result<hir::File, ParseError> {
         let mut regions = Vec::new();
         item_macro_regions(AstNode::new(parsed.root_node()), source, &mut regions);
         if regions.is_empty() {
-            Step::Done(Box::new(tree_raw(parsed, source)))
+            Step::Done(Box::new(tree_raw(parsed, source, &[])))
         } else {
             Step::Unwrap(regions)
         }
@@ -87,6 +93,7 @@ pub fn file(source: &str) -> Result<hir::File, ParseError> {
     // blanking `name! {` and `}` when the body parses as items so items lower at the same
     // bytes and lines. Bodies that do not parse as items (`bitflags!`, `ffi_fn!`) stay macros.
     let mut text = Cow::Borrowed(source);
+    let mut thread_local_spans = Vec::new();
     let mut remaining = MACRO_UNWRAP_PASSES;
     while remaining > 0 && !regions.is_empty() {
         let mut next = None;
@@ -98,6 +105,13 @@ pub fn file(source: &str) -> Result<hir::File, ParseError> {
                 if !bad.is_empty() {
                     return Err(bad);
                 }
+                let mut pass_tl = thread_local_spans.clone();
+                pass_tl.extend(
+                    regions
+                        .iter()
+                        .filter(|region| region.is_thread_local)
+                        .map(|region| (region.start, region.end)),
+                );
                 let next_remaining = remaining.saturating_sub(1);
                 if next_remaining > 0 {
                     let mut next_regions = Vec::new();
@@ -110,11 +124,19 @@ pub fn file(source: &str) -> Result<hir::File, ParseError> {
                         return Ok(Step::Unwrap(next_regions));
                     }
                 }
-                Ok(Step::Done(Box::new(tree_raw(reparsed, &candidate))))
+                Ok(Step::Done(Box::new(tree_raw(
+                    reparsed, &candidate, &pass_tl,
+                ))))
             })?;
             match outcome {
                 Ok(Step::Done(hir)) => return Ok(*hir),
                 Ok(Step::Unwrap(next_regions)) => {
+                    thread_local_spans.extend(
+                        regions
+                            .iter()
+                            .filter(|region| region.is_thread_local)
+                            .map(|region| (region.start, region.end)),
+                    );
                     next = Some((candidate, next_regions));
                     break;
                 }
@@ -136,7 +158,7 @@ pub fn file(source: &str) -> Result<hir::File, ParseError> {
         remaining = remaining.saturating_sub(1);
     }
 
-    parse_with(&text, |parsed| tree_raw(parsed, &text))
+    parse_with(&text, |parsed| tree_raw(parsed, &text, &thread_local_spans))
 }
 
 /// Maximum nesting of item macros [`file`] unwraps.
@@ -155,6 +177,8 @@ struct MacroRegion {
     end: usize,
     /// Extra byte ranges inside the body to blank (e.g. `if #[cfg(...)] {`, `} else {`, `}`).
     extra_blanks: Vec<(usize, usize)>,
+    /// Whether this macro invocation is `thread_local!`.
+    is_thread_local: bool,
 }
 
 /// Collects the brace-delimited macro invocations among the items of `container` (the
@@ -179,9 +203,9 @@ fn item_macro_regions(container: AstNode<'_>, source: &str, out: &mut Vec<MacroR
             let body_start = byte(span.start_byte);
             let head = source.get(start..body_start).unwrap_or_default();
             let is_brace = text.starts_with('{') && text.ends_with('}');
-            let is_thread_local_paren = text.starts_with('(')
-                && text.ends_with(')')
-                && head.trim().ends_with("thread_local!");
+            let is_thread_local = head.trim().ends_with("thread_local!");
+            let is_thread_local_paren =
+                text.starts_with('(') && text.ends_with(')') && is_thread_local;
             if body.kind_id() == ks.token_tree
                 && (is_brace || is_thread_local_paren)
                 && head.is_ascii()
@@ -205,6 +229,7 @@ fn item_macro_regions(container: AstNode<'_>, source: &str, out: &mut Vec<MacroR
                     body_end: inner_end,
                     end,
                     extra_blanks,
+                    is_thread_local,
                 });
             }
         } else if kind == ks.mod_item || kind == ks.impl_item || kind == ks.trait_item {
@@ -471,15 +496,66 @@ fn normalize_return_self(peeled: &mut Ty, fallback_self: &str) {
     }
 }
 
+/// Returns the protobuf package an inline module's body mounts generated code for:
+/// `tonic::include_proto!("user.v1")`, or `include!(concat!(env!("OUT_DIR"), "/user.v1.rs"))`.
+fn include_proto_package(body: AstNode<'_>, src: &str) -> Option<String> {
+    let ks = kinds();
+    body.named_children().find_map(|item| {
+        let invocation = if item.kind_id() == ks.expression_statement {
+            item.named_child(0)?
+        } else {
+            item
+        };
+        if invocation.kind_id() != ks.macro_invocation {
+            return None;
+        }
+        let text = invocation.text(src);
+        let (path, rest) = text.split_once('!')?;
+        let macro_name = path.trim().rsplit("::").next()?.trim();
+        let literal = |args: &str| -> Option<String> {
+            let start = args.find('"')?.saturating_add(1);
+            let len = args.get(start..)?.find('"')?;
+            Some(args.get(start..start.saturating_add(len))?.to_owned())
+        };
+        match macro_name {
+            "include_proto" => {
+                let package = literal(rest)?;
+                (!package.is_empty()
+                    && package
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.')))
+                .then_some(package)
+            }
+            "include" if rest.contains("OUT_DIR") => {
+                let last_quote = rest.rfind('"')?;
+                let head = rest.get(..last_quote)?;
+                let file = head.get(head.rfind('"')?.saturating_add(1)..)?;
+                let package = file.trim_start_matches('/').strip_suffix(".rs")?;
+                (!package.is_empty()
+                    && !package.contains('/')
+                    && package
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.')))
+                .then(|| package.to_owned())
+            }
+            _ => None,
+        }
+    })
+}
+
 /// Lowers an already-parsed Rust [`ParsedTree`] into a [`hir::File`].
 #[must_use]
 pub fn tree(_parsed: &ParsedTree, source: &str) -> hir::File {
-    parse_with(source, |raw| tree_raw(raw, source)).unwrap_or_default()
+    parse_with(source, |raw| tree_raw(raw, source, &[])).unwrap_or_default()
 }
 
 /// Lowers a `seated-tree` [`SeatedTree`] into a [`hir::File`] using cached integer kind IDs
 /// and reusable cursor traversals.
-fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
+fn tree_raw(
+    parsed: &SeatedTree<'_>,
+    source: &str,
+    thread_local_spans: &[(usize, usize)],
+) -> hir::File {
     let root = AstNode::new(parsed.root_node());
     let mut lowerer = Lowerer {
         src: source,
@@ -496,15 +572,26 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
         iter_tuple_items: BTreeMap::new(),
         macros: BTreeSet::new(),
         in_inline_mod: false,
+        attr_start: None,
         path_calls: BTreeSet::new(),
         mod_path: Vec::new(),
         mod_items: BTreeSet::new(),
+        block_path: Vec::new(),
+        block_items: BTreeSet::new(),
+        block_scopes: Vec::new(),
+        block_seq: 0,
+        block_decls: HashMap::new(),
         file_bindings: HashMap::new(),
         callable_bindings: Vec::new(),
         type_indices: HashMap::new(),
         free_callable_indices: HashMap::new(),
         method_callable_indices: HashMap::new(),
+        decls: body::infer::Decls::default(),
+        signatures: BTreeMap::new(),
+        receiver_types: BTreeMap::new(),
+        thread_local_spans: thread_local_spans.to_vec(),
     };
+    lowerer.collect_decls(root);
     let mut found = ModItems::default();
     collect_mod_items(root, source, (&mut Vec::new(), Some(false)), &mut found);
     let is_pub_reexported = |qualified: &str| -> bool {
@@ -530,7 +617,105 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
         }
     }
     lowerer.items(root, &Scope::default(), false);
+    lowerer.module_initializers(root);
     lowerer.finish()
+}
+
+/// Whether `node` contains a call or a macro invocation.
+fn contains_call(node: AstNode<'_>) -> bool {
+    let ks = kinds();
+    let kind = node.kind_id();
+    kind == ks.call_expression
+        || kind == ks.macro_invocation
+        || node.named_children().any(contains_call)
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the file-level passes run after item lowering sit next to their driver"
+)]
+impl Lowerer<'_> {
+    /// Whether the initializer `value` names a function of this file as a value
+    /// (`= helper`, `= [add, sub]`).
+    fn names_local_fn(&self, value: AstNode<'_>) -> bool {
+        (value.kind_id() == kinds().identifier && self.ctx.local_fns.contains(value.text(self.src)))
+            || value
+                .named_children()
+                .any(|child| self.names_local_fn(child))
+    }
+
+    /// Gives the calls in the initializers of the file's `const` and `static` items (and of
+    /// the associated constants of its `impl` blocks) a caller: the file's `module_init`
+    /// initializer callable ([`Callable::is_initializer`]), one per file as in every other
+    /// language. The code runs when the item is first evaluated (`static`, `LazyLock`,
+    /// `thread_local!`) or wherever the constant is used; it has no function of its own.
+    ///
+    /// Items of inline modules are left out: their names resolve in the module, which the
+    /// file-level walk here does not model.
+    fn module_initializers(&mut self, root: AstNode<'_>) {
+        let ks = kinds();
+        let fs = field_ids();
+        let mut values = Vec::new();
+        for item in root.named_children() {
+            let kind = item.kind_id();
+            if kind == ks.const_item || kind == ks.static_item {
+                values.push(item);
+            } else if kind == ks.impl_item {
+                values.extend(
+                    item.child_by_field_id(fs.body)
+                        .into_iter()
+                        .flat_map(AstNode::named_children)
+                        .filter(|member| member.kind_id() == ks.const_item),
+                );
+            } else if kind == ks.macro_invocation
+                && item
+                    .child_by_field_id(fs.macro_kw)
+                    .is_some_and(|name| name.text(self.src).ends_with("thread_local"))
+            {
+                values.push(item);
+            } else {
+                // Other items run nothing when the module is initialized.
+            }
+        }
+        values.retain(|item| {
+            let init = if item.kind_id() == ks.macro_invocation {
+                Some(*item)
+            } else {
+                item.child_by_field_id(fs.value)
+            };
+            // A block holding items (`const _: () = { impl .. };`) is lowered as items.
+            init.is_some_and(|value| {
+                value.kind_id() != ks.block && (contains_call(value) || self.names_local_fn(value))
+            }) && !item.text(self.src).contains("Self")
+        });
+        let (Some(first), Some(last)) = (values.first(), values.last()) else {
+            return;
+        };
+        let (first_span, last_span) = (first.span(), last.span());
+        let span = Span::new(
+            first_span.start_line,
+            last_span.end_line,
+            first_span.start_byte,
+            last_span.end_byte,
+        );
+        let callable_idx = self.hir.callables.len();
+        self.hir.callables.push(Callable::module_init(span));
+        let scope = Scope::default();
+        for item in values {
+            let item_span = item.span();
+            let mut walker =
+                BodyWalker::new(self, callable_idx, &scope, item_span, BTreeSet::new());
+            if item.kind_id() == ks.macro_invocation {
+                walker.walk(item, item_span);
+            } else if let Some(value) = item.child_by_field_id(fs.value) {
+                // `static HOOK: fn() = helper;` names the function it holds.
+                walker.note_fn_reference(value);
+                walker.walk(value, item_span);
+            } else {
+                // Filtered above: every kept item has an initializer.
+            }
+        }
+    }
 }
 
 /// A lowered Rust type.
@@ -660,6 +845,12 @@ pub(crate) struct Scope {
     pub(crate) nested_fns: BTreeMap<String, String>,
     /// The trait a non-blanket trait `impl` implements (`Offset` for `impl Offset for str`).
     pub(crate) impl_trait: Option<String>,
+    /// Whether the enclosing `impl` block targets a reference (`impl Add for &V`).
+    pub(crate) owner_is_ref: bool,
+    /// `true` when the item is exported over the C ABI (`#[no_mangle]` / `#[export_name]`).
+    pub(crate) is_c_exported: bool,
+    /// Explicit C-ABI exported symbol name when different from the Rust function name.
+    pub(crate) c_abi_export: Option<String>,
 }
 
 impl Scope {
@@ -699,6 +890,8 @@ pub(crate) struct ImplInfo {
     pub(crate) owner: String,
     /// The generic parameter the block is a blanket impl over (`impl<T> Tr for T`).
     pub(crate) blanket_param: Option<String>,
+    /// Whether the `impl` target type is a reference (`&T` / `&mut T`).
+    pub(crate) owner_is_ref: bool,
 }
 
 /// Lowering state for one file.
@@ -739,6 +932,9 @@ pub(crate) struct Lowerer<'src> {
     pub(crate) macros: BTreeSet<String>,
     /// Whether items are being lowered inside an inline `mod` body.
     pub(crate) in_inline_mod: bool,
+    /// The span of the first outer attribute (`#[inline]`, `#[cfg(..)]`, `#[test]`) of the
+    /// item about to be lowered: part of a function's definition, so its span starts there.
+    attr_start: Option<Span>,
     /// Module-qualified call paths (`super::take`) already given an [`Import`].
     path_calls: BTreeSet<String>,
     /// The inline `mod` bodies being lowered, outermost first (`["sinks"]`).
@@ -746,6 +942,17 @@ pub(crate) struct Lowerer<'src> {
     /// Functions and types declared in the file's inline `mod` bodies, qualified by their
     /// module path (`scalar.iadd`, `sinks.UTF8`).
     pub(crate) mod_items: BTreeSet<String>,
+    /// Active block/function scope path when lowering block-local items (`["local"]`,
+    /// `["local", "b1"]`), kept separate from `mod_path`.
+    pub(crate) block_path: Vec<String>,
+    /// Block-local types declared in the file, qualified by their block path (`local.Config`).
+    pub(crate) block_items: BTreeSet<String>,
+    /// Active lexical block scopes mapping short type names to block-qualified names.
+    pub(crate) block_scopes: Vec<(Span, BTreeMap<String, String>)>,
+    /// Monotonic counter for unique nested sub-block path segments (`b1`, `b2`, ...).
+    block_seq: u32,
+    /// Block-local `(owner, method_or_field)` return/field types for intra-block inference.
+    pub(crate) block_decls: HashMap<(String, String), Option<RTy>>,
     /// Indices into [`hir::File::bindings`] for file-level (`enclosing_callable == None`)
     /// bindings, keyed by binding name.
     file_bindings: HashMap<String, Vec<usize>>,
@@ -758,6 +965,17 @@ pub(crate) struct Lowerer<'src> {
     free_callable_indices: HashMap<String, usize>,
     /// First index in [`hir::File::callables`] for each `(owner_type, method_name)` pair.
     method_callable_indices: HashMap<String, HashMap<String, usize>>,
+    /// Types the file-level declarations spell, for the body type inference.
+    pub(crate) decls: body::infer::Decls,
+    /// The signatures the file states for other files ([`hir::signature_binding`]), by
+    /// binding name; `None` for a name declared more than once.
+    pub(crate) signatures: BTreeMap<String, Option<String>>,
+    /// The receiver types left to the workspace ([`hir::receiver_type_binding`]), by the
+    /// call's byte range: the binding's index and its text.
+    pub(crate) receiver_types: BTreeMap<(u32, u32), (usize, String)>,
+    /// Byte spans of unwrapped `thread_local!` invocations so `collect_decls` wraps their
+    /// statics in `LocalKey<T>`.
+    pub(crate) thread_local_spans: Vec<(usize, usize)>,
 }
 
 /// Returns `true` for std smart-pointer wrappers whose wrapper identity should be preserved
@@ -1129,6 +1347,18 @@ impl Lowerer<'_> {
         reason = "attaches assoc fields, trait impls, iter items, and synthesized imports"
     )]
     fn finish(mut self) -> hir::File {
+        for (name, text) in mem::take(&mut self.signatures) {
+            if let Some(type_name) = text {
+                let at = Span::new(1, 1, 0, 0);
+                self.push_binding(Binding::new(
+                    name,
+                    BindingSource::ExplicitType { type_name },
+                    None,
+                    at,
+                    at,
+                ));
+            }
+        }
         for (owner, field) in mem::take(&mut self.assoc_fields) {
             if let Some(decl) = self
                 .type_indices
@@ -1320,6 +1550,14 @@ impl Lowerer<'_> {
             return format!("{name}#ext");
         };
         if is_std_root(root) {
+            if matches!(module, [_, sub] if sub == "slice") && name == "Iter" {
+                let alias = self.external_module_qualifier("core::slice");
+                return format!("{alias}.Iter");
+            }
+            if matches!(module, [_, sub] if sub == "vec") && name == "IntoIter" {
+                let alias = self.external_module_qualifier("alloc::vec");
+                return format!("{alias}.IntoIter");
+            }
             self.note_external_root(root);
             return format!("{root}.{name}#ext");
         }
@@ -1358,10 +1596,58 @@ impl Lowerer<'_> {
     }
 
     /// Whether a lowered type string names a type of another crate: [`is_external_text`],
-    /// except for this file's inline-`mod` types (`h2_client.sealed_client.Sealed`), which
-    /// are dotted too.
+    /// except for this file's inline-`mod` types (`h2_client.sealed_client.Sealed`) and
+    /// block-local types (`local.Config`), which are dotted too.
     pub(crate) fn is_external(&self, text: &str) -> bool {
-        is_external_text(text) && !self.mod_items.contains(text)
+        is_external_text(text) && !self.mod_items.contains(text) && !self.block_items.contains(text)
+    }
+
+    /// `name` qualified by the active block path when lowering inside a function/const block
+    /// (`local.Config`), otherwise [`Self::mod_qualified`].
+    pub(crate) fn block_qualified(&self, name: &str) -> String {
+        if self.block_path.is_empty() {
+            self.mod_qualified(name)
+        } else {
+            format!("{}.{name}", self.block_path.join("."))
+        }
+    }
+
+    /// Resolves a bare type name against active enclosing `block_scopes` (innermost first).
+    pub(crate) fn resolve_block_type(&self, word: &str) -> Option<&str> {
+        self.block_scopes
+            .iter()
+            .rev()
+            .find_map(|(_, map)| map.get(word).map(String::as_str))
+    }
+
+    /// Allocates a unique nested sub-block segment (`b1`, `b2`, ...) for block-local items.
+    pub(crate) fn next_block_segment(&mut self) -> String {
+        self.block_seq = self.block_seq.saturating_add(1);
+        format!("b{}", self.block_seq)
+    }
+
+    /// Pre-registers direct `struct`/`enum`/`union`/`type`/`trait` children of `block` using
+    /// the current [`Self::block_path`], returning the `short -> qualified` scope map.
+    pub(crate) fn collect_block_types(&mut self, block: AstNode<'_>) -> BTreeMap<String, String> {
+        let ks = kinds();
+        let fs = field_ids();
+        let mut map = BTreeMap::new();
+        for child in block.named_children() {
+            let kind = child.kind_id();
+            if (kind == ks.struct_item
+                || kind == ks.enum_item
+                || kind == ks.union_item
+                || kind == ks.type_item
+                || kind == ks.trait_item)
+                && let Some(name_node) = child.child_by_field_id(fs.name)
+            {
+                let short = name_node.text(self.src).to_owned();
+                let qualified = self.block_qualified(&short);
+                let _: bool = self.block_items.insert(qualified.clone());
+                drop(map.insert(short, qualified));
+            }
+        }
+        map
     }
 
     /// `name` qualified by the inline `mod` bodies being lowered (`scalar.iadd` inside
@@ -1457,6 +1743,22 @@ impl Lowerer<'_> {
         ) else {
             return;
         };
+        if ty_node.kind_id() == kinds().function_type
+            && let Some(target) = node
+                .child_by_field_id(field_ids().value)
+                .and_then(|value| self.static_fn_item_target(value))
+        {
+            // RUST-10: `static HOOK: fn() -> i32 = local_helper;` holds that fn item, which
+            // `HOOK()` calls.
+            self.push_binding(Binding::new(
+                name.text(self.src).to_owned(),
+                BindingSource::FunctionValue { target },
+                None,
+                file_span,
+                node.span(),
+            ));
+            return;
+        }
         let scope = Scope::default();
         let mut ty = self.lower_type(ty_node, &scope);
         if !ty.text.is_empty()
@@ -1527,9 +1829,40 @@ impl Lowerer<'_> {
         }
     }
 
+    /// The callee spelling of a crate-internal fn item a `static`/`const` of fn-pointer type
+    /// is initialized with (`local_helper`, `a::helper` -> `self__a.helper` through a
+    /// synthesized import of the module), as a call of it would be spelled at file level.
+    fn static_fn_item_target(&mut self, value: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        if value.kind_id() == ks.identifier {
+            let name = value.text(self.src);
+            if is_type_like(name) {
+                return None;
+            }
+            if self.ctx.local_fns.contains(name) {
+                return Some(name.to_owned());
+            }
+            return self
+                .ctx
+                .is_internal_alias(name)
+                .then(|| self.ctx.internal_real_name(name).unwrap_or(name).to_owned());
+        }
+        if value.kind_id() != ks.scoped_identifier {
+            return None;
+        }
+        let segments = path_segments(value, self.src);
+        let (last, parents) = segments.split_last()?;
+        if is_type_like(last) {
+            return None;
+        }
+        let spec = self.ctx.module_path_spec(parents, self.in_inline_mod)?;
+        Some(format!("{}.{last}", self.external_module_qualifier(&spec)))
+    }
+
     /// Walks top-level, `mod`, `impl` or `trait` items.
     #[expect(
         clippy::too_many_lines,
+        clippy::cognitive_complexity,
         reason = "dispatches every Rust item kind in a module or impl container"
     )]
     fn items(&mut self, container: AstNode<'_>, scope: &Scope, in_test_mod: bool) {
@@ -1537,7 +1870,10 @@ impl Lowerer<'_> {
         let mut pending_test = false;
         let mut pending_cfg_test = false;
         let mut pending_macro_use = false;
-        let mut pending_path = false;
+        let mut pending_macro_export = false;
+        let mut pending_no_mangle = false;
+        let mut pending_export_name: Option<String> = None;
+        let mut pending_path: Option<String> = None;
         let mut pending_derives = Vec::new();
 
         if scope.owner.is_none() {
@@ -1559,9 +1895,16 @@ impl Lowerer<'_> {
             }
         }
 
+        let mut attr_start = None;
         for child in container.named_children() {
             let kind = child.kind_id();
+            if kind == ks.line_comment || kind == ks.block_comment {
+                // A comment between an item's attributes and the item (`#[test]` then
+                // `// note`) belongs to neither.
+                continue;
+            }
             if kind == ks.attribute_item {
+                attr_start = attr_start.or_else(|| Some(child.span()));
                 let text = child.text(self.src);
                 if is_cfg_test_attr(text) {
                     pending_cfg_test = true;
@@ -1570,14 +1913,26 @@ impl Lowerer<'_> {
                     pending_test = true;
                 }
                 pending_macro_use |= text.contains("macro_use");
-                pending_path |= text.contains("path =") || text.contains("path=");
+                pending_macro_export |= text.contains("macro_export");
+                pending_no_mangle |= is_no_mangle_attr(text);
+                if let Some(exported) = extract_attr_string_value(text, "export_name") {
+                    pending_export_name = Some(exported);
+                }
+                if text.contains("path =") || text.contains("path=") {
+                    pending_path = Some(text.split('"').nth(1).unwrap_or_default().to_owned());
+                }
                 extract_derive_paths(text, &mut pending_derives);
                 continue;
             }
+            self.attr_start = attr_start.take();
             let item_is_test = in_test_mod || pending_test || pending_cfg_test;
             let mod_is_test = in_test_mod || pending_cfg_test;
             let macro_use = mem::take(&mut pending_macro_use);
-            let has_path = mem::take(&mut pending_path);
+            let macro_export = mem::take(&mut pending_macro_export);
+            let item_no_mangle = mem::take(&mut pending_no_mangle);
+            let item_export_name = mem::take(&mut pending_export_name);
+            let path_attr = mem::take(&mut pending_path);
+            let has_path = path_attr.is_some();
             let derives = mem::take(&mut pending_derives);
             pending_test = false;
             pending_cfg_test = false;
@@ -1601,6 +1956,13 @@ impl Lowerer<'_> {
             } else if kind == ks.function_item {
                 let fn_scope = Scope {
                     is_test: item_is_test,
+                    is_c_exported: scope.owner.is_none()
+                        && (item_no_mangle || item_export_name.is_some()),
+                    c_abi_export: if scope.owner.is_none() {
+                        item_export_name
+                    } else {
+                        None
+                    },
                     ..scope.clone()
                 };
                 self.function(child, &fn_scope);
@@ -1617,7 +1979,13 @@ impl Lowerer<'_> {
                 if let Some(value) = child.child_by_field_id(field_ids().value)
                     && value.kind_id() == ks.block
                 {
+                    let seg = format!("_#L{}", child.span().start_line);
+                    self.block_path.push(seg);
+                    let scope_map = self.collect_block_types(value);
+                    self.block_scopes.push((value.span(), scope_map));
                     self.items(value, &Scope::default(), mod_is_test);
+                    drop(self.block_scopes.pop());
+                    drop(self.block_path.pop());
                 }
             } else if kind == ks.mod_item {
                 let name = child
@@ -1627,12 +1995,32 @@ impl Lowerer<'_> {
                 // Where macros are in textual scope. An out-of-line module's file is
                 // unknown under a `#[path]` or inside an inline module.
                 if body.is_some() || !(has_path || self.in_inline_mod) {
-                    self.hir.mod_decls.push(ModDecl::new(
-                        name.clone(),
-                        body.is_some(),
-                        macro_use,
-                        child.span(),
-                    ));
+                    let proto_package =
+                        body.and_then(|inline_body| include_proto_package(inline_body, self.src));
+                    self.hir.mod_decls.push(
+                        ModDecl::new(name.clone(), body.is_some(), macro_use, child.span())
+                            .with_include_proto(proto_package)
+                            .with_cfg_test(mod_is_test),
+                    );
+                } else {
+                    // A module whose file its name alone does not give: recorded under the
+                    // path that does ([`MOD_AT_PATH`], [`MOD_NESTED`]), a name no path
+                    // spells, so that the file of a test-only one is test code as any other
+                    // `#[cfg(test)] mod name;`'s is, and one also compiled outside tests is
+                    // known to be.
+                    let located = match &path_attr {
+                        Some(written) if !self.in_inline_mod && !written.is_empty() => {
+                            Some(format!("{MOD_AT_PATH}{written}"))
+                        }
+                        None => Some(format!("{MOD_NESTED}{}/{name}", self.mod_path.join("/"))),
+                        Some(_) => None,
+                    };
+                    if let Some(spec) = located {
+                        self.hir.mod_decls.push(
+                            ModDecl::new(spec, false, false, child.span())
+                                .with_cfg_test(mod_is_test),
+                        );
+                    }
                 }
                 if let Some(inline_body) = body {
                     let outer = mem::replace(&mut self.in_inline_mod, true);
@@ -1644,7 +2032,7 @@ impl Lowerer<'_> {
                     self.in_inline_mod = outer;
                 }
             } else if scope.owner.is_none() {
-                self.module_fallback_item(child, item_is_test);
+                self.module_fallback_item(child, item_is_test, macro_export);
             } else {
                 // Other items do not lower directly here.
             }
@@ -1652,11 +2040,11 @@ impl Lowerer<'_> {
     }
 
     /// Lowers module-level macro definitions, macro-declared types, and trait aliases.
-    fn module_fallback_item(&mut self, child: AstNode<'_>, item_is_test: bool) {
+    fn module_fallback_item(&mut self, child: AstNode<'_>, item_is_test: bool, macro_export: bool) {
         let ks = kinds();
         let kind = child.kind_id();
         if kind == ks.macro_definition {
-            self.macro_rules(child, item_is_test);
+            self.macro_rules(child, item_is_test, macro_export);
         } else if kind == ks.macro_invocation {
             self.macro_type_decls(child);
         } else if child.is_error() {
@@ -1669,7 +2057,7 @@ impl Lowerer<'_> {
     /// Emits `TypeDecl`s for `struct`/`enum` declarations inside item-level macro invocations.
     fn macro_type_decls(&mut self, node: AstNode<'_>) {
         for (is_enum, name) in macro_declared_types(node, self.src) {
-            let qualified = self.mod_qualified(&name);
+            let qualified = self.block_qualified(&name);
             if !self.type_indices.contains_key(&qualified) {
                 let ty_kind = if is_enum {
                     TypeKind::Enum
@@ -1694,7 +2082,7 @@ impl Lowerer<'_> {
         let Some((name, bound_paths)) = parse_trait_alias(node.text(self.src)) else {
             return;
         };
-        let qualified = self.mod_qualified(&name);
+        let qualified = self.block_qualified(&name);
         if self.type_indices.contains_key(&qualified) {
             return;
         }
@@ -1853,12 +2241,19 @@ impl Lowerer<'_> {
         let (Some(name), body_opt) = two_fields(node, fs.name, fs.body) else {
             return;
         };
-        let name_text = self.mod_qualified(name.text(self.src));
+        let name_text = self.block_qualified(name.text(self.src));
+        if !self.block_path.is_empty() {
+            let _: bool = self.block_items.insert(name_text.clone());
+        }
         let mut scope = self.generic_scope(node, outer, Some(&name_text));
         self.name_unbound_params(&mut scope);
         let mut fields = Vec::new();
         if let Some(body) = body_opt {
             self.field_list(body, "", &scope, &mut fields);
+            self.note_field_signatures((&name_text, node), body, "", &scope);
+            if !self.block_path.is_empty() {
+                self.record_block_struct_fields(&name_text, body, &scope);
+            }
         }
         let node_span = node.span();
         self.push_derived_traits(derives, node_span, &mut fields);
@@ -1945,7 +2340,10 @@ impl Lowerer<'_> {
         let (Some(name), body_opt) = two_fields(node, fs.name, fs.body) else {
             return;
         };
-        let name_text = self.mod_qualified(name.text(self.src));
+        let name_text = self.block_qualified(name.text(self.src));
+        if !self.block_path.is_empty() {
+            let _: bool = self.block_items.insert(name_text.clone());
+        }
         let mut scope = self.generic_scope(node, outer, Some(&name_text));
         self.name_unbound_params(&mut scope);
         let mut fields = Vec::new();
@@ -1958,6 +2356,7 @@ impl Lowerer<'_> {
                 {
                     let prefix = format!("{}#", variant_name.text(self.src));
                     self.field_list(payload, &prefix, &scope, &mut fields);
+                    self.note_field_signatures((&name_text, node), payload, &prefix, &scope);
                 }
             }
         }
@@ -1984,7 +2383,10 @@ impl Lowerer<'_> {
             return;
         };
         let ks = kinds();
-        let name_text = self.mod_qualified(name.text(self.src));
+        let name_text = self.block_qualified(name.text(self.src));
+        if !self.block_path.is_empty() {
+            let _: bool = self.block_items.insert(name_text.clone());
+        }
         let mut scope = self.generic_scope(node, outer, Some(&name_text));
         scope.owner = Some(name_text.clone());
         scope.self_text = Some(name_text.clone());
@@ -2184,7 +2586,7 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Extracts a top-level `type_item` alias (`type Foo = Bar;`).
+    /// Extracts a `type_item` alias (`type Foo = Bar;`).
     fn type_alias(&mut self, node: AstNode<'_>, outer: &Scope) {
         let fs = field_ids();
         let (Some(name), ty_node) = two_fields(node, fs.name, fs.type_kw) else {
@@ -2192,6 +2594,13 @@ impl Lowerer<'_> {
         };
         let scope = self.generic_scope(node, outer, None);
         let lowered = ty_node.map(|tn| self.lower_type(tn, &scope));
+        let qualified_name = self.block_qualified(name.text(self.src));
+        if !self.block_path.is_empty() {
+            let _: bool = self.block_items.insert(qualified_name.clone());
+        }
+        if let Some(target) = ty_node {
+            self.note_alias_signature((&qualified_name, node), target, &scope);
+        }
         let err_type = ty_node.and_then(|tn| self.result_err_type(tn, &scope, false));
         let node_span = node.span();
         // `type Result<T> = result::Result<T, Error>` depends on `Error`: the crate types
@@ -2275,7 +2684,7 @@ impl Lowerer<'_> {
             }
         });
         self.push_type(TypeDecl::new(
-            self.mod_qualified(name.text(self.src)),
+            qualified_name,
             TypeKind::Alias,
             type_params,
             fields,
@@ -2283,6 +2692,39 @@ impl Lowerer<'_> {
             alias_target,
             node_span,
         ));
+    }
+
+    /// Records field `RTy`s for a block-local struct so intra-block inference resolves them
+    /// without polluting file-level `Decls`.
+    fn record_block_struct_fields(&mut self, owner: &str, body: AstNode<'_>, scope: &Scope) {
+        let ks = kinds();
+        let fs = field_ids();
+        let mut pos: u32 = 0;
+        for child in body.named_children() {
+            let kind = child.kind_id();
+            if kind == ks.field_declaration {
+                if let (Some(field_name), Some(ty_node)) = two_fields(child, fs.name, fs.type_kw) {
+                    let ty = self.rty_type(ty_node, scope, None);
+                    drop(self.block_decls.insert(
+                        (owner.to_owned(), field_name.text(self.src).to_owned()),
+                        Some(ty),
+                    ));
+                }
+            } else if !(kind == ks.visibility_modifier
+                || kind == ks.attribute_item
+                || kind == ks.line_comment
+                || kind == ks.block_comment)
+            {
+                let ty = self.rty_type(child, scope, None);
+                drop(
+                    self.block_decls
+                        .insert((owner.to_owned(), pos.to_string()), Some(ty)),
+                );
+                pos = pos.saturating_add(1);
+            } else {
+                // Non-field child.
+            }
+        }
     }
 
     /// When a concrete alias (`type Concrete = GenericAlias<Arg>;`) targets a same-file
@@ -2355,12 +2797,27 @@ impl Lowerer<'_> {
         let Some(mut info) = impl_owner(node, self.src) else {
             return;
         };
-        // `impl Sink for UTF8` inside `mod sinks` is on that module's `sinks.UTF8`.
-        info.owner = self.mod_qualified(&info.owner);
-        let mut scope = self.generic_scope(node, &Scope::default(), None);
         let fs = field_ids();
         let (impl_type_node, impl_trait_node, impl_body_node) =
             three_fields(node, fs.type_kw, fs.trait_kw, fs.body);
+        // `impl Sink for UTF8` inside `mod sinks` is on that module's `sinks.UTF8`; inside a
+        // fn/const block, a bare single-segment name declared in that block resolves to `fn.Type`
+        // (never qualifying `crate::Foo` or external/file-level types).
+        if !self.block_path.is_empty()
+            && info.blanket_param.is_none()
+            && impl_type_node.is_some_and(|ty_node| {
+                let segs = path_segments(peel_impl_type(ty_node, self.src, &[]), self.src);
+                segs.len() == 1
+            })
+            && let Some(qualified) = self.resolve_block_type(&info.owner).map(str::to_owned)
+        {
+            info.owner = qualified;
+        } else {
+            info.owner = self.mod_qualified(&info.owner);
+        }
+        let mut scope = self.generic_scope(node, &Scope::default(), None);
+        scope.owner_is_ref = info.owner_is_ref;
+        let mut raw_impl_owner: Option<String> = None;
         let self_text = match info.blanket_param.as_deref() {
             Some(param) => scope
                 .generics
@@ -2384,14 +2841,42 @@ impl Lowerer<'_> {
                         .to_owned()
                 }),
         };
+        let normalized_self = normalize_impl_owner_path(&self_text);
+        let matches_hir_qualified = self
+            .hir
+            .types
+            .iter()
+            .any(|decl| decl.name == normalized_self);
         if info.blanket_param.is_none()
             && self_text.contains("::")
-            && self.ctx.local_types.contains(&info.owner)
             && !self.is_external(&self_text)
-            && impl_trait_node
-                .is_some_and(|tr| path_segments(tr, self.src).last() == Some(&info.owner))
+            && (matches_hir_qualified
+                || (self.ctx.local_types.contains(&info.owner)
+                    && impl_trait_node
+                        .is_some_and(|tr| path_segments(tr, self.src).last() == Some(&info.owner))))
         {
-            info.owner.clone_from(&self_text);
+            raw_impl_owner = Some(self_text.clone());
+            info.owner = normalized_self;
+        }
+        // RUST-6: `impl Describe for crate::a::Config` in a file that imports another
+        // `Config` (`use crate::b::Config`): the bare name would mean the import, so the
+        // owner keeps the path the impl names (normalized `a.Config` for node IDs).
+        let impl_path = impl_type_node
+            .map(|ty_node| self.lower_type(ty_node, &scope).text)
+            .filter(|text| {
+                text.contains("::")
+                    && text.split('<').next().unwrap_or(text).rsplit("::").next()
+                        == Some(info.owner.as_str())
+                    && !self.is_external(text)
+            });
+        if info.blanket_param.is_none()
+            && let Some(path) = impl_path
+            && !self.ctx.local_types.contains(&info.owner)
+            && self.ctx.is_internal_alias(&info.owner)
+        {
+            let raw = path.split('<').next().unwrap_or(&path);
+            raw_impl_owner = Some(raw.to_owned());
+            info.owner = normalize_impl_owner_path(raw);
         }
         scope.owner = Some(info.owner.clone());
         if info.blanket_param.is_none()
@@ -2426,7 +2911,7 @@ impl Lowerer<'_> {
                 .collect();
             self.impl_field_specializations(ty_node, &info.owner, &mut scope);
         }
-        scope.self_text = Some(self_text);
+        scope.self_text = Some(raw_impl_owner.unwrap_or(self_text));
         if let Some(param) = info.blanket_param.as_deref()
             && let Some(param_bounds) = scope.bounds.get(param).cloned()
         {
@@ -3050,7 +3535,7 @@ impl Lowerer<'_> {
     /// calls each transcriber spells (those not built from metavariables) as its calls.
     /// A macro named like a function of the file is skipped: a bare call could not tell
     /// the two namespaces apart.
-    fn macro_rules(&mut self, node: AstNode<'_>, is_test: bool) {
+    fn macro_rules(&mut self, node: AstNode<'_>, is_test: bool, is_macro_export: bool) {
         let Some(name_node) = node.child_by_field_id(field_ids().name) else {
             return;
         };
@@ -3070,6 +3555,11 @@ impl Lowerer<'_> {
                 static_return_types.push(static_ty);
             }
         });
+        let visibility = if is_macro_export {
+            Visibility::Public
+        } else {
+            Visibility::File
+        };
         let callable_idx = self.push_callable(
             Callable::new(
                 name.clone(),
@@ -3080,6 +3570,7 @@ impl Lowerer<'_> {
                 static_return_types,
                 node.span(),
             )
+            .with_visibility(visibility)
             .with_test(is_test),
         );
         let _: bool = self.macros.insert(name);
@@ -3243,6 +3734,48 @@ impl Lowerer<'_> {
             return;
         };
         let raw = token_tree.text(self.src);
+        if mac_name == "thread_local"
+            && let Some(synthetic) = body::infer::wrap_thread_local_mod(raw)
+        {
+            let ks = kinds();
+            let fs = field_ids();
+            let node_span = node.span();
+            let parsed_ok = parse_with(&synthetic, |parsed| {
+                let root_node = AstNode::new(parsed.root_node());
+                if root_node.has_error() {
+                    return false;
+                }
+                let Some(mod_body) = find_kind(root_node, ks.declaration_list) else {
+                    return false;
+                };
+                let mut emitted = false;
+                for child in mod_body.named_children() {
+                    if child.kind_id() == ks.static_item
+                        && let (Some(name_node), Some(ty_node)) =
+                            two_fields(child, fs.name, fs.type_kw)
+                    {
+                        let ty = body::lower_synthetic_type_text(
+                            &self.ctx,
+                            &self.block_scopes,
+                            ty_node.text(&synthetic),
+                        );
+                        self.push_typed_binding_in(
+                            name_node.text(&synthetic),
+                            &ty,
+                            None,
+                            file_span,
+                            node_span,
+                        );
+                        emitted = true;
+                    }
+                }
+                emitted
+            })
+            .unwrap_or(false);
+            if parsed_ok {
+                return;
+            }
+        }
         let inner = raw
             .strip_prefix(['(', '[', '{'])
             .and_then(|stripped| stripped.strip_suffix([')', ']', '}']))
@@ -3504,6 +4037,22 @@ impl Lowerer<'_> {
         let name = self.callable_name(scope_prefix_owner(&scope), short_name);
         let type_params = bounded_type_params(&own_type_params, &scope);
         let node_span = node.span();
+        // PIPE-10: the item's outer attributes (`#[inline]`, `#[cfg(..)]`, `#[test]`) are part
+        // of its definition, as Python decorators and Java annotations are, so an edit to them
+        // changes the function. Doc comments stay outside, like Java's Javadoc.
+        let def_span = self
+            .attr_start
+            .take()
+            .filter(|attr| attr.end_byte <= node_span.start_byte)
+            .map_or(node_span, |attr| {
+                Span::new(
+                    attr.start_line,
+                    node_span.end_line,
+                    attr.start_byte,
+                    node_span.end_byte,
+                )
+            });
+        let c_abi_export = scope.c_abi_export.clone().filter(|sym| sym != &name);
         let callable_idx = self.push_callable(
             Callable::new(
                 name.clone(),
@@ -3512,13 +4061,16 @@ impl Lowerer<'_> {
                 type_params,
                 params,
                 return_types,
-                node_span,
+                def_span,
             )
             .with_test(scope.is_test)
             // A trait's associated function (`fn from_error_kind(..) -> Self`) is not
             // static: `E::from_error_kind(..)` on a type parameter runs each implementer's.
             .with_static(!has_self && scope.owner.is_some() && !scope.in_trait)
             .with_consumes_self(consumes_self)
+            .with_owner_is_ref(scope.owner_is_ref && scope.owner.is_some())
+            .with_c_exported(scope.is_c_exported)
+            .with_c_abi_export(c_abi_export)
             .with_visibility(self.visibility(node, &scope))
             .with_body(body_opt.is_some())
             .with_implements(
@@ -3528,6 +4080,18 @@ impl Lowerer<'_> {
                     .filter(|_| scope.owner.is_some() && scope.fn_prefix.is_none()),
             ),
         );
+        self.note_fn_signature(node, &scope, callable_idx);
+        if let Some(owner) = scope.owner.as_deref()
+            && self.block_items.contains(owner)
+        {
+            let key = (owner.to_owned(), short_name.to_owned());
+            if self.block_decls.contains_key(&key) {
+                drop(self.block_decls.insert(key, None));
+            } else {
+                let ret = ret_node.map_or(RTy::Unit, |ret| self.rty_type(ret, &scope, None));
+                drop(self.block_decls.insert(key, Some(ret)));
+            }
+        }
 
         let Some(body) = body_opt else {
             return;
@@ -3717,6 +4281,22 @@ impl Lowerer<'_> {
                 .as_deref()
                 .map_or_else(|| peeled.text.clone(), |elem| elem.text.clone())
         };
+        // The `Option`/`Result` wrapping each tuple element (`(Option<Node>, u32)`), kept in
+        // the slots after the peeled elements so a destructured `Option` stays one.
+        let tuple_wrappers: Vec<String> = peeled
+            .tuple_elems
+            .iter()
+            .take(MAX_TUPLE_ELEMS)
+            .map(|elem| {
+                let last = elem.text.rsplit(['.', ':']).next().unwrap_or("");
+                let base = last.strip_suffix("#ext").unwrap_or(last);
+                if elem.elem.is_some() && matches!(base, "Option" | "Result") {
+                    base.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
         let mut tuple_elems: Vec<String> = if !peeled.tuple_elems.is_empty() {
             peeled
                 .tuple_elems
@@ -3801,7 +4381,12 @@ impl Lowerer<'_> {
         } else {
             // No error type and no tuple elements.
         }
+        let elem_count = tuple_elems.len();
         types.extend(tuple_elems);
+        if tuple_wrappers.len() == elem_count && tuple_wrappers.iter().any(|w| !w.is_empty()) {
+            types.resize(TUPLE_WRAPPER_SLOT, String::new());
+            types.extend(tuple_wrappers);
+        }
         types
     }
 
@@ -3839,8 +4424,7 @@ impl Lowerer<'_> {
         let segments = path_segments(node, self.src);
         let last = segments.last().map(String::as_str)?;
         let is_std_result = last == "Result";
-        let is_custom_result = !is_std_result && last.ends_with("Result");
-        if !is_std_result && !is_custom_result {
+        if !last.ends_with("Result") {
             return None;
         }
         let arg_list = node.child_by_field_id(field_ids().type_arguments)?;
@@ -3851,15 +4435,27 @@ impl Lowerer<'_> {
                 arg_kind != ks.lifetime && arg_kind != ks.type_binding && !ks.is_literal(arg_kind)
             })
             .collect();
-        let err = if is_std_result {
-            let [_, err_node] = args.as_slice() else {
-                return None;
-            };
+        let err = if is_std_result && let [_, err_node] = args.as_slice() {
             *err_node
-        } else if args.len() == 3 {
-            *args.get(2)?
-        } else if args.len() == 4 {
-            *args.get(3)?
+        } else if args.len() == 3
+            && let Some(&err_node) = args.get(2)
+        {
+            err_node
+        } else if args.len() == 4
+            && let Some(&err_node) = args.get(3)
+        {
+            err_node
+        } else if args.len() == 1 {
+            return self.hir.types.iter().find_map(|decl| {
+                (decl.kind == TypeKind::Alias && decl.name == last)
+                    .then(|| {
+                        decl.fields
+                            .iter()
+                            .find(|field| field.name.as_deref() == Some(ERR))
+                            .map(|field| field.type_name.clone())
+                    })
+                    .flatten()
+            });
         } else {
             return None;
         };
@@ -3892,7 +4488,9 @@ impl Lowerer<'_> {
                 is_test: outer.is_test,
                 ..Scope::default()
             };
+            let saved_block_path = mem::take(&mut self.block_path);
             self.function(node, &scope);
+            self.block_path = saved_block_path;
         } else if kind == ks.impl_item {
             self.impl_item(node, outer.is_test);
         } else if kind == ks.trait_item {
@@ -3901,6 +4499,8 @@ impl Lowerer<'_> {
             self.struct_item(node, &Scope::default(), &[]);
         } else if kind == ks.enum_item {
             self.enum_item(node, &Scope::default(), &[]);
+        } else if kind == ks.type_item {
+            self.type_alias(node, &Scope::default());
         } else {
             // Other body items are not lowered here.
         }
@@ -3935,6 +4535,19 @@ impl Lowerer<'_> {
         scope_span: Span,
         span: Span,
     ) {
+        self.push_typed_binding_in(name, ty, Some(callable_idx), scope_span, span);
+    }
+
+    /// Emits a binding with an explicit type plus its synthetic `#elem` companions under
+    /// `enclosing_callable` (`None` at file scope).
+    pub(crate) fn push_typed_binding_in(
+        &mut self,
+        name: &str,
+        ty: &Ty,
+        enclosing_callable: Option<usize>,
+        scope_span: Span,
+        span: Span,
+    ) {
         let mut current = Some(ty);
         let mut binding_name = name.to_owned();
         let mut depth: u8 = 0;
@@ -3955,7 +4568,7 @@ impl Lowerer<'_> {
                     Binding::new(
                         binding_name.clone(),
                         source,
-                        Some(callable_idx),
+                        enclosing_callable,
                         scope_span,
                         span,
                     )
@@ -3971,7 +4584,7 @@ impl Lowerer<'_> {
                     BindingSource::ExplicitType {
                         type_name: key_ty.text.clone(),
                     },
-                    Some(callable_idx),
+                    enclosing_callable,
                     scope_span,
                     span,
                 ));
@@ -3983,7 +4596,7 @@ impl Lowerer<'_> {
                         BindingSource::ExplicitType {
                             type_name: elem_ty.text.clone(),
                         },
-                        Some(callable_idx),
+                        enclosing_callable,
                         scope_span,
                         span,
                     ));
@@ -3999,7 +4612,7 @@ impl Lowerer<'_> {
                 BindingSource::ExplicitType {
                     type_name: err_ty.clone(),
                 },
-                Some(callable_idx),
+                enclosing_callable,
                 scope_span,
                 span,
             ));
@@ -4415,14 +5028,16 @@ impl Lowerer<'_> {
             .and_then(|ret| {
                 let lowered_ret = self.lower_type(ret, scope);
                 refs.extend(lowered_ret.refs.clone());
-                let full_text = lowered_ret.text.clone();
+                let full_text = self.unmark_generic_return(lowered_ret.text.clone(), scope);
                 let peeled = unwrap_fallible(lowered_ret);
-                let elem_text = peeled
+                let peeled_text = self.unmark_generic_return(peeled.text.clone(), scope);
+                let elem_raw = peeled
                     .elem
                     .as_deref()
                     .map_or_else(|| peeled.text.clone(), |elem| elem.text.clone());
+                let elem_text = self.unmark_generic_return(elem_raw, scope);
                 let err_text = self.result_err_type(ret, scope, true);
-                format_fn_return(&full_text, &peeled.text, &elem_text, err_text.as_deref())
+                format_fn_return(&full_text, &peeled_text, &elem_text, err_text.as_deref())
             });
         let params_joined = param_texts.join(", ");
         let text = ret_suffix.map_or_else(
@@ -4533,6 +5148,20 @@ impl Lowerer<'_> {
             }
             if let Some(ty) = scope.generic_ty(name) {
                 return ty;
+            }
+            if let Some(qualified) = self.resolve_block_type(name).map(str::to_owned) {
+                refs.push(qualified.clone());
+                let map_key = map_key_type(&qualified, &args);
+                let elem = container_elem(&qualified, args);
+                return Ty {
+                    text: qualified,
+                    elem,
+                    map_key,
+                    tuple_elems: Vec::new(),
+                    err,
+                    refs,
+                    bounds: Vec::new(),
+                };
             }
             let real_wrapper_name = self.ctx.external_real_name(name).unwrap_or(name);
             let is_std_wrapper = is_transparent_wrapper(real_wrapper_name)
@@ -4801,11 +5430,7 @@ fn format_fn_return(
     elem_text: &str,
     err_text: Option<&str>,
 ) -> Option<String> {
-    if full_text.is_empty()
-        || full_text == "#unknown"
-        || full_text == "tuple#builtin"
-        || full_text.ends_with("#generic")
-    {
+    if full_text.is_empty() || full_text == "#unknown" || full_text == "tuple#builtin" {
         return None;
     }
     if let Some(err_ty) = err_text {
@@ -5016,7 +5641,7 @@ struct ModItems {
     /// Types in private inline `mod` bodies (`mod imp { pub struct Foo; }`), kept bare when
     /// publicly re-exported at file scope (`pub use imp::Foo;` / `pub use imp::*;`).
     hidden_types: BTreeSet<String>,
-    /// Functions only this file can name, qualified and bare (`scalar.iadd`, `iadd`).
+    /// Functions of inline modules, qualified and bare (`scalar.iadd`, `iadd`).
     hidden_fns: Vec<(String, String)>,
     /// How many free functions of the file (in any module) carry each bare name.
     fn_counts: BTreeMap<String, u32>,
@@ -5027,13 +5652,13 @@ struct ModItems {
 }
 
 /// Collects the types declared in the inline `mod` bodies under `node`, qualified by their
-/// module path (`sinks.UTF8`), and the functions of those only this file can name (under a
-/// `mod` without `pub`: `scalar.iadd`); the lowerer qualifies such a function only when
-/// another free function of the file shares its name, so a unique name keeps typing chains. A function of a `pub` inline module keeps its bare
-/// name, as other files call it through a module path (`$crate::__private::format_err`)
-/// that the core maps to this file, not into the module. An item of a `#[cfg(test)]`
-/// module keeps its bare name too: test nodes are named as written (`test_top`), and other
-/// files import its helpers by name (`use crate::tests::TempDir`).
+/// module path (`sinks.UTF8`), and the functions of every inline module (`scalar.iadd`,
+/// `v2.setup`, `tests.setup`); the lowerer qualifies such a function only when another free
+/// function of the file shares its name, so a unique name keeps typing chains. Other files
+/// reach a qualified one through its module path (`crate::lib::v2::setup`, `use
+/// crate::tests::setup`), which the core resolves into the inline module of the file. A type
+/// of a `#[cfg(test)]` module keeps its bare name: other files import its helpers by name
+/// (`use crate::tests::TempDir`).
 fn collect_mod_items(
     node: AstNode<'_>,
     src: &str,
@@ -5087,7 +5712,11 @@ fn collect_mod_items(
             {
                 let count = out.fn_counts.entry(name_text.clone()).or_default();
                 *count = count.saturating_add(1);
-                if hidden == Some(true) && !path.is_empty() {
+                // RUST-1: a function of an inline module is qualified by its module path when
+                // its bare name is shared, so a production `setup()` never reaches the test
+                // module's (or `pub mod v2`'s) `setup`. Other files reach it through
+                // `crate::lib::v2::setup`, which the core resolves into the inline module.
+                if !path.is_empty() {
                     let qualified = format!("{}.{name_text}", path.join("."));
                     out.hidden_fns.push((qualified, name_text));
                 }
@@ -5217,12 +5846,13 @@ pub(crate) fn type_param_names(node: AstNode<'_>, src: &str) -> Vec<String> {
 /// `dyn Error`, and a blanket `impl<T: Bound> Tr for T` -> `Tr`.
 pub(crate) fn impl_owner(node: AstNode<'_>, src: &str) -> Option<ImplInfo> {
     let type_node = node.child_by_field_id(field_ids().type_kw)?;
+    let ks = kinds();
+    let owner_is_ref = type_node.kind_id() == ks.reference_type;
     let generics = type_param_names(node, src);
     let trait_name = node
         .child_by_field_id(field_ids().trait_kw)
         .and_then(|trait_node| path_segments(trait_node, src).last().cloned());
     let base = peel_impl_type(type_node, src, &generics);
-    let ks = kinds();
     let base_kind = base.kind_id();
     let owner = if base_kind == ks.dynamic_type || base_kind == ks.bounded_type {
         let dyn_trait = dyn_trait_name(base, src).unwrap_or_else(|| "dyn".to_owned());
@@ -5244,6 +5874,7 @@ pub(crate) fn impl_owner(node: AstNode<'_>, src: &str) -> Option<ImplInfo> {
             return Some(ImplInfo {
                 owner: trait_name.unwrap_or_else(|| name.clone()),
                 blanket_param: Some(name),
+                owner_is_ref,
             });
         }
         name
@@ -5253,7 +5884,22 @@ pub(crate) fn impl_owner(node: AstNode<'_>, src: &str) -> Option<ImplInfo> {
     Some(ImplInfo {
         owner,
         blanket_param: None,
+        owner_is_ref,
     })
+}
+
+/// Normalizes a module-qualified `impl` owner path (`crate::a::Config` -> `a.Config`,
+/// `sub::Foo` -> `sub.Foo`) for [`Callable::owner_type`].
+fn normalize_impl_owner_path(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    while let Some(rest) = trimmed
+        .strip_prefix("crate::")
+        .or_else(|| trimmed.strip_prefix("self::"))
+        .or_else(|| trimmed.strip_prefix("super::"))
+    {
+        trimmed = rest;
+    }
+    trimmed.replace("::", ".")
 }
 
 /// Normalizes a slice/array `impl` target (`[u8]`, `[T]`, `[u8; 4]`) into an owner name
@@ -5504,7 +6150,10 @@ fn collapse_spaces(text: &str) -> String {
 mod tests {
     use uhdiff_hir::hir::{BindingSource, CallableKind, TypeKind};
 
-    use super::file;
+    // These tests pin the chain model: the names a receiver gets where expression typing
+    // has nothing to say (a type declared in another file). Expression typing has its own
+    // tests in `infer.rs`, `std_sigs.rs` and `tests/synthetic_rust.rs`.
+    use crate::body::infer::chain_model_file as file;
 
     #[test]
     fn extracts_rust_imports_types_impls_bindings_and_calls() {
@@ -5634,7 +6283,7 @@ mod tests {
             hir.callables
                 .iter()
                 .any(|callable| callable.name == "provide"
-                    && callable.owner_type.as_deref() == Some("Hidden"))
+                    && callable.owner_type.as_deref() == Some("_#L12.Hidden"))
         );
 
         let try_grow = hir
@@ -5781,7 +6430,8 @@ mod tests {
 mod import_tests {
     use uhdiff_hir::hir::BindingSource;
 
-    use super::file;
+    // As in `tests` above: the chain model alone.
+    use crate::body::infer::chain_model_file as file;
     use crate::context::internal_import_candidates;
 
     #[test]
@@ -5807,7 +6457,42 @@ mod import_tests {
             .map(|call| (call.qualifier.as_deref(), call.callee.as_str()))
             .collect();
         assert!(calls.contains(&(Some("helper::searcher::MmapChoice"), "auto")));
-        assert!(calls.contains(&(Some("std"), "take")));
+        // A std path keeps its module (`std::mem`, aliased `std__mem`), not the crate root.
+        assert!(calls.contains(&(Some("std__mem"), "take")));
+        assert!(!calls.contains(&(Some("std"), "take")));
+    }
+
+    /// XL3-2: `use pb::x_client::XClient;` through a module that includes generated code
+    /// is an import (spelled from the file module), as `use crate::pb::..` is; a path
+    /// through an ordinary inline module names an item of this file and is none.
+    #[test]
+    fn a_use_through_a_generated_inline_module_is_an_import() {
+        let source = concat!(
+            "pub mod pb { tonic::include_proto!(\"chat.v1\"); }\n",
+            "mod plain { pub struct Local; pub mod deep { pub struct Deeper; } }\n",
+            "use pb::chat_client::ChatClient;\n",
+            "use pb::Msg;\n",
+            "use plain::Local;\n",
+            "use plain::deep::Deeper;\n",
+            "fn run() {}\n",
+        );
+        let hir = file(source).expect("valid Rust should extract");
+        let imports: Vec<_> = hir
+            .imports
+            .iter()
+            .map(|import| (import.path.as_str(), import.symbol.as_deref()))
+            .collect();
+        assert!(
+            imports.contains(&("self::pb::chat_client", Some("ChatClient"))),
+            "{imports:?}"
+        );
+        assert!(imports.contains(&("self::pb", Some("Msg"))), "{imports:?}");
+        assert!(
+            !imports
+                .iter()
+                .any(|(_, symbol)| matches!(*symbol, Some("Local" | "Deeper"))),
+            "{imports:?}"
+        );
     }
 
     #[test]
@@ -6089,9 +6774,11 @@ mod import_tests {
             .iter()
             .map(|call| (call.qualifier.as_deref(), call.span.start_line))
             .collect();
+        // Inside `mod a` the renamed import is spelled by its full path (bound by a
+        // synthesized import), so no same-named item of the file can capture it.
         assert_eq!(
             qualifiers,
-            [(Some("Thing"), 3), (Some("Run"), 5)],
+            [(Some("crate__x__Thing"), 3), (Some("Run"), 5)],
             "outside `mod a`, `Run` is not its alias"
         );
     }
@@ -6115,7 +6802,33 @@ mod import_tests {
             .filter(|call| call.callee == "string")
             .map(|call| call.span.start_line)
             .collect();
-        assert_eq!(bare, [5], "a call through a closure parameter names no fn");
+        // The call through the parameter is recorded too (RUST3-2: never dropped), with the
+        // parameter declared as a local of unknown type over the closure only, so that the
+        // core reports a call through a local value and never reaches `fn string`.
+        assert_eq!(bare, [3, 5]);
+        let locals: Vec<_> = hir
+            .bindings
+            .iter()
+            .filter(|binding| binding.name == "string")
+            .map(|binding| {
+                (
+                    binding.source.clone(),
+                    binding.scope_span.start_line,
+                    binding.scope_span.end_line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            locals,
+            [(
+                BindingSource::ExplicitType {
+                    type_name: "#unknown".to_owned()
+                },
+                3,
+                3
+            )],
+            "a call through a closure parameter names no fn"
+        );
     }
 
     #[test]
@@ -6177,12 +6890,14 @@ mod import_tests {
             imports,
             [
                 ("self", Some("helper"), true, 4),
+                ("self::tests::inner", Some("f"), true, 5),
                 ("crate::error", None, true, 2),
                 ("self::streaming", None, true, 3),
                 ("crate::character::complete", None, true, 7),
+                ("self::x", None, true, 11),
                 ("crate::y", None, true, 12),
             ],
-            "`super` of a top-level inline mod is the file module; other `self`/`super` drop"
+            "every `self`/`super` path of an inline mod is spelled from the file module"
         );
     }
 
@@ -8984,6 +9699,33 @@ fn exercise(
                 |binding| binding.name == "LOCAL_INNER" && binding.enclosing_callable.is_some()
             ),
             "function-local static should emit a local binding"
+        );
+    }
+
+    /// XL-3: an inline module mounting tonic/prost generated code records the protobuf
+    /// package, so the index can bridge it to the `.proto` declarations.
+    #[test]
+    fn inline_mod_records_include_proto_package() {
+        let source = r#"
+pub mod pb { tonic::include_proto!("user.v1"); }
+pub mod raw { include!(concat!(env!("OUT_DIR"), "/billing.v2.rs")); }
+pub mod plain { pub fn f() {} }
+pub mod other { include!("local.rs"); }
+"#;
+        let hir = file(source).expect("valid Rust should extract");
+        let mounts: Vec<(&str, Option<&str>)> = hir
+            .mod_decls
+            .iter()
+            .map(|decl| (decl.name.as_str(), decl.include_proto.as_deref()))
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                ("pb", Some("user.v1")),
+                ("raw", Some("billing.v2")),
+                ("plain", None),
+                ("other", None),
+            ]
         );
     }
 }

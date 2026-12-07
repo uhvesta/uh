@@ -1,0 +1,4 @@
+test/**
+render/**
+.gitignore
+**/*.map

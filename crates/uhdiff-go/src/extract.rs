@@ -1,11 +1,13 @@
 //! Lowers a parsed Go CST into the language-agnostic [`hir::File`].
 
+use core::ops::Range;
 use core::{iter, mem};
 
 use seated_tree::SeatedTree;
+use uhdiff_hir::edge::PossibleReason;
 use uhdiff_hir::hir::{
     self, Binding, BindingSource, Callable, CallableKind, Field, Import, MethodSig, Param,
-    TypeDecl, TypeKind, Visibility,
+    ReturnedValue, TypeDecl, TypeKind, Visibility,
 };
 use uhdiff_hir::parse::treesitter::{ParseError, ParsedTree, Span};
 
@@ -13,7 +15,9 @@ use crate::ast::{
     AstNode, any_named_child, fields, for_each_named_child, func_parts, kinds, parse_with,
     three_fields, two_fields,
 };
-use crate::body;
+use uhdiff_hir::language::Adapter as _;
+
+use crate::{body, build_tags, cgo, flow, stdlib};
 
 // Declared here, not in `lib.rs`, so the module stays private to extraction.
 #[path = "evidence.rs"]
@@ -42,6 +46,10 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
     let root = AstNode::new(parsed.root_node());
     let file_span = root.span();
     let ks = kinds();
+    // Package-level `var`/`const` declarations with the range of `hir.calls` each produced.
+    let mut init_decls: Vec<(AstNode<'_>, usize, usize)> = Vec::new();
+    // Function literals stored in package-level variables, with their callables.
+    let mut literals: Vec<(Span, usize)> = Vec::new();
 
     for_each_named_child(root, |child| {
         let kind_id = child.kind_id();
@@ -53,7 +61,19 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
             extract_type_decl(child, source, &mut hir.types);
             declare_interface_methods(child, source, &mut hir);
         } else if kind_id == ks.var_declaration || kind_id == ks.const_declaration {
+            let first = hir.calls.len();
+            let first_binding = hir.bindings.len();
             body::walk_node(child, source, None, file_span, &mut hir);
+            if kind_id == ks.var_declaration {
+                literals.extend(literal_functions(
+                    child,
+                    source,
+                    first..hir.calls.len(),
+                    first_binding,
+                    &mut hir,
+                ));
+            }
+            init_decls.push((child, first, hir.calls.len()));
         } else if kind_id == ks.function_declaration {
             extract_function(child, source, &mut hir);
         } else if kind_id == ks.method_declaration {
@@ -63,6 +83,11 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
         }
     });
 
+    cgo::extract(root, source, file_span, &mut hir);
+    attach_module_init(&mut hir, &init_decls, &literals, source);
+    // Before the literal locals are told apart from package-level values by their scope.
+    keep_package_reassignments(&mut hir, file_span);
+    scope_literal_locals(&mut hir, file_span);
     expand_stdlib_embeds(&mut hir);
     complete_interfaces(&mut hir.types);
     let type_params: Vec<Vec<String>> = hir
@@ -78,8 +103,10 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
         })
         .collect();
     constrain_receiver_type_params(&mut hir);
+    method_expression_arities(&mut hir);
     bind_function_aliases(&mut hir);
     drop_any_conversions(&mut hir);
+    drop_package_type_conversions(&mut hir);
     erase_array_lengths(&mut hir);
     body::type_shaped_receivers(&mut hir, &type_params);
     if hir.bindings.iter().any(|binding| {
@@ -91,7 +118,310 @@ fn tree_raw(parsed: &SeatedTree<'_>, source: &str) -> hir::File {
         body::map_range_keys(root, source, &mut hir);
     }
     evidence::collect(root, source, &mut hir);
+    if build_tags::never_builds(source) {
+        // The go tool leaves the file out of its package (it is run alone, `go run gen.go`):
+        // its functions are visible only to itself, and it never mutates or exports into
+        // other files/packages.
+        for callable in &mut hir.callables {
+            callable.visibility = Visibility::File;
+        }
+        hir.bindings.retain(|binding| {
+            !binding.name.starts_with(hir::GO_PKG_VAR_SET_PREFIX)
+                && !binding.name.starts_with(hir::GO_PKG_VAR_SET_IN_PREFIX)
+                && !binding.name.starts_with("{export}")
+        });
+    }
     hir
+}
+
+/// Gives the call sites and function references of package-level `var`/`const` initializers
+/// (`var conf = cfg.Load()`, the body of `var onExit = func() { cleanup() }`,
+/// `RunE: runRoot` in a composite literal) the file's `module_init` initializer as their
+/// caller ([`Callable::is_initializer`]): Go runs them when the package is initialized.
+///
+/// `module_init` spans the first through the last declaration holding one, and is only
+/// emitted when one does. The declarations' bindings stay package-scoped.
+fn attach_module_init(
+    hir: &mut hir::File,
+    decls: &[(AstNode<'_>, usize, usize)],
+    literals: &[(Span, usize)],
+    source: &str,
+) {
+    if decls.is_empty() {
+        return;
+    }
+    let init = hir.callables.len();
+    let mut holding: Vec<Span> = Vec::new();
+    for &(decl, first, end) in decls {
+        let mut owns = false;
+        for call in hir.calls.get_mut(first..end).into_iter().flatten() {
+            if call.enclosing_callable.is_none() {
+                call.enclosing_callable = Some(init);
+                owns = true;
+            }
+        }
+        let before = hir.calls.len();
+        body::walk_function_references(decl, source, init, hir);
+        // A reference inside a stored function literal is made by that literal's callable.
+        for call in hir.calls.get_mut(before..).into_iter().flatten() {
+            if let Some(&(_, literal)) = literals.iter().find(|(span, _)| within(call.span, *span))
+            {
+                call.enclosing_callable = Some(literal);
+            } else {
+                owns = true;
+            }
+        }
+        if owns {
+            holding.push(decl.span());
+        }
+    }
+    let (Some(first), Some(last)) = (holding.first(), holding.last()) else {
+        return;
+    };
+    let span = Span::new(
+        first.start_line,
+        last.end_line,
+        first.start_byte,
+        last.end_byte,
+    );
+    hir.callables.push(Callable::module_init(span));
+}
+
+/// Whether `inner` lies within `outer`.
+const fn within(inner: Span, outer: Span) -> bool {
+    outer.start_byte <= inner.start_byte && inner.end_byte <= outer.end_byte
+}
+
+/// Makes each function literal a package-level `var` declaration stores under one name
+/// (`var noResync = func() time.Duration { return 0 }`) a function callable of that name: it
+/// is fully known code, run when the variable is called, not when the package is initialized.
+/// The calls (`calls`) and bindings (from `first_binding`) the walk of `decl` made inside the
+/// literal become the callable's, and the variable holds the callable as a function value, so
+/// `noResync()` reaches it (only possibly, if the variable is reassigned anywhere). A package
+/// never declares a function and a variable of one name. Returns each literal's span with its
+/// callable.
+fn literal_functions(
+    decl: AstNode<'_>,
+    source: &str,
+    calls: Range<usize>,
+    first_binding: usize,
+    hir: &mut hir::File,
+) -> Vec<(Span, usize)> {
+    let ks = kinds();
+    let fs = fields();
+    let mut specs: Vec<AstNode<'_>> = Vec::new();
+    for_each_named_child(decl, |child| {
+        if child.kind_id() == ks.var_spec {
+            specs.push(child);
+        } else if child.kind_id() == ks.var_spec_list {
+            for_each_named_child(child, |spec| {
+                if spec.kind_id() == ks.var_spec {
+                    specs.push(spec);
+                }
+            });
+        } else {
+            // Comment.
+        }
+    });
+    let mut literals = Vec::new();
+    for spec in specs {
+        let mut names: Vec<&str> = Vec::new();
+        for_each_named_child(spec, |child| {
+            if child.kind_id() == ks.identifier {
+                names.push(child.text(source));
+            }
+        });
+        let Some(value_list) = spec.child_by_field_id(fs.value) else {
+            continue;
+        };
+        let mut values: Vec<AstNode<'_>> = Vec::new();
+        for_each_named_child(value_list, |child| {
+            if child.kind_id() != ks.comment {
+                values.push(child);
+            }
+        });
+        if names.len() != values.len() {
+            continue;
+        }
+        for (name, literal) in names.into_iter().zip(values) {
+            if name == "_" || literal.kind_id() != ks.func_literal {
+                continue;
+            }
+            let parts = func_parts(literal);
+            let params = parts.parameters.map_or_else(Vec::new, |list| {
+                extract_params_with_types(list, source, &mut hir.types)
+            });
+            let return_types = parts.result.map_or_else(Vec::new, |res| {
+                extract_return_types_with_types(res, source, &mut hir.types)
+            });
+            let named_res = named_results_with_types(parts.result, source, &mut hir.types);
+            let shape = signature_shape(name, &params);
+            let span = literal.span();
+            let idx = hir.callables.len();
+            hir.callables.push(
+                Callable::new(
+                    name.to_owned(),
+                    CallableKind::Function,
+                    None,
+                    Vec::new(),
+                    params,
+                    return_types,
+                    span,
+                )
+                .with_visibility(shape.0)
+                .with_arity(shape.1, 0),
+            );
+            for call in hir.calls.get_mut(calls.clone()).into_iter().flatten() {
+                if call.enclosing_callable.is_none() && within(call.span, span) {
+                    call.enclosing_callable = Some(idx);
+                }
+            }
+            for binding in hir.bindings.get_mut(first_binding..).into_iter().flatten() {
+                if binding.enclosing_callable.is_none() && within(binding.scope_span, span) {
+                    binding.enclosing_callable = Some(idx);
+                } else if binding.enclosing_callable.is_none()
+                    && binding.name == name
+                    && binding.source
+                        == (BindingSource::FunctionValue {
+                            target: "<closure>".to_owned(),
+                        })
+                {
+                    binding.source = BindingSource::FunctionValue {
+                        target: name.to_owned(),
+                    };
+                } else {
+                    // Another declaration of the group.
+                }
+            }
+            if let Some(body_node) = parts.body {
+                let flow_res = flow::run(body_node, source, idx, hir);
+                extract_returned_values(body_node, source, idx, &named_res, &flow_res, hir);
+            }
+            // Its function references are recorded by [`attach_module_init`], which gives them
+            // this callable.
+            literals.push((span, idx));
+        }
+    }
+    literals
+}
+
+/// Gives the locals of function literals in package-level declarations (the `cmd` and `err`
+/// of `var rootCmd = &Command{Run: func(cmd *Command) { err := ... }}`) the file's
+/// `module_init` as their callable, which owns the literal's calls: walked without a
+/// callable they would be package-level values every function of the package sees. Without
+/// a `module_init` the literal has no calls those locals could type, so they are dropped.
+///
+/// Every package-level declaration is scoped to the whole file; a narrower scope is a
+/// literal's (its parameters, its body's blocks).
+fn scope_literal_locals(hir: &mut hir::File, file_span: Span) {
+    let init = hir
+        .callables
+        .iter()
+        .position(|callable| callable.is_initializer);
+    let in_literal =
+        |binding: &Binding| binding.enclosing_callable.is_none() && binding.scope_span != file_span;
+    match init {
+        Some(idx) => hir
+            .bindings
+            .iter_mut()
+            .filter(|binding| in_literal(binding))
+            .for_each(|binding| binding.enclosing_callable = Some(idx)),
+        None => hir.bindings.retain(|binding| !in_literal(binding)),
+    }
+}
+
+/// Fixes the argument counts of method expressions called directly (`Point.Scale(p, 2)`,
+/// `(*Point).Reset(&p)`) or through a local holding one (`f := Point.Scale; f(p, 2)`), which
+/// pass the receiver as an extra first argument, so the core's arity check compares the
+/// method's own parameters.
+///
+/// A call qualified by a name this file declares as a type, and binds to no value visible
+/// at the call, is a method expression: its count drops by one. A name the file neither
+/// binds nor imports nor declares (a type or a package-level variable of a sibling file),
+/// or an imported package's member (`pkg.T.M(..)` or `pkg.Var.M(..)`), may be either, so
+/// its call keeps no count.
+fn method_expression_arities(hir: &mut hir::File) {
+    let imported: Vec<String> = hir
+        .imports
+        .iter()
+        .filter_map(|import| {
+            import
+                .alias
+                .clone()
+                .or_else(|| implied_package_name(&import.path))
+        })
+        .collect();
+    let is_word =
+        |text: &str| !text.is_empty() && text.chars().all(|ch| ch == '_' || ch.is_alphanumeric());
+    // Receivers and parameters are bindings too.
+    let visible = |name: &str, owner: Option<usize>, at: Span| {
+        hir.bindings.iter().rev().find(|binding| {
+            let scope = binding.scope_span;
+            binding.name == name
+                && (binding.enclosing_callable.is_none()
+                    || binding.enclosing_callable == owner
+                        && (scope.start_byte..=scope.end_byte).contains(&at.start_byte)
+                        && at.end_byte <= scope.end_byte)
+        })
+    };
+    // The count a call whose method is selected from `qualifier` keeps: one less when
+    // `qualifier` is a type of this file, none when it may be a type or a value, unchanged
+    // (`None`) for a value.
+    let selected_from = |written: &str, owner: Option<usize>, at: Span, count: u32| {
+        let qualifier = written
+            .strip_prefix("(*")
+            .and_then(|inner| inner.strip_suffix(')'))
+            .unwrap_or(written);
+        if let Some((package, member)) = qualifier.split_once('.') {
+            return (imported.iter().any(|name| name == package) && is_word(member))
+                .then_some(None);
+        }
+        if !is_word(qualifier)
+            || visible(qualifier, owner, at).is_some()
+            || imported.iter().any(|name| name == qualifier)
+        {
+            return None;
+        }
+        if hir.types.iter().any(|decl| decl.name == qualifier) {
+            return Some(Some(count.saturating_sub(1)));
+        }
+        let declares_value = hir
+            .callables
+            .iter()
+            .any(|callable| callable.owner_type.is_none() && callable.name == qualifier);
+        // A call through a same-file function's result is not a method expression.
+        (!declares_value).then_some(None)
+    };
+    let mut adjusted: Vec<(usize, Option<u32>)> = Vec::new();
+    for (idx, call) in hir.calls.iter().enumerate() {
+        let Some(count) = call.arg_count.filter(|count| *count > 0) else {
+            continue;
+        };
+        if call.function_reference {
+            continue;
+        }
+        let owner = call.enclosing_callable;
+        // `Point.Scale(p, 2)`, or `f(p, 2)` through a local `f := Point.Scale` or package
+        // variable `var me = Point.Scale`.
+        let selector = call.qualifier.as_deref().or_else(|| {
+            let binding = visible(&call.callee, owner, call.span)?;
+            if let BindingSource::FieldAccess { expr } = &binding.source {
+                expr.rsplit_once('.').map(|(operand, _)| operand.trim())
+            } else {
+                None
+            }
+        });
+        if let Some(fixed) =
+            selector.and_then(|operand| selected_from(operand, owner, call.span, count))
+        {
+            adjusted.push((idx, fixed));
+        }
+    }
+    for (idx, count) in adjusted {
+        if let Some(call) = hir.calls.get_mut(idx) {
+            call.arg_count = count;
+        }
+    }
 }
 
 /// Turns aliases of a top-level function declared in the same file (`var Show = DefaultShow`,
@@ -103,7 +433,7 @@ fn bind_function_aliases(hir: &mut hir::File) {
     let functions: Vec<String> = hir
         .callables
         .iter()
-        .filter(|callable| callable.kind == CallableKind::Function)
+        .filter(|callable| callable.kind == CallableKind::Function && !callable.is_initializer)
         .map(|callable| callable.name.clone())
         .collect();
     let locals: Vec<(Option<usize>, String)> = hir
@@ -113,6 +443,9 @@ fn bind_function_aliases(hir: &mut hir::File) {
         .map(|binding| (binding.enclosing_callable, binding.name.clone()))
         .collect();
     for binding in &mut hir.bindings {
+        if binding.name.starts_with(hir::GO_PKG_VAR_SET_IN_PREFIX) {
+            continue;
+        }
         let BindingSource::Alias { target } = &binding.source else {
             continue;
         };
@@ -136,6 +469,429 @@ fn drop_any_conversions(hir: &mut hir::File) {
     }
     hir.calls
         .retain(|call| call.qualifier.is_some() || call.callee != "any");
+}
+
+/// Keeps the package-level reassignments the body walk recorded (`handler = c` inside a
+/// function, with no local of that name in scope: [`BindingSource::FunctionValue`] bindings
+/// at package level marked [`PossibleReason::ReassignableBinding`]) only where the value
+/// surely is a function, so the variable's other values join its possible targets
+/// (`var handler = a` then `func init() { handler = c }`: a call of `handler()` may run
+/// either): the file declares the variable as a function value, or the value names a function
+/// the file declares. Anything else (`count = n`) may be any variable and is dropped. Each
+/// kept one is in scope for the whole file, as a `var` declaration is.
+/// Whether `binding` is a package-level hook/reassignment marker (`{set}*`, `{set-in}*`,
+/// `{cgo}*`, `{export}*`) preserved unconditionally by [`keep_package_reassignments`].
+fn is_pkg_hook_binding(binding: &Binding) -> bool {
+    binding.enclosing_callable.is_none()
+        && (binding.name.starts_with(hir::GO_PKG_VAR_SET_PREFIX)
+            || binding.name.starts_with(hir::GO_PKG_VAR_SET_IN_PREFIX)
+            || binding.name.starts_with("{cgo}")
+            || binding.name.starts_with("{export}"))
+}
+
+/// Keeps package-level reassignments that may target a function variable, plus `{set}*` /
+/// `{set-in}*` / `{cgo}*` / `{export}*` bindings, and expands their scope to `file_span`.
+fn keep_package_reassignments(hir: &mut hir::File, file_span: Span) {
+    let is_reassignment = |binding: &Binding| {
+        binding.enclosing_callable.is_none()
+            && binding.possible == Some(PossibleReason::ReassignableBinding)
+            && !is_pkg_hook_binding(binding)
+    };
+    let file_functions: Vec<&str> = hir
+        .callables
+        .iter()
+        .filter(|callable| callable.owner_type.is_none() && !callable.is_initializer)
+        .map(|callable| callable.name.as_str())
+        .collect();
+    // A name bound to a value is an alias until [`bind_function_aliases`] sees a function.
+    let names_function = |source: &BindingSource| match source {
+        BindingSource::FunctionValue { target } | BindingSource::Alias { target } => {
+            file_functions.contains(&target.as_str())
+        }
+        BindingSource::ExplicitType { type_name: _ }
+        | BindingSource::FieldAccess { expr: _ }
+        | BindingSource::CallReturn {
+            expr: _,
+            return_index: _,
+        }
+        | BindingSource::CollectionElem { collection: _ }
+        | BindingSource::CollectionKey { collection: _ }
+        | BindingSource::Merged { targets: _ }
+        | BindingSource::OrFallback {
+            declared: _,
+            fallback: _,
+        }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => false,
+    };
+    let declared_function_values: Vec<String> = hir
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.enclosing_callable.is_none()
+                && !is_reassignment(binding)
+                && !is_pkg_hook_binding(binding)
+                && match &binding.source {
+                    BindingSource::FunctionValue { target: _ }
+                    | BindingSource::FieldAccess { expr: _ } => true,
+                    BindingSource::ExplicitType { type_name } => {
+                        type_name.trim_start().starts_with("func(")
+                    }
+                    BindingSource::Alias { target: _ } => names_function(&binding.source),
+                    BindingSource::CallReturn {
+                        expr: _,
+                        return_index: _,
+                    }
+                    | BindingSource::CollectionElem { collection: _ }
+                    | BindingSource::CollectionKey { collection: _ }
+                    | BindingSource::Merged { targets: _ }
+                    | BindingSource::OrFallback {
+                        declared: _,
+                        fallback: _,
+                    }
+                    | BindingSource::LambdaParam {
+                        call: _,
+                        arg_index: _,
+                        param_index: _,
+                        declared: _,
+                    } => false,
+                }
+        })
+        .map(|binding| binding.name.clone())
+        .collect();
+    let dropped: Vec<usize> = hir
+        .bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, binding)| {
+            is_reassignment(binding)
+                && !declared_function_values.contains(&binding.name)
+                && !names_function(&binding.source)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let mut at = 0_usize;
+    hir.bindings.retain(|_| {
+        let kept = dropped.binary_search(&at).is_err();
+        at = at.saturating_add(1);
+        kept
+    });
+    for binding in &mut hir.bindings {
+        if is_reassignment(binding)
+            || (binding.enclosing_callable.is_none()
+                && (binding.name.starts_with(hir::GO_PKG_VAR_SET_PREFIX)
+                    || binding.name.starts_with(hir::GO_PKG_VAR_SET_IN_PREFIX)))
+        {
+            binding.scope_span = file_span;
+        }
+    }
+}
+
+/// Removes `pkg.T(x)` "calls" that convert to a type `T` of an imported package: a conversion
+/// runs no code. Without type information `pkg.T(x)` reads as a call of a function `T`
+/// as well, so only what is knowable counts as a type: a standard-library type the library
+/// tables list ([`stdlib::is_type`]: `http.HandlerFunc(f)`, `time.Duration(n)`), or a name
+/// this file writes in a type position (`func f() pflag.NormalizedName`, a field, a
+/// parameter or a declared variable of that type). A package never declares a function and a
+/// type of one name, so either proves `pkg.T` a type. Any other `pkg.T(x)` stays a call. A
+/// function passed to a conversion (`http.HandlerFunc(fn)`) keeps its own function-reference
+/// site. A qualifier a local binding or parameter shadows is no package.
+fn drop_package_type_conversions(hir: &mut hir::File) {
+    let package_name = |import: &Import| match import.alias.as_deref() {
+        Some("_" | ".") => None,
+        Some(alias) => Some(alias.to_owned()),
+        None => import.path.rsplit('/').next().map(str::to_owned),
+    };
+    let packages: Vec<(String, &str)> = hir
+        .imports
+        .iter()
+        .filter_map(|import| Some((package_name(import)?, import.path.as_str())))
+        .collect();
+    if packages.is_empty() {
+        return;
+    }
+    let mut type_texts: Vec<&str> = Vec::new();
+    for decl in &hir.types {
+        type_texts.extend(decl.fields.iter().map(|field| field.type_name.as_str()));
+        for sig in &decl.method_sigs {
+            type_texts.extend(sig.param_types.iter().map(String::as_str));
+            type_texts.extend(sig.return_types.iter().map(String::as_str));
+        }
+        type_texts.extend(decl.alias_target.as_deref());
+    }
+    for callable in &hir.callables {
+        type_texts.extend(callable.params.iter().map(|param| param.type_name.as_str()));
+        type_texts.extend(callable.return_types.iter().map(String::as_str));
+    }
+    for binding in &hir.bindings {
+        if let BindingSource::ExplicitType { type_name } = &binding.source {
+            type_texts.push(type_name);
+        }
+    }
+    let mut written_types: Vec<(&str, &str)> = Vec::new();
+    for text in type_texts {
+        qualified_names(text, &mut written_types);
+    }
+    let conversions: Vec<usize> = hir
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| {
+            let Some(qualifier) = call.qualifier.as_deref() else {
+                return false;
+            };
+            if call.function_reference || call.is_property_access {
+                return false;
+            }
+            let Some(&(_, path)) = packages.iter().find(|(name, _)| name == qualifier) else {
+                return false;
+            };
+            let names_type = (crate::GoAdapter.is_stdlib_import(path)
+                && stdlib::is_type(path, &call.callee))
+                || written_types.contains(&(qualifier, call.callee.as_str()));
+            names_type && !shadows_package(hir, call, qualifier)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let mut converted: Vec<(String, String)> = conversions
+        .iter()
+        .filter_map(|&at| hir.calls.get(at))
+        .filter_map(|call| Some((call.qualifier.clone()?, call.callee.clone())))
+        .collect();
+    converted.sort_unstable();
+    converted.dedup();
+    let mut at = 0_usize;
+    hir.calls.retain(|_| {
+        let kept = conversions.binary_search(&at).is_err();
+        at = at.saturating_add(1);
+        kept
+    });
+    type_conversion_values(hir, &converted);
+}
+
+/// Spells every conversion `pkg.T(x)` of `converted` that an expression text holds (a
+/// binding's value, a call's receiver chain, an argument the core types) as the conversion
+/// form `(pkg.T)(_)`: its value has the type `pkg.T` (`hf := http.HandlerFunc(f);
+/// hf.ServeHTTP(..)` calls `net/http.HandlerFunc.ServeHTTP`, `time.Duration(n).Seconds()`
+/// `time.Duration.Seconds`), where the dropped call would leave a value nothing produces. A
+/// text at a place where a local or parameter shadows the package keeps its spelling.
+fn type_conversion_values(hir: &mut hir::File, converted: &[(String, String)]) {
+    if converted.is_empty() {
+        return;
+    }
+    let shadowed = |file: &hir::File, owner: Option<usize>, at: u32| {
+        converted
+            .iter()
+            .any(|(package, _)| shadows_package_at(file, owner, at, package))
+    };
+    let mut binding_rewrites: Vec<(usize, BindingSource)> = Vec::new();
+    for (idx, binding) in hir.bindings.iter().enumerate() {
+        let mut source = binding.source.clone();
+        if rewrite_binding_source(&mut source, converted)
+            && !shadowed(hir, binding.enclosing_callable, binding.span.start_byte)
+        {
+            binding_rewrites.push((idx, source));
+        }
+    }
+    for (idx, source) in binding_rewrites {
+        if let Some(binding) = hir.bindings.get_mut(idx) {
+            binding.source = source;
+        }
+    }
+    let mut call_rewrites: Vec<(usize, Option<String>, Vec<Option<String>>)> = Vec::new();
+    for (idx, call) in hir.calls.iter().enumerate() {
+        let qualifier = call
+            .qualifier
+            .as_deref()
+            .and_then(|text| rewrite_conversions(text, converted));
+        let mut arg_types = call.arg_types.clone();
+        let mut args_changed = false;
+        for text in arg_types.iter_mut().flatten() {
+            if let Some(rewritten) = rewrite_conversions(text, converted) {
+                *text = rewritten;
+                args_changed = true;
+            }
+        }
+        if (qualifier.is_some() || args_changed)
+            && !shadowed(hir, call.enclosing_callable, call.span.start_byte)
+        {
+            call_rewrites.push((idx, qualifier, arg_types));
+        }
+    }
+    for (idx, qualifier, arg_types) in call_rewrites {
+        if let Some(call) = hir.calls.get_mut(idx) {
+            if qualifier.is_some() {
+                call.qualifier = qualifier;
+            }
+            call.arg_types = arg_types;
+        }
+    }
+}
+
+/// Applies [`rewrite_conversions`] to every expression text of `source`; whether any changed.
+fn rewrite_binding_source(source: &mut BindingSource, converted: &[(String, String)]) -> bool {
+    let rewrite = |text: &mut String| {
+        rewrite_conversions(text, converted).is_some_and(|rewritten| {
+            *text = rewritten;
+            true
+        })
+    };
+    match source {
+        BindingSource::CallReturn {
+            expr,
+            return_index: _,
+        }
+        | BindingSource::FieldAccess { expr } => rewrite(expr),
+        BindingSource::CollectionElem { collection }
+        | BindingSource::CollectionKey { collection } => rewrite(collection),
+        BindingSource::Merged { targets } => {
+            let mut changed = false;
+            for target in targets {
+                changed |= rewrite(target);
+            }
+            changed
+        }
+        BindingSource::OrFallback {
+            declared: _,
+            fallback,
+        } => rewrite_binding_source(fallback, converted),
+        BindingSource::ExplicitType { type_name: _ }
+        | BindingSource::Alias { target: _ }
+        | BindingSource::FunctionValue { target: _ }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => false,
+    }
+}
+
+/// `text` with every `pkg.T(args)` of `converted` (not itself selected from a value, as in
+/// `x.pkg.T(..)`) spelled `(pkg.T)(_)`, or `None` when it holds none.
+fn rewrite_conversions(text: &str, converted: &[(String, String)]) -> Option<String> {
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0_usize;
+    let mut at = 0_usize;
+    let mut changed = false;
+    while at < bytes.len() {
+        let starts_word = at
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_none_or(|&byte| !is_word(byte) && byte != b'.');
+        let rest = text.get(at..).unwrap_or_default();
+        let head = starts_word
+            .then(|| {
+                converted.iter().find_map(|(package, name)| {
+                    let after = rest
+                        .strip_prefix(package.as_str())?
+                        .strip_prefix('.')?
+                        .strip_prefix(name.as_str())?;
+                    after
+                        .starts_with('(')
+                        .then(|| rest.len().saturating_sub(after.len()))
+                        .map(|len| (len, package, name))
+                })
+            })
+            .flatten();
+        let Some((head_len, package, name)) = head else {
+            at = at.saturating_add(1);
+            continue;
+        };
+        let open = at.saturating_add(head_len);
+        let Some(close) = matching_paren(text, open) else {
+            break;
+        };
+        out.push_str(text.get(copied..at).unwrap_or_default());
+        for piece in ["(", package.as_str(), ".", name.as_str(), ")(_)"] {
+            out.push_str(piece);
+        }
+        copied = close.saturating_add(1);
+        at = copied;
+        changed = true;
+    }
+    changed.then(|| {
+        out.push_str(text.get(copied..).unwrap_or_default());
+        out
+    })
+}
+
+/// The byte offset of the `)` closing the `(` at `open` in `text`.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, byte) in text.as_bytes().get(open..)?.iter().enumerate() {
+        match byte {
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open.saturating_add(offset));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every `pkg.Name` a type text names (`map[string]*pflag.Flag` -> `("pflag", "Flag")`).
+fn qualified_names<'text>(text: &'text str, out: &mut Vec<(&'text str, &'text str)>) {
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = text.as_bytes();
+    let mut start = 0_usize;
+    while start < bytes.len() {
+        let end = bytes
+            .get(start..)
+            .and_then(|rest| rest.iter().position(|&byte| !is_word(byte)))
+            .map_or(bytes.len(), |len| start.saturating_add(len));
+        let preceded_by_dot = start
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|&byte| byte == b'.');
+        if end > start
+            && !preceded_by_dot
+            && bytes.get(end) == Some(&b'.')
+            && let (Some(pkg), Some(rest)) =
+                (text.get(start..end), text.get(end.saturating_add(1)..))
+        {
+            let name_len = rest.bytes().take_while(|&byte| is_word(byte)).count();
+            if let Some(name) = rest.get(..name_len)
+                && name.starts_with(|ch: char| ch.is_ascii_uppercase())
+            {
+                out.push((pkg, name));
+            }
+        }
+        start = end.saturating_add(1);
+    }
+}
+
+/// Whether a local binding or a parameter of the enclosing callable named `name` is in scope
+/// at `call`, so `name.X(..)` is a call on that value, not on a package.
+fn shadows_package(hir: &hir::File, call: &hir::CallSite, name: &str) -> bool {
+    shadows_package_at(hir, call.enclosing_callable, call.span.start_byte, name)
+}
+
+/// Whether a local binding or a parameter of the callable `owner` named `name` is in scope at
+/// the byte offset `at`.
+fn shadows_package_at(hir: &hir::File, owner: Option<usize>, at: u32, name: &str) -> bool {
+    hir.bindings.iter().any(|binding| {
+        binding.name == name
+            && binding.scope_span.start_byte <= at
+            && at < binding.scope_span.end_byte
+    }) || owner
+        .and_then(|idx| hir.callables.get(idx))
+        .is_some_and(|callable| {
+            callable
+                .params
+                .iter()
+                .any(|param| param.name.as_deref() == Some(name))
+        })
 }
 
 /// Rewrites every array type `[N]T` in the file's type strings to the slice type `[]T`.
@@ -168,8 +924,9 @@ fn erase_array_lengths(hir: &mut hir::File) {
     }
 }
 
-/// Replaces `text` with [`slice_type`] of it when that differs, and drops the parameter names
-/// of function types in it (see [`unnamed_func_types`]).
+/// Replaces `text` with [`slice_type`] of it when that differs, drops the parameter names
+/// of function types in it (see [`unnamed_func_types`]), and spells the empty interface
+/// `any` (see [`empty_interfaces_as_any`]).
 fn erase_in(text: &mut String) {
     if text.contains('[') {
         *text = slice_type(text);
@@ -177,6 +934,43 @@ fn erase_in(text: &mut String) {
     if text.contains("func(") {
         *text = unnamed_func_types(text);
     }
+    if text.contains("interface") {
+        *text = empty_interfaces_as_any(text);
+    }
+}
+
+/// Returns `text` with every empty interface type (`interface{}`, `interface { }`) spelled
+/// `any`, the predeclared alias it is identical to, so signatures compare equal whichever
+/// spelling they use.
+fn empty_interfaces_as_any(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("interface") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let after = from.get("interface".len()..).unwrap_or_default();
+        let starts_word = !before
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.');
+        let body = after.trim_start();
+        let empty = body
+            .strip_prefix('{')
+            .map(str::trim_start)
+            .and_then(|inner| inner.strip_prefix('}'));
+        match empty {
+            Some(tail) if starts_word => {
+                out.push_str("any");
+                rest = tail;
+            }
+            _ => {
+                out.push_str("interface");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Returns `text` with every function type's parameter and result names dropped
@@ -355,129 +1149,12 @@ fn slice_type(text: &str) -> String {
     out
 }
 
-/// One standard-library interface: `(import path, name, [(method, param types, result types)])`.
-type StdlibInterface = (
-    &'static str,
-    &'static str,
-    &'static [(
-        &'static str,
-        &'static [&'static str],
-        &'static [&'static str],
-    )],
-);
-
-/// `Read(p []byte) (int, error)`, shared by several `io` interfaces.
-const READ: (&str, &[&str], &[&str]) = ("Read", &["[]byte"], &["int", "error"]);
-/// `Write(p []byte) (int, error)`.
-const WRITE: (&str, &[&str], &[&str]) = ("Write", &["[]byte"], &["int", "error"]);
-/// `Close() error`.
-const CLOSE: (&str, &[&str], &[&str]) = ("Close", &[], &["error"]);
-/// `Seek(offset int64, whence int) (int64, error)`.
-const SEEK: (&str, &[&str], &[&str]) = ("Seek", &["int64", "int"], &["int64", "error"]);
-
-/// Method sets of the standard-library interfaces commonly embedded in project interfaces.
-const STDLIB_INTERFACES: &[StdlibInterface] = &[
-    ("io", "Reader", &[READ]),
-    ("io", "Writer", &[WRITE]),
-    ("io", "Closer", &[CLOSE]),
-    ("io", "Seeker", &[SEEK]),
-    ("io", "ReadCloser", &[READ, CLOSE]),
-    ("io", "WriteCloser", &[WRITE, CLOSE]),
-    ("io", "ReadWriter", &[READ, WRITE]),
-    ("io", "ReadWriteCloser", &[READ, WRITE, CLOSE]),
-    ("io", "ReadSeeker", &[READ, SEEK]),
-    ("io", "ReadSeekCloser", &[READ, SEEK, CLOSE]),
-    ("io", "WriteSeeker", &[WRITE, SEEK]),
-    ("io", "ReadWriteSeeker", &[READ, WRITE, SEEK]),
-    (
-        "io",
-        "ReaderAt",
-        &[("ReadAt", &["[]byte", "int64"], &["int", "error"])],
-    ),
-    (
-        "io",
-        "WriterAt",
-        &[("WriteAt", &["[]byte", "int64"], &["int", "error"])],
-    ),
-    (
-        "io",
-        "ReaderFrom",
-        &[("ReadFrom", &["io.Reader"], &["int64", "error"])],
-    ),
-    (
-        "io",
-        "WriterTo",
-        &[("WriteTo", &["io.Writer"], &["int64", "error"])],
-    ),
-    ("io", "ByteReader", &[("ReadByte", &[], &["byte", "error"])]),
-    ("io", "ByteWriter", &[("WriteByte", &["byte"], &["error"])]),
-    (
-        "io",
-        "StringWriter",
-        &[("WriteString", &["string"], &["int", "error"])],
-    ),
-    ("fmt", "Stringer", &[("String", &[], &["string"])]),
-    ("fmt", "GoStringer", &[("GoString", &[], &["string"])]),
-    (
-        "sort",
-        "Interface",
-        &[
-            ("Len", &[], &["int"]),
-            ("Less", &["int", "int"], &["bool"]),
-            ("Swap", &["int", "int"], &[]),
-        ],
-    ),
-    (
-        "sync",
-        "Locker",
-        &[("Lock", &[], &[]), ("Unlock", &[], &[])],
-    ),
-    (
-        "encoding",
-        "TextMarshaler",
-        &[("MarshalText", &[], &["[]byte", "error"])],
-    ),
-    (
-        "encoding",
-        "TextUnmarshaler",
-        &[("UnmarshalText", &["[]byte"], &["error"])],
-    ),
-    (
-        "encoding",
-        "BinaryMarshaler",
-        &[("MarshalBinary", &[], &["[]byte", "error"])],
-    ),
-    (
-        "encoding",
-        "BinaryUnmarshaler",
-        &[("UnmarshalBinary", &["[]byte"], &["error"])],
-    ),
-    (
-        "encoding/json",
-        "Marshaler",
-        &[("MarshalJSON", &[], &["[]byte", "error"])],
-    ),
-    (
-        "encoding/json",
-        "Unmarshaler",
-        &[("UnmarshalJSON", &["[]byte"], &["error"])],
-    ),
-    (
-        "flag",
-        "Value",
-        &[
-            ("String", &[], &["string"]),
-            ("Set", &["string"], &["error"]),
-        ],
-    ),
-];
-
 /// Flattens the method sets of standard-library interfaces embedded in this file's interfaces
 /// (`type BlockDevice interface { io.ReaderAt; io.WriterAt; Close() error }`).
 ///
 /// The core cannot see external method sets and would otherwise treat `io.ReaderAt` as no
 /// requirement at all, so any type with a `Close` method would "implement" `BlockDevice`. An
-/// embedded standard-library interface missing from [`STDLIB_INTERFACES`] adds an
+/// embedded standard-library interface missing from [`stdlib::interface_members`] adds an
 /// unsatisfiable requirement (a method named `pkg.Name`), so no structural implementation is
 /// claimed for it.
 ///
@@ -519,15 +1196,13 @@ fn expand_stdlib_embeds(hir: &mut hir::File) {
             if first_segment.contains('.') || path == "net/http" {
                 continue;
             }
-            let known = STDLIB_INTERFACES
-                .iter()
-                .find(|(pkg, iface_name, _)| *pkg == path && *iface_name == name);
-            let Some((_, _, members)) = known else {
+            let (canon_path, canon_name) = stdlib::alias_of(path, name).unwrap_or((path, name));
+            let Some(members) = stdlib::interface_members(canon_path, canon_name) else {
                 methods.push(format!("{qualifier}.{name}"));
                 sigs.push(MethodSig::new(format!("{qualifier}.{name}"), Vec::new()));
                 continue;
             };
-            for (method, params, results) in *members {
+            for (method, params, results) in members {
                 if iface
                     .methods
                     .iter()
@@ -851,9 +1526,12 @@ fn declare_interface_methods(node: AstNode<'_>, source: &str, hir: &mut hir::Fil
                 return;
             };
             let method = method_name.text(source).to_owned();
-            let params = params_opt.map_or_else(Vec::new, |list| extract_params(list, source));
-            let return_types =
-                result_opt.map_or_else(Vec::new, |res| extract_return_types(res, source));
+            let params = params_opt.map_or_else(Vec::new, |list| {
+                extract_params_with_types(list, source, &mut hir.types)
+            });
+            let return_types = result_opt.map_or_else(Vec::new, |res| {
+                extract_return_types_with_types(res, source, &mut hir.types)
+            });
             let shape = signature_shape(&method, &params);
             hir.callables.push(
                 Callable::new(
@@ -928,6 +1606,14 @@ fn extract_type_spec(node: AstNode<'_>, source: &str, out: &mut Vec<TypeDecl>) {
     } else {
         let mut fields = Vec::new();
         push_component_fields(type_node, source, &name, decl_span, &mut fields);
+        // `type ID = string` names `string` itself; `type ID string` defines a new type.
+        if node.kind_id() == ks.type_alias {
+            fields.push(Field::new(
+                Some(hir::TRANSPARENT_ALIAS_FIELD.to_owned()),
+                String::new(),
+                decl_span,
+            ));
+        }
         TypeDecl::new(
             name,
             TypeKind::Alias,
@@ -958,6 +1644,58 @@ fn extract_type_spec(node: AstNode<'_>, source: &str, out: &mut Vec<TypeDecl>) {
 /// normalizing type names.
 fn anon_struct_name(owner: &str, field: &str) -> String {
     format!("{owner}__{field}")
+}
+
+/// Extracts `struct_node` into a synthetic [`TypeDecl`] named `synth_name` and appends it to
+/// `out` (recursively synthesizing nested anonymous struct fields).
+pub(crate) fn synthesize_anon_struct(
+    struct_node: AstNode<'_>,
+    source: &str,
+    synth_name: String,
+    out: &mut Vec<TypeDecl>,
+) {
+    if out.iter().any(|decl| decl.name == synth_name) {
+        return;
+    }
+    let inner_fields = extract_struct_fields(struct_node, source, &synth_name, out);
+    out.push(TypeDecl::new(
+        synth_name,
+        TypeKind::Struct,
+        Vec::new(),
+        inner_fields,
+        Vec::new(),
+        None,
+        struct_node.span(),
+    ));
+}
+
+/// If `type_node` is an anonymous `struct { ... }` or `*struct { ... }` (optionally
+/// parenthesized), synthesizes `__anon_<start_byte>` into `out` and returns `Some` of its
+/// type spelling (`__anon_<byte>` or `*__anon_<byte>`).
+pub(crate) fn anon_struct_type_text(
+    type_node: AstNode<'_>,
+    source: &str,
+    out: &mut Vec<TypeDecl>,
+) -> Option<String> {
+    let ks = kinds();
+    let mut node = type_node;
+    while node.kind_id() == ks.parenthesized_type {
+        node = node.named_child(0)?;
+    }
+    let (struct_node, pointer) = if node.kind_id() == ks.struct_type {
+        (node, "")
+    } else if node.kind_id() == ks.pointer_type {
+        let inner = node.named_child(0)?;
+        if inner.kind_id() != ks.struct_type {
+            return None;
+        }
+        (inner, "*")
+    } else {
+        return None;
+    };
+    let synth_name = format!("__anon_{}", struct_node.start_byte());
+    synthesize_anon_struct(struct_node, source, synth_name.clone(), out);
+    Some(format!("{pointer}{synth_name}"))
 }
 
 /// Extracts named and embedded fields from a `struct_type`.
@@ -1028,16 +1766,7 @@ fn extract_struct_fields(
                     || type_name.clone(),
                     |inner| {
                         let synth_name = anon_struct_name(owner, &field_name);
-                        let inner_fields = extract_struct_fields(inner, source, &synth_name, synth);
-                        synth.push(TypeDecl::new(
-                            synth_name.clone(),
-                            TypeKind::Struct,
-                            Vec::new(),
-                            inner_fields,
-                            Vec::new(),
-                            None,
-                            inner.span(),
-                        ));
+                        synthesize_anon_struct(inner, source, synth_name.clone(), synth);
                         format!("{pointer}{synth_name}")
                     },
                 );
@@ -1088,16 +1817,7 @@ fn push_nested_structs(
         } else {
             format!("{base}{ordinal}")
         };
-        let inner_fields = extract_struct_fields(inner, source, &synth_name, synth);
-        synth.push(TypeDecl::new(
-            synth_name.clone(),
-            TypeKind::Struct,
-            Vec::new(),
-            inner_fields,
-            Vec::new(),
-            None,
-            inner.span(),
-        ));
+        synthesize_anon_struct(inner, source, synth_name.clone(), synth);
         fields.push(Field::new(
             Some(format!("{field_name}#struct{ordinal}")),
             synth_name,
@@ -1352,13 +2072,13 @@ fn extract_function(node: AstNode<'_>, source: &str, hir: &mut hir::File) {
     let type_params = parts
         .type_parameters
         .map_or_else(Vec::new, |list| extract_type_params(list, source));
-    let params = parts
-        .parameters
-        .map_or_else(Vec::new, |list| extract_params(list, source));
-    let return_types = parts
-        .result
-        .map_or_else(Vec::new, |res| extract_return_types(res, source));
-    let named_results = named_results(parts.result, source);
+    let params = parts.parameters.map_or_else(Vec::new, |list| {
+        extract_params_with_types(list, source, &mut hir.types)
+    });
+    let return_types = parts.result.map_or_else(Vec::new, |res| {
+        extract_return_types_with_types(res, source, &mut hir.types)
+    });
+    let named_results = named_results_with_types(parts.result, source, &mut hir.types);
 
     let callable_idx = hir.callables.len();
     let generic_names = param_names(&type_params);
@@ -1384,6 +2104,15 @@ fn extract_function(node: AstNode<'_>, source: &str, hir: &mut hir::File) {
         bind_params(&params, callable_idx, scope_span, decl_span, hir);
         bind_params(&named_results, callable_idx, scope_span, decl_span, hir);
         body::walk_node(body_node, source, Some(callable_idx), scope_span, hir);
+        let flow_res = flow::run(body_node, source, callable_idx, hir);
+        extract_returned_values(
+            body_node,
+            source,
+            callable_idx,
+            &named_results,
+            &flow_res,
+            hir,
+        );
         drop_type_param_conversions(hir, callable_idx, &generic_names);
         retype_called_locals(hir, callable_idx);
     }
@@ -1393,11 +2122,12 @@ fn extract_function(node: AstNode<'_>, source: &str, hir: &mut hir::File) {
 /// as function values.
 ///
 /// In Go, calling a variable means its underlying type is a function type, even when it is
-/// declared as a named type the workspace cannot see (`handler grpc.UnaryHandler`) or bound
-/// to the result of a call (`putWriter := ba.backend.Put(ctx)`), a field or method value
-/// (`cmp := c.comparer.Compare`) or a range element (`for _, opt := range opts`). Recording it as `func()`
-/// lets the core treat the call as an indirect call through a function value instead of an
-/// unresolved call to a missing function.
+/// declared as a named type the workspace cannot see (`handler grpc.UnaryHandler`) or a range
+/// element (`for _, opt := range opts`). Recording it as `func()` lets the core treat the call
+/// as an indirect call through a function value instead of an unresolved call to a missing
+/// function. `CallReturn` bindings keep their call expression so `returned_functions` can
+/// resolve higher-order factories (`Maybe(mw, f)(h)`), and a field or method value (`cmp :=
+/// c.comparer.Compare`) keeps its member read.
 fn retype_called_locals(hir: &mut hir::File, callable_idx: usize) {
     let called: Vec<(&str, Span)> = hir
         .calls
@@ -1422,11 +2152,7 @@ fn retype_called_locals(hir: &mut hir::File, callable_idx: usize) {
         } else {
             matches!(
                 binding.source,
-                BindingSource::CallReturn {
-                    expr: _,
-                    return_index: _
-                } | BindingSource::FieldAccess { expr: _ }
-                    | BindingSource::CollectionElem { collection: _ }
+                BindingSource::CollectionElem { collection: _ }
             )
         };
         let is_called = called.iter().any(|&(name, span)| {
@@ -1493,13 +2219,13 @@ fn extract_method(node: AstNode<'_>, source: &str, hir: &mut hir::File) {
     let receiver_node = parts.receiver;
     let receiver = receiver_node.and_then(|recv| extract_receiver(recv, source));
     let owner_type = receiver.as_ref().map(|pair| pair.1.clone());
-    let params = parts
-        .parameters
-        .map_or_else(Vec::new, |list| extract_params(list, source));
-    let return_types = parts
-        .result
-        .map_or_else(Vec::new, |res| extract_return_types(res, source));
-    let named_results = named_results(parts.result, source);
+    let params = parts.parameters.map_or_else(Vec::new, |list| {
+        extract_params_with_types(list, source, &mut hir.types)
+    });
+    let return_types = parts.result.map_or_else(Vec::new, |res| {
+        extract_return_types_with_types(res, source, &mut hir.types)
+    });
+    let named_results = named_results_with_types(parts.result, source, &mut hir.types);
 
     let callable_idx = hir.callables.len();
     let name = name_node.text(source).to_owned();
@@ -1543,6 +2269,15 @@ fn extract_method(node: AstNode<'_>, source: &str, hir: &mut hir::File) {
         bind_params(&params, callable_idx, scope_span, decl_span, hir);
         bind_params(&named_results, callable_idx, scope_span, decl_span, hir);
         body::walk_node(body_node, source, Some(callable_idx), scope_span, hir);
+        let flow_res = flow::run(body_node, source, callable_idx, hir);
+        extract_returned_values(
+            body_node,
+            source,
+            callable_idx,
+            &named_results,
+            &flow_res,
+            hir,
+        );
         drop_type_param_conversions(hir, callable_idx, &generic_names);
         retype_called_locals(hir, callable_idx);
     }
@@ -1592,12 +2327,16 @@ fn bind_params(
 }
 
 /// Returns the named result parameters of a function or method (`(kv *InternalKV, err error)`),
-/// which are ordinary local variables inside the body.
-fn named_results(result: Option<AstNode<'_>>, source: &str) -> Vec<Param> {
+/// which are ordinary local variables inside the body, synthesizing any anonymous struct types.
+pub(crate) fn named_results_with_types(
+    result: Option<AstNode<'_>>,
+    source: &str,
+    types: &mut Vec<TypeDecl>,
+) -> Vec<Param> {
     result
         .filter(|res| res.kind_id() == kinds().parameter_list)
         .map_or_else(Vec::new, |res| {
-            extract_params(res, source)
+            extract_params_with_types(res, source, types)
                 .into_iter()
                 .filter(|param| param.name.is_some())
                 .collect()
@@ -1663,7 +2402,18 @@ pub(crate) fn extract_type_params(list: AstNode<'_>, source: &str) -> Vec<String
 }
 
 /// Extracts parameters from a `parameter_list` node.
-fn extract_params(param_list: AstNode<'_>, source: &str) -> Vec<Param> {
+pub(crate) fn extract_params(param_list: AstNode<'_>, source: &str) -> Vec<Param> {
+    let mut ignored = Vec::new();
+    extract_params_with_types(param_list, source, &mut ignored)
+}
+
+/// Extracts parameters from a `parameter_list` node, synthesizing any anonymous struct
+/// parameter types into `types`.
+pub(crate) fn extract_params_with_types(
+    param_list: AstNode<'_>,
+    source: &str,
+    types: &mut Vec<TypeDecl>,
+) -> Vec<Param> {
     let ks = kinds();
     let fs = fields();
     let mut params = Vec::new();
@@ -1674,7 +2424,8 @@ fn extract_params(param_list: AstNode<'_>, source: &str) -> Vec<Param> {
             let Some(type_node) = decl.child_by_field_id(fs.type_) else {
                 return;
             };
-            let type_name = type_node.text(source);
+            let type_name = anon_struct_type_text(type_node, source, types)
+                .unwrap_or_else(|| type_node.text(source).to_owned());
             let mut names = Vec::new();
             for_each_named_child(decl, |child| {
                 if child.kind_id() == ks.identifier {
@@ -1682,13 +2433,10 @@ fn extract_params(param_list: AstNode<'_>, source: &str) -> Vec<Param> {
                 }
             });
             if names.is_empty() {
-                params.push(Param::new(None, type_name.to_owned()));
+                params.push(Param::new(None, type_name));
             } else {
                 for param_name in names {
-                    params.push(Param::new(
-                        Some(param_name.to_owned()),
-                        type_name.to_owned(),
-                    ));
+                    params.push(Param::new(Some(param_name.to_owned()), type_name.clone()));
                 }
             }
         } else if kind_id == ks.variadic_parameter_declaration {
@@ -1697,7 +2445,9 @@ fn extract_params(param_list: AstNode<'_>, source: &str) -> Vec<Param> {
                 return;
             };
             let name = name_opt.map(|id| id.text(source).to_owned());
-            let type_name = format!("...{}", type_node.text(source));
+            let inner = anon_struct_type_text(type_node, source, types)
+                .unwrap_or_else(|| type_node.text(source).to_owned());
+            let type_name = format!("...{inner}");
             params.push(Param::new(name, type_name));
         } else {
             // Comment or other child.
@@ -1709,18 +2459,485 @@ fn extract_params(param_list: AstNode<'_>, source: &str) -> Vec<Param> {
 
 /// Extracts return type strings from a function/method `result` node.
 pub(crate) fn extract_return_types(result_node: AstNode<'_>, source: &str) -> Vec<String> {
+    let mut ignored = Vec::new();
+    extract_return_types_with_types(result_node, source, &mut ignored)
+}
+
+/// Extracts return type strings from a function/method `result` node, synthesizing any anonymous
+/// struct result types into `types`.
+pub(crate) fn extract_return_types_with_types(
+    result_node: AstNode<'_>,
+    source: &str,
+    types: &mut Vec<TypeDecl>,
+) -> Vec<String> {
     if result_node.kind_id() == kinds().parameter_list {
-        return extract_params(result_node, source)
+        return extract_params_with_types(result_node, source, types)
             .into_iter()
             .map(|param| param.type_name)
             .collect();
     }
-    vec![result_node.text(source).to_owned()]
+    vec![
+        anon_struct_type_text(result_node, source, types)
+            .unwrap_or_else(|| result_node.text(source).to_owned()),
+    ]
+}
+
+/// Extracts [`Callable::returned_values`] for `callable_idx` and hoists any directly or
+/// indirectly returned `func_literal`s into synthetic `#ret<byte>` callables.
+fn extract_returned_values(
+    body_node: AstNode<'_>,
+    source: &str,
+    callable_idx: usize,
+    named_results: &[Param],
+    flow_res: &flow::FlowResult,
+    hir: &mut hir::File,
+) {
+    let mut returns = Vec::new();
+    collect_return_stmts(body_node, &mut returns);
+    if returns.is_empty() {
+        return;
+    }
+
+    let ks = kinds();
+    let mut collected = Vec::new();
+    let mut has_known = false;
+
+    for ret_stmt in returns {
+        if let Some(list) = ret_stmt.named_child(0) {
+            let mut exprs = Vec::new();
+            for_each_named_child(list, |child| {
+                if child.kind_id() != ks.comment {
+                    exprs.push(child);
+                }
+            });
+            let multi = exprs.len() > 1;
+            for (slot_idx, raw_expr) in exprs.into_iter().enumerate() {
+                if !return_slot_can_be_function(hir, callable_idx, slot_idx) {
+                    continue;
+                }
+                let return_index = multi.then(|| u32::try_from(slot_idx).unwrap_or(u32::MAX));
+                has_known |= extract_returned_expr(
+                    raw_expr,
+                    body_node,
+                    source,
+                    callable_idx,
+                    return_index,
+                    flow_res,
+                    hir,
+                    &mut collected,
+                );
+            }
+        } else {
+            has_known |= extract_bare_return(
+                ret_stmt.span(),
+                callable_idx,
+                named_results,
+                hir,
+                &mut collected,
+            );
+        }
+    }
+
+    if has_known && let Some(callable) = hir.callables.get_mut(callable_idx) {
+        callable.returned_values = collected;
+    }
+}
+
+/// Extracts [`ReturnedValue`] entries for one explicit returned expression `raw_expr`. Returns
+/// `true` when at least one known function target was emitted.
+#[expect(clippy::too_many_arguments, reason = "internal HIR extraction helper")]
+fn extract_returned_expr(
+    raw_expr: AstNode<'_>,
+    body_node: AstNode<'_>,
+    source: &str,
+    callable_idx: usize,
+    return_index: Option<u32>,
+    flow_res: &flow::FlowResult,
+    hir: &mut hir::File,
+    collected: &mut Vec<ReturnedValue>,
+) -> bool {
+    let ks = kinds();
+    let fs = fields();
+    let mut expr = raw_expr;
+    while expr.kind_id() == ks.parenthesized_expression {
+        let Some(inner) = expr.named_child(0) else {
+            break;
+        };
+        expr = inner;
+    }
+    let kind_id = expr.kind_id();
+    let expr_span = expr.span();
+    let mut has_known = false;
+    if kind_id == ks.func_literal {
+        let synth_name = hoist_returned_literal(expr, source, callable_idx, hir);
+        collected
+            .push(ReturnedValue::new(Some(synth_name), expr_span).with_return_index(return_index));
+        return true;
+    }
+    if kind_id == ks.identifier {
+        let name = expr.text(source);
+        if name == "nil" {
+            collected.push(ReturnedValue::new(None, expr_span).with_return_index(return_index));
+        } else if let Some((targets, has_unknown)) = flow_res.return_targets(expr_span) {
+            for target in targets {
+                if let Some((lit_start, lit_end)) = target.func_literal_range()
+                    && let Some(lit_node) =
+                        find_func_literal_by_range(body_node, lit_start, lit_end)
+                {
+                    let synth_name = hoist_returned_literal(lit_node, source, callable_idx, hir);
+                    collected.push(
+                        ReturnedValue::new(Some(synth_name), expr_span)
+                            .with_return_index(return_index),
+                    );
+                    has_known = true;
+                } else if let Some(src) = target.source()
+                    && let Some(rv) = binding_source_to_returned(src, expr_span, return_index)
+                {
+                    collected.push(rv);
+                    has_known = true;
+                } else {
+                    // Closure or unknown source.
+                }
+            }
+            if has_unknown || targets.is_empty() {
+                collected.push(ReturnedValue::new(None, expr_span).with_return_index(return_index));
+            }
+        } else if is_local_or_param(hir, callable_idx, name, expr_span) {
+            collected.push(ReturnedValue::new(None, expr_span).with_return_index(return_index));
+        } else {
+            collected.push(
+                ReturnedValue::new(Some(name.to_owned()), expr_span)
+                    .with_return_index(return_index),
+            );
+            has_known = true;
+        }
+        return has_known;
+    }
+    if kind_id == ks.selector_expression
+        && let (Some(op), Some(field)) = two_fields(expr, fs.operand, fs.field)
+    {
+        let op_text = body::receiver_text(op, source, &mut hir.types)
+            .unwrap_or_else(|| op.text(source).to_owned());
+        collected.push(
+            ReturnedValue::new(Some(field.text(source).to_owned()), expr_span)
+                .with_qualifier(Some(op_text))
+                .with_return_index(return_index),
+        );
+        return true;
+    }
+    collected.push(ReturnedValue::new(None, expr_span).with_return_index(return_index));
+    false
+}
+
+/// Extracts [`ReturnedValue`] entries for a bare `return` using `named_results`.
+fn extract_bare_return(
+    ret_span: Span,
+    callable_idx: usize,
+    named_results: &[Param],
+    hir: &hir::File,
+    collected: &mut Vec<ReturnedValue>,
+) -> bool {
+    let mut has_known = false;
+    let multi = named_results.len() > 1;
+    for (slot_idx, param) in named_results.iter().enumerate() {
+        if !return_slot_can_be_function(hir, callable_idx, slot_idx) {
+            continue;
+        }
+        let Some(name) = param.name.as_deref() else {
+            continue;
+        };
+        if name == "_" {
+            continue;
+        }
+        let return_index = multi.then(|| u32::try_from(slot_idx).unwrap_or(u32::MAX));
+        let mut found_for_slot = false;
+        let mut matching_indices: Vec<usize> = hir
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| {
+                binding.enclosing_callable == Some(callable_idx)
+                    && binding.name == name
+                    && binding.scope_span.start_byte <= ret_span.start_byte
+                    && ret_span.end_byte <= binding.scope_span.end_byte
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        matching_indices.sort_by_key(|&idx| {
+            hir.bindings
+                .get(idx)
+                .map_or(u32::MAX, |binding| binding.scope_span.end_byte)
+        });
+        let min_end = matching_indices
+            .first()
+            .and_then(|&idx| hir.bindings.get(idx))
+            .map(|binding| binding.scope_span.end_byte);
+        for idx in matching_indices {
+            let Some(binding) = hir.bindings.get(idx) else {
+                continue;
+            };
+            if Some(binding.scope_span.end_byte) != min_end {
+                continue;
+            }
+            if let Some(rv) = binding_source_to_returned(&binding.source, ret_span, return_index) {
+                collected.push(rv);
+                has_known = true;
+                found_for_slot = true;
+            }
+        }
+        if !found_for_slot {
+            collected.push(ReturnedValue::new(None, ret_span).with_return_index(return_index));
+        }
+    }
+    has_known
+}
+
+/// Collects `return_statement` nodes inside `node`, stopping before nested `func_literal`s.
+fn collect_return_stmts<'tree>(node: AstNode<'tree>, out: &mut Vec<AstNode<'tree>>) {
+    let ks = kinds();
+    let kind_id = node.kind_id();
+    if kind_id == ks.func_literal || ks.is_walk_leaf(kind_id) {
+        return;
+    }
+    if kind_id == ks.return_statement {
+        out.push(node);
+        return;
+    }
+    for_each_named_child(node, |child| collect_return_stmts(child, out));
+}
+
+/// Finds a `func_literal` node inside `node` matching byte range `(start, end)`.
+fn find_func_literal_by_range(node: AstNode<'_>, start: u32, end: u32) -> Option<AstNode<'_>> {
+    let ks = kinds();
+    let (n_start, n_end) = node.byte_range();
+    if n_end < start || n_start > end {
+        return None;
+    }
+    if node.kind_id() == ks.func_literal && n_start == start && n_end == end {
+        return Some(node);
+    }
+    let mut found = None;
+    for_each_named_child(node, |child| {
+        if found.is_none() {
+            found = find_func_literal_by_range(child, start, end);
+        }
+    });
+    found
+}
+
+/// Returns whether return slot `slot_idx` of `callable_idx` could plausibly hold a function.
+fn return_slot_can_be_function(hir: &hir::File, callable_idx: usize, slot_idx: usize) -> bool {
+    let Some(callable) = hir.callables.get(callable_idx) else {
+        return false;
+    };
+    let Some(raw) = callable.return_types.get(slot_idx) else {
+        return false;
+    };
+    let ty = raw.trim();
+    if ty.starts_with("func(") || ty == "any" || ty == "interface{}" {
+        return true;
+    }
+    if ty.starts_with(['*', '[', '<']) || ty.starts_with("map[") || ty.starts_with("chan ") {
+        return false;
+    }
+    !matches!(
+        ty,
+        "bool"
+            | "byte"
+            | "complex64"
+            | "complex128"
+            | "error"
+            | "float32"
+            | "float64"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "rune"
+            | "string"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+    )
+}
+
+/// Converts a concrete [`BindingSource`] of a returned local variable into a [`ReturnedValue`].
+fn binding_source_to_returned(
+    source: &BindingSource,
+    span: Span,
+    return_index: Option<u32>,
+) -> Option<ReturnedValue> {
+    match source {
+        BindingSource::FunctionValue { target } | BindingSource::Alias { target }
+            if target != "<closure>" =>
+        {
+            Some(ReturnedValue::new(Some(target.clone()), span).with_return_index(return_index))
+        }
+        BindingSource::FieldAccess { expr } => {
+            if let Some((qualifier, field)) = expr.rsplit_once('.') {
+                Some(
+                    ReturnedValue::new(Some(field.trim().to_owned()), span)
+                        .with_qualifier(Some(qualifier.trim().to_owned()))
+                        .with_return_index(return_index),
+                )
+            } else {
+                Some(ReturnedValue::new(Some(expr.clone()), span).with_return_index(return_index))
+            }
+        }
+        BindingSource::FunctionValue { target: _ }
+        | BindingSource::Alias { target: _ }
+        | BindingSource::ExplicitType { type_name: _ }
+        | BindingSource::CallReturn {
+            expr: _,
+            return_index: _,
+        }
+        | BindingSource::CollectionElem { collection: _ }
+        | BindingSource::CollectionKey { collection: _ }
+        | BindingSource::Merged { targets: _ }
+        | BindingSource::OrFallback {
+            declared: _,
+            fallback: _,
+        }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => None,
+    }
+}
+
+/// Returns `true` if `name` is bound as a local variable or parameter in `callable_idx` at `at`.
+fn is_local_or_param(hir: &hir::File, callable_idx: usize, name: &str, at: Span) -> bool {
+    hir.bindings.iter().any(|binding| {
+        binding.enclosing_callable == Some(callable_idx)
+            && binding.name == name
+            && binding.scope_span.start_byte <= at.start_byte
+            && at.end_byte <= binding.scope_span.end_byte
+    }) || hir.callables.get(callable_idx).is_some_and(|callable| {
+        callable
+            .params
+            .iter()
+            .any(|param| param.name.as_deref() == Some(name))
+    })
+}
+
+/// Hoists a returned `func_literal` into a synthetic `#ret<byte>` callable, reparenting its
+/// inner calls and bindings and propagating captured outer locals/parameters.
+fn hoist_returned_literal(
+    lit_node: AstNode<'_>,
+    source: &str,
+    parent_idx: usize,
+    hir: &mut hir::File,
+) -> String {
+    let (owner_prefix, parent_vis) = hir.callables.get(parent_idx).map_or_else(
+        || ("_".to_owned(), Visibility::Module),
+        |parent| {
+            let prefix = parent.owner_type.as_deref().map_or_else(
+                || parent.name.clone(),
+                |owner| format!("{owner}.{}", parent.name),
+            );
+            let vis = if parent.visibility == Visibility::Public {
+                Visibility::Public
+            } else {
+                Visibility::Module
+            };
+            (prefix, vis)
+        },
+    );
+    let synth_name = format!("{owner_prefix}#ret{}", lit_node.start_byte());
+    if hir
+        .callables
+        .iter()
+        .any(|callable| callable.name == synth_name)
+    {
+        return synth_name;
+    }
+
+    let parts = func_parts(lit_node);
+    let params = parts.parameters.map_or_else(Vec::new, |list| {
+        extract_params_with_types(list, source, &mut hir.types)
+    });
+    let return_types = parts.result.map_or_else(Vec::new, |res| {
+        extract_return_types_with_types(res, source, &mut hir.types)
+    });
+    let named_res = named_results_with_types(parts.result, source, &mut hir.types);
+    let is_variadic = params
+        .last()
+        .is_some_and(|param| param.type_name.starts_with("..."));
+    let lit_span = lit_node.span();
+    let hoisted_idx = hir.callables.len();
+    hir.callables.push(
+        Callable::new(
+            synth_name.clone(),
+            CallableKind::Function,
+            None,
+            Vec::new(),
+            params.clone(),
+            return_types,
+            lit_span,
+        )
+        .with_visibility(parent_vis)
+        .with_arity(is_variadic, 0),
+    );
+
+    for call in &mut hir.calls {
+        if call.enclosing_callable == Some(parent_idx) && within(call.span, lit_span) {
+            call.enclosing_callable = Some(hoisted_idx);
+        }
+    }
+
+    let mut inner_names: Vec<String> = params
+        .iter()
+        .filter_map(|param| param.name.clone())
+        .collect();
+    for binding in &mut hir.bindings {
+        if binding.enclosing_callable == Some(parent_idx) && within(binding.scope_span, lit_span) {
+            binding.enclosing_callable = Some(hoisted_idx);
+            inner_names.push(binding.name.clone());
+        }
+    }
+
+    // Propagate captured outer locals/parameters into the hoisted closure so member/function
+    // value calls on captured variables resolve inside the hoisted callable.
+    let captured: Vec<Binding> = hir
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.enclosing_callable == Some(parent_idx)
+                && !binding.name.starts_with('{')
+                && !inner_names.contains(&binding.name)
+                && binding.scope_span.start_byte <= lit_span.start_byte
+                && lit_span.end_byte <= binding.scope_span.end_byte
+                && binding.span.start_byte < lit_span.end_byte
+        })
+        .cloned()
+        .map(|mut binding| {
+            binding.enclosing_callable = Some(hoisted_idx);
+            binding.scope_span = lit_span;
+            binding
+        })
+        .collect();
+    hir.bindings.extend(captured);
+
+    if let Some(body_node) = parts.body {
+        let flow_res = flow::run(body_node, source, hoisted_idx, hir);
+        extract_returned_values(body_node, source, hoisted_idx, &named_res, &flow_res, hir);
+    }
+    retype_called_locals(hir, hoisted_idx);
+    synth_name
 }
 
 #[cfg(test)]
 mod tests {
-    use uhdiff_hir::hir::{BindingSource, CallableKind, TypeKind, Visibility};
+    use uhdiff_hir::hir::{
+        BindingSource, CallableKind, GO_PKG_VAR_SET_IN_PREFIX, GO_PKG_VAR_SET_PREFIX, TypeKind,
+        Visibility,
+    };
 
     use super::file;
 
@@ -2314,7 +3531,13 @@ mod tests {
             })
         };
         assert_eq!(binding_type("cancel"), explicit("func()"));
-        assert_eq!(binding_type("put"), explicit("func()"));
+        assert_eq!(
+            binding_type("put"),
+            Some(BindingSource::CallReturn {
+                expr: "i.backend.Put(ctx)".to_owned(),
+                return_index: 0,
+            })
+        );
         assert_eq!(binding_type("handler"), explicit("func()"));
         assert_eq!(binding_type("args"), explicit("[]Arg"));
         assert_eq!(binding_type("kv"), explicit("*KV"));
@@ -2519,17 +3742,23 @@ mod tests {
                 BindingSource::FunctionValue { target } if target == "DefaultShow"
             ));
         }
-        for name in ["cmp", "opt"] {
-            let binding = hir
-                .bindings
+        let source_of = |name: &str| {
+            &hir.bindings
                 .iter()
                 .find(|binding| binding.name == name)
-                .expect(name);
-            assert!(matches!(
-                &binding.source,
-                BindingSource::ExplicitType { type_name } if type_name == "func()"
-            ));
-        }
+                .expect(name)
+                .source
+        };
+        assert!(matches!(
+            source_of("opt"),
+            BindingSource::ExplicitType { type_name } if type_name == "func()"
+        ));
+        // A called method value stays a member read: the core follows it to the method (or,
+        // for a function-typed field, reports the call through the value).
+        assert!(matches!(
+            source_of("cmp"),
+            BindingSource::FieldAccess { expr } if expr == "c.Compare"
+        ));
         let other = hir
             .bindings
             .iter()
@@ -2537,5 +3766,167 @@ mod tests {
             .expect("other");
         assert!(matches!(&other.source, BindingSource::Alias { target: _ }));
         assert!(hir.calls.iter().all(|call| call.callee != "any"));
+    }
+
+    #[test]
+    fn pkg_var_set_bindings_and_never_builds_filtering() {
+        let source = concat!(
+            "package app\n",
+            "import \"example.com/lib\"\n",
+            "var localHook = helper\n",
+            "func helper() {}\n",
+            "func init() {\n",
+            "    lib.Hook = helper\n",
+            "    localHook = helper\n",
+            "}\n",
+        );
+        let hir = file(source).expect("valid Go");
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "{set}Hook"
+                && binding.enclosing_callable.is_none()
+                && binding.source
+                    == BindingSource::FunctionValue {
+                        target: "helper".to_owned(),
+                    }
+        }));
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "{set-in}Hook"
+                && binding.enclosing_callable.is_none()
+                && binding.source
+                    == BindingSource::Alias {
+                        target: "lib".to_owned(),
+                    }
+        }));
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "{set}localHook" && binding.enclosing_callable.is_none()
+        }));
+
+        let ignored = format!("//go:build ignore\n\n{source}");
+        let ignored_hir = file(&ignored).expect("valid ignored Go");
+        assert!(ignored_hir.bindings.iter().all(|binding| {
+            !binding.name.starts_with(GO_PKG_VAR_SET_PREFIX)
+                && !binding.name.starts_with(GO_PKG_VAR_SET_IN_PREFIX)
+        }));
+    }
+
+    #[test]
+    fn method_values_expressions_and_multivar_literals_extract() {
+        let source = concat!(
+            "package p\n",
+            "type T struct{}\n",
+            "func (T) M() {}\n",
+            "func (T) N() {}\n",
+            "var mv = T{}.M\n",
+            "var mv2 = (&T{}).M\n",
+            "var me = T.N\n",
+            "var x1, x2 = func() { a() }, func() { b() }\n",
+            "func a() {}\n",
+            "func b() {}\n",
+            "func use() { me(T{}) }\n",
+        );
+        let hir = file(source).expect("valid Go");
+        let mv = hir
+            .bindings
+            .iter()
+            .find(|binding| binding.name == "mv")
+            .expect("mv");
+        assert_eq!(
+            mv.source,
+            BindingSource::FieldAccess {
+                expr: "(T)(_).M".to_owned()
+            }
+        );
+        let mv2 = hir
+            .bindings
+            .iter()
+            .find(|binding| binding.name == "mv2")
+            .expect("mv2");
+        assert_eq!(
+            mv2.source,
+            BindingSource::FieldAccess {
+                expr: "(*T)(_).M".to_owned()
+            }
+        );
+        let me_call = hir
+            .calls
+            .iter()
+            .find(|call| call.callee == "me")
+            .expect("me(T{})");
+        assert_eq!(me_call.arg_count, Some(0));
+        assert!(hir.callables.iter().any(|callable| callable.name == "x1"));
+        assert!(hir.callables.iter().any(|callable| callable.name == "x2"));
+    }
+
+    #[test]
+    fn returned_values_hoist_closures_and_call_result_callees() {
+        let source = concat!(
+            "package p\n",
+            "func helper() {}\n",
+            "func fallback() {}\n",
+            "func Maybe(ok bool) func() {\n",
+            "    if ok { return helper }\n",
+            "    return func() { fallback() }\n",
+            "}\n",
+            "func Id(x int) int { return x }\n",
+            "func call() { Maybe(true)() }\n",
+        );
+        let hir = file(source).expect("valid Go");
+        let maybe = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "Maybe")
+            .expect("Maybe");
+        assert_eq!(maybe.returned_values.len(), 2);
+        assert!(
+            hir.callables
+                .iter()
+                .any(|callable| callable.name.starts_with("Maybe#ret"))
+        );
+        let id = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "Id")
+            .expect("Id");
+        assert_eq!(id.returned_values.len(), 0);
+        assert!(hir.calls.iter().any(|call| call.callee == "Maybe(true)"));
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "Maybe(true)"
+                && matches!(
+                    &binding.source,
+                    BindingSource::CallReturn {
+                        expr,
+                        return_index: 0
+                    } if expr == "Maybe(true)"
+                )
+        }));
+    }
+
+    #[test]
+    fn anonymous_struct_locals_params_and_receivers_synthesize() {
+        let source = concat!(
+            "package p\n",
+            "type Inner struct{}\n",
+            "func (Inner) Ping() {}\n",
+            "var globalAnon = struct{ Inner }{}\n",
+            "func take(x struct{ Inner }) { x.Ping() }\n",
+            "func run() {\n",
+            "    s := struct{ Inner }{}\n",
+            "    s.Ping()\n",
+            "    (struct{ *Inner }{}).Ping()\n",
+            "}\n",
+        );
+        let hir = file(source).expect("valid Go");
+        let anon_count = hir
+            .types
+            .iter()
+            .filter(|decl| decl.name.starts_with("__anon_"))
+            .count();
+        assert_eq!(anon_count, 4, "{:?}", hir.types);
+        let take = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "take")
+            .expect("take");
+        assert!(take.params[0].type_name.starts_with("__anon_"));
     }
 }

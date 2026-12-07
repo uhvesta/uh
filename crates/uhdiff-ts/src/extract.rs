@@ -17,6 +17,11 @@ use crate::ast::{
     parse_with_tsx, three_fields, two_fields,
 };
 
+/// Globals a script defines on the runtime's global object (`window.X =`, a UMD wrapper's
+/// `root.X = factory()`): a child module kept in a sibling file.
+#[path = "extract_globals.rs"]
+mod globals;
+
 /// Parses TypeScript/JavaScript source text and lowers it directly into a [`hir::File`].
 ///
 /// # Errors
@@ -97,20 +102,38 @@ fn tree_raw(
         member_aliases: BTreeMap::new(),
         static_method_aliases: BTreeMap::new(),
         overload_arities: BTreeMap::new(),
+        call_sig_arities: BTreeMap::new(),
+        fn_arities: BTreeMap::new(),
         object_return_fields: BTreeMap::new(),
         class_bases: BTreeMap::new(),
         generic_fields: BTreeMap::new(),
         declared_types: BTreeSet::new(),
+        in_global_augmentation: false,
+        prototype_types: BTreeMap::new(),
+        top_object_literals: BTreeMap::new(),
         interface_sigs: BTreeMap::new(),
         narrowed_members: Vec::new(),
         known_map_values: BTreeMap::new(),
         top_var_types: BTreeMap::new(),
         typeof_fn_aliases: BTreeMap::new(),
         fn_return_types: BTreeMap::new(),
+        generic_fn_names: BTreeSet::new(),
         ret_obj_methods: Vec::new(),
         returned_callables: BTreeMap::new(),
         local_call_callees: Vec::new(),
         local_uniform_objects: Vec::new(),
+        init_stmt: None,
+        init_span: None,
+        module_init: None,
+        lowered_fns: BTreeSet::new(),
+        callback_hosts: BTreeMap::new(),
+        function_names: BTreeSet::new(),
+        namespace_imports: BTreeSet::new(),
+        module_call_aliases: BTreeSet::new(),
+        iface_methods: Vec::new(),
+        class_used_names: BTreeSet::new(),
+        published_exports: Vec::new(),
+        published_fn_visibility: BTreeSet::new(),
     };
     let mut top_names = BTreeSet::new();
     for_each_named_child(root, |child| {
@@ -122,12 +145,43 @@ fn tree_raw(
     for_each_named_child(root, |child| lowerer.scan_namespace(child));
     lowerer.scan_exports(root);
     lowerer.scan_object_members(root);
+    lowerer.scan_function_names(root);
     lowerer.scan_top_metadata(root);
+    lowerer.scan_class_uses(root);
     lowerer.statements(root);
+    lowerer.finish_module_init();
+    lowerer.finish_published_exports();
+    lowerer.finish_interface_methods();
     lowerer.finalize_namespaces();
+    lowerer.finish_prototype_types();
     lowerer.copy_captures();
+    publish_returned_functions(&mut lowerer.hir);
     lowerer.hir.is_module = lowerer.is_module;
     lowerer.hir
+}
+
+/// A nested function another callable returns ([`Callable::returned_values`]) escapes its
+/// scope as a value: whoever holds the result calls it, from any file (`const ky =
+/// createInstance(); export default ky;`), so it is as visible as a value can be.
+fn publish_returned_functions(file: &mut hir::File) {
+    let returned: BTreeSet<String> = file
+        .callables
+        .iter()
+        .flat_map(|callable| callable.returned_values.iter())
+        .filter(|value| value.qualifier.is_none())
+        .filter_map(|value| value.name.clone())
+        .collect();
+    if returned.is_empty() {
+        return;
+    }
+    for callable in &mut file.callables {
+        if callable.owner_type.is_none()
+            && callable.visibility == Visibility::File
+            && returned.contains(&callable.name)
+        {
+            callable.visibility = Visibility::Public;
+        }
+    }
 }
 
 /// What the walker knows about the class whose member it is lowering.
@@ -148,6 +202,39 @@ struct ClassCtx {
     /// Object-literal fields initialized in the constructor (`this.interceptors = { request: new InterceptorManager() }`),
     /// mapping `(field_name, prop_name)` to the constructed type name.
     this_object_fields: BTreeMap<(String, String), String>,
+    /// Whether this is a module-level object literal of methods (`const api = { get() {} }`)
+    /// lowered as a type with static methods: `this` in its methods is the object itself.
+    object_literal: bool,
+}
+
+/// Synthesized return-struct state for a callable returning an object literal exposing nested
+/// functions (`(synth_type_name, self_binding_name, local_name -> exposed_key)`).
+#[derive(Debug)]
+struct RetObjMethods {
+    /// Synthetic struct type name (`__ret_<fn>`).
+    synth_name: String,
+    /// Local binding name holding the synthetic struct inside the factory body.
+    self_binding: String,
+    /// Maps local nested function name -> exposed property key on the struct.
+    local_to_key: BTreeMap<String, String>,
+}
+
+/// Export metadata recorded for a unique top-level object literal (`const API = { ... }`)
+/// so `module.exports = API` / `export default API` can publish its entries and members.
+#[derive(Debug, Clone)]
+struct TopObjectInfo {
+    /// Named entries `(key, target_ident)` (shorthand `build` or `renamed: helper`).
+    named: Vec<(String, String)>,
+    /// Default-export member entries for [`hir::File::default_export_members`].
+    members: Vec<hir::ExportMember>,
+}
+
+/// Method shape collected from an unannotated function returning object literals.
+struct ReturnedObjShape<'tree> {
+    /// Exposed property key -> local nested function name in `frame`.
+    named_methods: BTreeMap<String, String>,
+    /// Inline `(name, func_node, span, is_property, is_arrow)` entries.
+    inline_methods: Vec<(String, AstNode<'tree>, Span, bool, bool)>,
 }
 
 /// Parameter and return types of an interface `method_signature`, with type-parameter
@@ -258,6 +345,12 @@ struct Lowerer<'src> {
     /// For top-level `function_signature` overloads, maps function name to
     /// `(min_required_params, any_variadic)`.
     overload_arities: BTreeMap<String, (usize, bool)>,
+    /// For top-level `type` / `interface` call signatures (`{ (...): ... }`), maps type name
+    /// to `(min_required_params, any_variadic)`.
+    call_sig_arities: BTreeMap<String, (usize, bool)>,
+    /// Maps function names (top-level or qualified nested) to `(min_required, max_params, is_variadic)`
+    /// for disambiguating curried `returned_callables` targets.
+    fn_arities: BTreeMap<String, (usize, usize, bool)>,
     /// For same-file functions and class methods returning an inline `object_type`, maps
     /// `(owner_class_opt, callable_name)` to `{ field_name -> field_type }`.
     object_return_fields: BTreeMap<(Option<String>, String), BTreeMap<String, String>>,
@@ -268,6 +361,14 @@ struct Lowerer<'src> {
     generic_fields: BTreeMap<String, (Vec<String>, Vec<(String, String)>)>,
     /// Names of same-file top-level `interface` and `class` declarations.
     declared_types: BTreeSet<String>,
+    /// Whether lowering is currently inside `declare global { ... }`, where interface method
+    /// declarations augment ambient globals and must not emit `Callable` declaration nodes.
+    in_global_augmentation: bool,
+    /// Owners of top-level `Owner.prototype.m = fn` assignments awaiting `TypeDecl` synthesis
+    /// if no `class Owner` was declared in the file.
+    prototype_types: BTreeMap<String, Span>,
+    /// Unique top-level `const`/`let`/`var` object literals (`None` when redeclared).
+    top_object_literals: BTreeMap<String, Option<TopObjectInfo>>,
     /// For same-file `interface` declarations, maps `iface_name -> method_name -> signature info`
     /// for contextual typing of factory object-literal methods.
     interface_sigs: BTreeMap<String, BTreeMap<String, InterfaceMethodInfo>>,
@@ -282,18 +383,58 @@ struct Lowerer<'src> {
     /// Maps top-level function names to their explicit or inferred return type (including
     /// synthetic `__ret_<fn>` object-literal return types), for `ReturnType<typeof fn>`.
     fn_return_types: BTreeMap<String, String>,
+    /// Top-level function names that declare type parameters (`<T>`), whose return types
+    /// remain uninstantiated until called.
+    generic_fn_names: BTreeSet<String>,
     /// Parallel to [`Self::nested`]: when an enclosing callable returns an object literal
-    /// exposing local nested functions, holds `(synth_type_name, self_binding_name, method_names)`.
-    ret_obj_methods: Vec<Option<(String, String, BTreeSet<String>)>>,
-    /// Maps top-level function names to the qualified nested callable they return (for
-    /// curried calls like `makeFactory(cfg)(arg)`).
-    returned_callables: BTreeMap<String, String>,
+    /// exposing local nested functions, holds its synthetic struct metadata.
+    ret_obj_methods: Vec<Option<RetObjMethods>>,
+    /// Maps top-level function names to the qualified/module callables they return (for
+    /// curried calls like `makeFactory(cfg)(arg)` or `create<State>()(init)`).
+    returned_callables: BTreeMap<String, Vec<String>>,
     /// Per enclosing callable body, maps local variable names initialized by a call (`const a = f()`)
     /// to their normalized callee key (`"f"`), for uniform object-literal indexing.
     local_call_callees: Vec<BTreeMap<String, String>>,
     /// Per enclosing callable body, maps local object-literal variables whose properties all
     /// share the same call callee to a representative property identifier (`loaders -> query`).
     local_uniform_objects: Vec<BTreeMap<String, String>>,
+    /// The module-level statement whose code is being lowered, while it runs when the module
+    /// is evaluated: call sites found outside any function belong to `module_init`.
+    init_stmt: Option<Span>,
+    /// First through last module-level statement holding a call site `module_init` owns.
+    init_span: Option<Span>,
+    /// Index of the file's `module_init` initializer ([`Callable::is_initializer`]), once one
+    /// was needed.
+    module_init: Option<usize>,
+    /// Start bytes of the function nodes (and object/class `method_definition`s) lowered as
+    /// callables of their own: a walk of the code around them skips their bodies.
+    lowered_fns: BTreeSet<usize>,
+    /// Inline function values written directly as a call's argument, by start byte: the
+    /// call's span and the argument's 0-based position. Their untyped parameters are
+    /// [`BindingSource::LambdaParam`]s (what the callee passes them is its to say).
+    callback_hosts: BTreeMap<usize, (Span, u32)>,
+    /// Module-level names bound to a function (declarations, `const f = () => ..`, imports),
+    /// so an identifier argument naming one is a function reference.
+    function_names: BTreeSet<String>,
+    /// Local names of namespace imports (`import * as ns from ".."`, `const m = require("..")`).
+    namespace_imports: BTreeSet<String>,
+    /// Local names of `const m = require("./rel")`: calling one (`m()`) calls the module's
+    /// default export (`module.exports = function`).
+    module_call_aliases: BTreeSet<String>,
+    /// Interface method declarations, emitted once the file is lowered
+    /// ([`Self::finish_interface_methods`]).
+    iface_methods: Vec<Callable>,
+    /// Names the file uses as a class: in a type, `new X`, `instanceof X` or `extends X`. An
+    /// imported such name passed as a value (`isErrorType(e, HTTPError)`) is a class object,
+    /// not a function reference.
+    class_used_names: BTreeSet<String>,
+    /// `(key, value, span)` per named entry of an object literal that is the module's exports
+    /// (`module.exports = { parse, run: runAll }`, a UMD factory's result), applied once
+    /// every callable is lowered ([`Self::finish_published_exports`]).
+    published_exports: Vec<(String, String, Span)>,
+    /// Module-level callable names exported as members of `export const api = { fn }` that
+    /// should become `Visibility::Public` even if declared after `api`.
+    published_fn_visibility: BTreeSet<String>,
 }
 
 impl<'src> Lowerer<'src> {
@@ -353,6 +494,25 @@ impl<'src> Lowerer<'src> {
                         });
                     }
                 });
+                // `export function f() {}` / `export const o = ..`: exported under its name.
+                if let Some(decl) = child.child_by_field_id(fs.declaration) {
+                    if let Some(name) = self.declared_name(decl) {
+                        let _: bool = self.local_exports.insert(name.to_owned());
+                    } else if decl.kind_id() == ks.lexical_declaration
+                        || decl.kind_id() == ks.variable_declaration
+                    {
+                        for_each_named_child(decl, |declarator| {
+                            if let Some(name) = declarator
+                                .child_by_field_id(fs.name)
+                                .filter(|name| name.kind_id() == ks.identifier)
+                            {
+                                let _: bool = self.local_exports.insert(self.text(name).to_owned());
+                            }
+                        });
+                    } else {
+                        // Another declaration exports no value name.
+                    }
+                }
             } else {
                 // Other top-level statement.
             }
@@ -404,15 +564,62 @@ impl<'src> Lowerer<'src> {
                 }
             });
         });
+        self.scan_member_assignments(root);
+    }
+
+    /// Records the functions module-level statements assign to a member of a top-level
+    /// name (`f.create = (n) => ..`, `api.run = function () {}`): each is the callable
+    /// [`Self::module_functions`] lowers under that member path (`f.create`), which a call
+    /// `f.create()` in the file reaches ([`Self::resolve_object_member`]). `exports.x` /
+    /// `module.exports.x` are `CommonJS` exports, lowered under their own names.
+    fn scan_member_assignments(&mut self, root: AstNode<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        for_each_named_child(root, |stmt| {
+            if stmt.kind_id() != ks.expression_statement {
+                return;
+            }
+            let Some(assign) = stmt
+                .named_child(0)
+                .filter(|expr| expr.kind_id() == ks.assignment_expression)
+            else {
+                return;
+            };
+            let (Some(left), Some(right)) = two_fields(assign, fs.left, fs.right) else {
+                return;
+            };
+            if left.kind_id() != ks.member_expression
+                || !ks.is_function_value(unwrap_fn(right, ks).kind_id())
+            {
+                return;
+            }
+            let (Some(object), Some(property)) = two_fields(left, fs.object, fs.property) else {
+                return;
+            };
+            if object.kind_id() != ks.identifier || property.kind_id() != ks.property_identifier {
+                return;
+            }
+            let (owner, member) = (self.text(object), self.text(property));
+            if matches!(owner, "exports" | "module") {
+                return;
+            }
+            drop(
+                self.object_members
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .insert(member.to_owned(), format!("{owner}.{member}")),
+            );
+        });
     }
 
     /// Pre-scans top-level declarations for metadata needed during lowering: member aliases,
-    /// static method aliases, function overload signatures, inline object return types, and
-    /// generic class fields for `extends Base<Args>` specialization.
+    /// static method aliases, function overload signatures, call-signature aliases, inline object
+    /// return types, and generic class fields for `extends Base<Args>` specialization.
     fn scan_top_metadata(&mut self, root: AstNode<'_>) {
         let ks = self.ks;
         let fs = self.fs;
         let mut seen_aliases = BTreeSet::new();
+        let mut top_fns: Vec<(String, AstNode<'_>)> = Vec::new();
         for_each_named_child(root, |child| {
             let decl_node = if child.kind_id() == ks.export_statement {
                 let Some(inner) = child.child_by_field_id(fs.declaration) else {
@@ -425,23 +632,88 @@ impl<'src> Lowerer<'src> {
             let dk = decl_node.kind_id();
             if dk == ks.lexical_declaration || dk == ks.variable_declaration {
                 self.scan_member_aliases(decl_node, &mut seen_aliases);
+                for_each_named_child(decl_node, |declarator| {
+                    if declarator.kind_id() == ks.variable_declarator
+                        && let Some((name, func)) = self.function_declarator(declarator)
+                    {
+                        if !self.type_param_names(func).is_empty() {
+                            let _: bool = self.generic_fn_names.insert(name.clone());
+                        }
+                        self.record_fn_arity(&name, func);
+                        top_fns.push((name, func));
+                    }
+                });
             } else if dk == ks.function_signature {
                 self.scan_overload_signature(decl_node);
             } else if dk == ks.function_declaration || dk == ks.generator_function_declaration {
                 if let Some(name_node) = decl_node.child_by_field_id(fs.name) {
                     let fn_name = self.text(name_node);
+                    if !self.type_param_names(decl_node).is_empty() {
+                        let _: bool = self.generic_fn_names.insert(fn_name.to_owned());
+                    }
                     let fn_bounds = self.type_param_bounds(decl_node);
                     self.record_object_return(None, fn_name, decl_node, &fn_bounds);
-                    self.scan_top_fn_return(fn_name, decl_node);
+                    self.record_fn_arity(fn_name, decl_node);
+                    top_fns.push((fn_name.to_owned(), decl_node));
                 }
             } else if dk == ks.class_declaration || dk == ks.abstract_class_declaration {
                 self.scan_class_metadata(decl_node);
             } else if dk == ks.interface_declaration {
                 self.scan_interface_metadata(decl_node);
+            } else if dk == ks.type_alias_declaration {
+                self.scan_type_alias_metadata(decl_node);
             } else {
                 // Other declaration.
             }
         });
+        // Fixed-point over top-level functions (up to 4 passes) so `create = ... impl(init) : impl`
+        // resolves regardless of declaration order.
+        for _ in 0..4_u8 {
+            let before_ret = self.fn_return_types.len();
+            let before_call = self.returned_callables.len();
+            for (fn_name, func_node) in &top_fns {
+                self.scan_top_fn_return(fn_name, *func_node);
+            }
+            if self.fn_return_types.len() == before_ret
+                && self.returned_callables.len() == before_call
+            {
+                break;
+            }
+        }
+    }
+
+    /// Records `(min_required, max_params, is_variadic)` for a function node under `fn_name`.
+    fn record_fn_arity(&mut self, fn_name: &str, func_node: AstNode<'_>) {
+        let params = self.params(func_node);
+        let optional_count = usize::try_from(params.optional).unwrap_or(0);
+        let rest_count = usize::from(params.is_variadic);
+        let max_params = params.list.len().saturating_sub(rest_count);
+        let min_req = max_params.saturating_sub(optional_count);
+        let entry = self.fn_arities.entry(fn_name.to_owned()).or_insert((
+            min_req,
+            max_params,
+            params.is_variadic,
+        ));
+        if min_req < entry.0 {
+            entry.0 = min_req;
+        }
+        if max_params > entry.1 {
+            entry.1 = max_params;
+        }
+        entry.2 = entry.2 || params.is_variadic;
+    }
+
+    /// Computes `(min_required, is_variadic)` for a signature node (`function_signature` or `call_signature`).
+    fn sig_arity(&self, sig_node: AstNode<'_>) -> (usize, bool) {
+        let params = self.params(sig_node);
+        let optional_count = usize::try_from(params.optional).unwrap_or(0);
+        let rest_count = usize::from(params.is_variadic);
+        let required = params
+            .list
+            .len()
+            .saturating_sub(optional_count)
+            .saturating_sub(rest_count);
+        (required, params.is_variadic)
     }
 
     /// Records top-level `const alias = Obj.prop` bindings (unique declarations only).
@@ -487,26 +759,39 @@ impl<'src> Lowerer<'src> {
             return;
         };
         let fn_name = self.text(name_node).to_owned();
-        let params = self.params(sig_node);
-        let optional_count = usize::try_from(params.optional).unwrap_or(0);
-        let rest_count = usize::from(params.is_variadic);
-        let required = params
-            .list
-            .len()
-            .saturating_sub(optional_count)
-            .saturating_sub(rest_count);
-        match self.overload_arities.get_mut(&fn_name) {
-            Some((min_req, any_var)) => {
-                if required < *min_req {
-                    *min_req = required;
+        let (required, is_variadic) = self.sig_arity(sig_node);
+        record_arity(&mut self.overload_arities, fn_name, required, is_variadic);
+    }
+
+    /// Pre-scans a top-level `type_alias_declaration` for `call_signature` overloads inside
+    /// `object_type` or `intersection_type` bodies.
+    fn scan_type_alias_metadata(&mut self, alias_node: AstNode<'_>) {
+        let (Some(name_node), Some(val_node)) = two_fields(alias_node, self.fs.name, self.fs.value)
+        else {
+            return;
+        };
+        let type_name = self.text(name_node).to_owned();
+        self.scan_type_call_signatures(&type_name, val_node);
+    }
+
+    /// Scans `call_signature` nodes inside `object_type` / `interface_body` (or `intersection_type`
+    /// members) and records their minimum arity under `type_name` in [`Self::call_sig_arities`].
+    fn scan_type_call_signatures(&mut self, type_name: &str, body_or_type: AstNode<'_>) {
+        let ks = self.ks;
+        let mut members = Vec::new();
+        collect_intersection(body_or_type, ks, &mut members);
+        for member in members {
+            for_each_named_child(member, |child| {
+                if child.kind_id() == ks.call_signature {
+                    let (required, is_variadic) = self.sig_arity(child);
+                    record_arity(
+                        &mut self.call_sig_arities,
+                        type_name.to_owned(),
+                        required,
+                        is_variadic,
+                    );
                 }
-                *any_var = *any_var || params.is_variadic;
-            }
-            None => {
-                let _prev = self
-                    .overload_arities
-                    .insert(fn_name, (required, params.is_variadic));
-            }
+            });
         }
     }
 
@@ -592,7 +877,8 @@ impl<'src> Lowerer<'src> {
     }
 
     /// Pre-scans a top-level `interface_declaration` for its name and method signatures
-    /// (with type-parameter upper bounds and `this` resolved) for contextual typing.
+    /// (with type-parameter upper bounds and `this` resolved) for contextual typing, plus
+    /// any `call_signature` overloads for callable interface aliases.
     fn scan_interface_metadata(&mut self, iface_node: AstNode<'_>) {
         let ks = self.ks;
         let fs = self.fs;
@@ -604,6 +890,7 @@ impl<'src> Lowerer<'src> {
         let iface_bounds = self.type_param_bounds(iface_node);
         let mut method_map: BTreeMap<String, InterfaceMethodInfo> = BTreeMap::new();
         if let Some(body) = body_opt {
+            self.scan_type_call_signatures(&iface_name, body);
             for_each_named_child(body, |member| {
                 if member.kind_id() != ks.method_signature {
                     return;
@@ -683,40 +970,95 @@ impl<'src> Lowerer<'src> {
     }
 
     /// Scans a top-level function declaration to record its explicit or inferred return type
-    /// (for `ReturnType<typeof fn>`) and any single returned nested callable (for curried calls).
+    /// (for `ReturnType<typeof fn>`) and any returned callable(s) (for curried calls).
     fn scan_top_fn_return(&mut self, fn_name: &str, func_node: AstNode<'_>) {
         let fs = self.fs;
         let fn_tparams = self.type_param_names(func_node);
         let (ret_opt, body_opt) = two_fields(func_node, fs.return_type, fs.body);
-        if let Some(ret) = ret_opt {
+        let has_concrete_non_fn_ret = if let Some(ret) = ret_opt {
             let ret_ty = self.type_text(ret);
             if is_concrete_type_name(&ret_ty) {
-                drop(self.fn_return_types.insert(fn_name.to_owned(), ret_ty));
+                drop(
+                    self.fn_return_types
+                        .insert(fn_name.to_owned(), ret_ty.clone()),
+                );
+                !ret_ty.starts_with("func(")
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if has_concrete_non_fn_ret {
             return;
         }
         let Some(body) = body_opt else {
             return;
         };
-        if let Some(inferred) = self.infer_return_type(body, None, &fn_tparams) {
+        if ret_opt.is_none()
+            && !self.fn_return_types.contains_key(fn_name)
+            && let Some(inferred) = self.infer_return_type(body, None, &fn_tparams)
+        {
             drop(self.fn_return_types.insert(fn_name.to_owned(), inferred));
             return;
         }
         let mut frame = Vec::new();
         let mut declared = BTreeSet::new();
         self.prescan_nested(body, fn_name, &mut frame, &mut declared);
-        let returned_methods = self.infer_returned_object_methods(body, &frame);
-        if !returned_methods.is_empty() {
-            let synth_name = format!("__ret_{fn_name}");
-            drop(self.fn_return_types.insert(fn_name.to_owned(), synth_name));
-            return;
+        self.record_nested_arities(body, &frame);
+        if ret_opt.is_none() && !self.fn_return_types.contains_key(fn_name) {
+            let shape = self.collect_returned_object_shape(body, &frame);
+            if !shape.named_methods.is_empty() || !shape.inline_methods.is_empty() {
+                let synth_name = format!("__ret_{fn_name}");
+                drop(self.fn_return_types.insert(fn_name.to_owned(), synth_name));
+                return;
+            }
         }
-        if let Some((qualified, _)) = self.infer_returned_nested_callable(body, &frame) {
+        let returned_targets = self.infer_returned_nested_callables(body, &frame);
+        if !returned_targets.is_empty() {
             drop(
                 self.returned_callables
-                    .insert(fn_name.to_owned(), qualified),
+                    .insert(fn_name.to_owned(), returned_targets),
             );
         }
+    }
+
+    /// Records `(min_required, max_params, is_variadic)` in [`Self::fn_arities`] for nested
+    /// functions directly declared inside `node`.
+    fn record_nested_arities(&mut self, node: AstNode<'_>, frame: &[(String, Option<String>)]) {
+        if frame.iter().all(|(_, qual)| qual.is_none()) || self.ks.is_walk_leaf(node.kind_id()) {
+            return;
+        }
+        let ks = self.ks;
+        let fs = self.fs;
+        for_each_named_child(node, |child| {
+            let ck = child.kind_id();
+            if ks.is_walk_leaf(ck) || ck == ks.class_declaration || ck == ks.class {
+                return;
+            }
+            if ck == ks.function_declaration || ck == ks.generator_function_declaration {
+                if let Some(name_node) = child.child_by_field_id(fs.name)
+                    && let Some((_, Some(qual))) = frame
+                        .iter()
+                        .find(|(short, _)| short == self.text(name_node))
+                {
+                    self.record_fn_arity(qual, child);
+                }
+            } else if ck == ks.lexical_declaration || ck == ks.variable_declaration {
+                for_each_named_child(child, |decl| {
+                    if decl.kind_id() == ks.variable_declarator
+                        && let Some((short, func)) = self.function_declarator(decl)
+                        && let Some((_, Some(qual))) = frame.iter().find(|(name, _)| *name == short)
+                    {
+                        self.record_fn_arity(qual, func);
+                    }
+                });
+            } else if !ks.is_function_value(ck) {
+                self.record_nested_arities(child, frame);
+            } else {
+                // Do not descend into anonymous nested function values.
+            }
+        });
     }
 
     /// Infers a concrete return type for an unannotated callable body when every non-nullish
@@ -755,6 +1097,20 @@ impl<'src> Lowerer<'src> {
                 class.map(|ctx| ctx.name.clone())?
             } else if rk == ks.identifier {
                 local_types.get(self.text(ret_expr))?.clone()
+            } else if rk == ks.call_expression
+                && let Some(callee) = ret_expr
+                    .child_by_field_id(self.fs.function)
+                    .map(|func| unwrap_expr(func, ks))
+                    .filter(|func| func.kind_id() == ks.identifier)
+                && !local_types.contains_key(self.text(callee))
+                && let Some(declared) = self
+                    .fn_return_types
+                    .get(self.text(callee))
+                    .filter(|declared| !declared.contains('<') && !declared.starts_with("__ret_"))
+            {
+                // `(input) => createRequest(input)`: what the top-level function it calls
+                // declares it returns (a generic result is left to the call's arguments).
+                declared.clone()
             } else {
                 return None;
             };
@@ -805,20 +1161,20 @@ impl<'src> Lowerer<'src> {
         out
     }
 
-    /// Collects names of nested functions in `frame` that are exposed as properties of a
-    /// returned object literal (`return { load }` or `return { load: load }`) when every
-    /// non-empty return of `body` returns an object literal.
-    fn infer_returned_object_methods(
+    /// Collects both nested `frame` function properties (`{ load }` / `{ send: postImpl }`) and
+    /// inline methods (`{ postMessage(msg) {} }` / `{ postMessage: (msg) => {} }`) from every
+    /// non-nullish return of `body`, when every non-nullish return evaluates to an object literal.
+    fn collect_returned_object_shape<'tree>(
         &self,
-        body: AstNode<'_>,
+        body: AstNode<'tree>,
         frame: &[(String, Option<String>)],
-    ) -> BTreeSet<String> {
+    ) -> ReturnedObjShape<'tree> {
         let ks = self.ks;
         let fs = self.fs;
-        let mut methods = BTreeSet::new();
-        if frame.is_empty() {
-            return methods;
-        }
+        let mut shape = ReturnedObjShape {
+            named_methods: BTreeMap::new(),
+            inline_methods: Vec::new(),
+        };
         let mut returns = Vec::new();
         if body.kind_id() == ks.statement_block {
             collect_return_exprs(body, ks, &mut returns);
@@ -826,91 +1182,297 @@ impl<'src> Lowerer<'src> {
             returns.push(Some(body));
         }
         if returns.is_empty() {
-            return methods;
+            return shape;
+        }
+        let mut branches = Vec::new();
+        for ret_raw in returns.into_iter().flatten() {
+            collect_branch_returns(ret_raw, ks, fs, &mut branches);
         }
         let mut found_object = false;
-        for ret_opt in returns {
-            let Some(ret_raw) = ret_opt else {
-                continue;
-            };
-            let ret_expr = unwrap_expr(ret_raw, ks);
+        for branch_raw in branches {
+            let ret_expr = unwrap_expr(branch_raw, ks);
             let rk = ret_expr.kind_id();
             if rk == ks.null_kw || rk == ks.undefined_kw {
                 continue;
             }
             if rk != ks.object {
-                return BTreeSet::new();
+                return ReturnedObjShape {
+                    named_methods: BTreeMap::new(),
+                    inline_methods: Vec::new(),
+                };
             }
             found_object = true;
             for_each_named_child(ret_expr, |member| {
                 let mk = member.kind_id();
-                let short = if mk == ks.shorthand_property_identifier {
-                    Some(self.text(member))
+                if mk == ks.shorthand_property_identifier {
+                    let name = self.text(member);
+                    if frame
+                        .iter()
+                        .any(|(nested_short, qual)| nested_short == name && qual.is_some())
+                    {
+                        drop(shape.named_methods.insert(name.to_owned(), name.to_owned()));
+                    }
+                } else if mk == ks.method_definition {
+                    if let Some(key) = member.child_by_field_id(fs.name).filter(|key| {
+                        let kk = key.kind_id();
+                        kk == ks.property_identifier || kk == ks.identifier
+                    }) {
+                        let is_property = self.modifiers(member, key).contains(&"get");
+                        shape.inline_methods.push((
+                            self.text(key).to_owned(),
+                            member,
+                            member.span(),
+                            is_property,
+                            false,
+                        ));
+                    }
                 } else if mk == ks.pair
                     && let (Some(key), Some(val_raw)) = two_fields(member, fs.key, fs.value)
                     && (key.kind_id() == ks.property_identifier || key.kind_id() == ks.identifier)
                 {
-                    let val = unwrap_expr(val_raw, ks);
-                    (val.kind_id() == ks.identifier && self.text(key) == self.text(val))
-                        .then(|| self.text(key))
+                    let key_name = self.text(key);
+                    let val = unwrap_fn(unwrap_expr(val_raw, ks), ks);
+                    if val.kind_id() == ks.identifier {
+                        let target = self.text(val);
+                        if frame
+                            .iter()
+                            .any(|(nested_short, qual)| nested_short == target && qual.is_some())
+                        {
+                            drop(
+                                shape
+                                    .named_methods
+                                    .insert(key_name.to_owned(), target.to_owned()),
+                            );
+                        }
+                    } else if ks.is_function_value(val.kind_id()) {
+                        let is_arrow = val.kind_id() == ks.arrow_function;
+                        shape.inline_methods.push((
+                            key_name.to_owned(),
+                            val,
+                            member.span(),
+                            false,
+                            is_arrow,
+                        ));
+                    } else {
+                        // Data member.
+                    }
                 } else {
-                    None
-                };
-                if let Some(name) = short
-                    && frame
-                        .iter()
-                        .any(|(nested_short, qual)| nested_short == name && qual.is_some())
-                {
-                    let _: bool = methods.insert(name.to_owned());
+                    // Other member.
                 }
             });
         }
         if !found_object {
-            methods.clear();
+            shape.named_methods.clear();
+            shape.inline_methods.clear();
         }
-        methods
+        shape
     }
 
-    /// If every non-empty return of `body` returns the same local nested function from `frame`,
-    /// returns `(qualified_name, return_expr_span)`.
-    fn infer_returned_nested_callable(
+    /// Resolves an expression returned from a callable (`impl`, `impl(init)`) against local
+    /// nested functions (`frame`), non-shadowed top-level [`Self::function_names`], or recursive
+    /// calls into [`Self::returned_callables`] (bounded by `depth <= 4`).
+    fn resolve_return_callables(
+        &self,
+        expr: AstNode<'_>,
+        frame: &[(String, Option<String>)],
+        local_non_fns: &BTreeSet<&str>,
+        depth: u8,
+        visited: &mut BTreeSet<String>,
+    ) -> Vec<String> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let unwrapped = strip_type_casts(expr, ks);
+        let uk = unwrapped.kind_id();
+        if uk == ks.identifier {
+            let name = self.text(unwrapped);
+            if let Some((_, qual)) = frame.iter().find(|(short, _)| short == name) {
+                return qual.clone().into_iter().collect();
+            }
+            if !local_non_fns.contains(name)
+                && self.function_names.contains(name)
+                && !self.namespace_imports.contains(name)
+                && !self.class_used_names.contains(name)
+            {
+                return vec![name.to_owned()];
+            }
+            return Vec::new();
+        }
+        if uk == ks.call_expression && depth < 4 {
+            let Some(callee_raw) = unwrapped.child_by_field_id(fs.function) else {
+                return Vec::new();
+            };
+            let callee = strip_type_casts(callee_raw, ks);
+            if callee.kind_id() != ks.identifier {
+                return Vec::new();
+            }
+            let callee_name = self.text(callee);
+            let is_local_shadow = frame
+                .iter()
+                .find(|(short, _)| short == callee_name)
+                .is_some_and(|(_, qual)| qual.is_none())
+                || local_non_fns.contains(callee_name);
+            if is_local_shadow || !visited.insert(callee_name.to_owned()) {
+                return Vec::new();
+            }
+            let arg_count = unwrapped
+                .child_by_field_id(fs.arguments)
+                .and_then(|args| call_arg_count_opt(args, ks));
+            let resolved = self
+                .returned_callables
+                .get(callee_name)
+                .map_or_default(|targets| self.filter_callables_by_arity(targets, arg_count));
+            let _: bool = visited.remove(callee_name);
+            return resolved;
+        }
+        Vec::new()
+    }
+
+    /// Picks the candidates from `targets` compatible with `arg_count` (when `targets.len() > 1`
+    /// and `arg_count` is known).
+    fn filter_callables_by_arity(
+        &self,
+        targets: &[String],
+        arg_count: Option<usize>,
+    ) -> Vec<String> {
+        if targets.len() <= 1 {
+            return targets.to_vec();
+        }
+        let Some(argc) = arg_count else {
+            return targets.to_vec();
+        };
+        let matching: Vec<String> = targets
+            .iter()
+            .filter(|name| {
+                self.fn_arities
+                    .get(name.as_str())
+                    .is_none_or(|&(min_req, max_params, is_var)| {
+                        argc >= min_req && (is_var || argc <= max_params)
+                    })
+            })
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            targets.to_vec()
+        } else {
+            matching
+        }
+    }
+
+    /// Collects local non-function variable names directly declared in `body`.
+    fn collect_local_non_fn_vars(&self, body: AstNode<'_>) -> BTreeSet<&'src str> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let mut out = BTreeSet::new();
+        for_each_named_child(body, |stmt| {
+            let sk = stmt.kind_id();
+            if sk != ks.lexical_declaration && sk != ks.variable_declaration {
+                return;
+            }
+            for_each_named_child(stmt, |decl| {
+                if decl.kind_id() == ks.variable_declarator
+                    && self.function_declarator(decl).is_none()
+                    && let Some(name) = decl.child_by_field_id(fs.name)
+                    && name.kind_id() == ks.identifier
+                {
+                    let _: bool = out.insert(self.text(name));
+                }
+            });
+        });
+        out
+    }
+
+    /// Collects the distinct callables that `body` can return across all non-nullish return
+    /// branches, returning non-empty only when every non-nullish return branch resolves to a
+    /// known callable.
+    fn infer_returned_nested_callables(
         &self,
         body: AstNode<'_>,
         frame: &[(String, Option<String>)],
-    ) -> Option<(String, Span)> {
+    ) -> Vec<String> {
         let ks = self.ks;
-        if frame.is_empty() {
-            return None;
-        }
+        let fs = self.fs;
         let mut returns = Vec::new();
         if body.kind_id() == ks.statement_block {
             collect_return_exprs(body, ks, &mut returns);
         } else {
             returns.push(Some(body));
         }
-        let mut unified: Option<(String, Span)> = None;
-        for ret_opt in returns {
-            let Some(ret_raw) = ret_opt else {
+        let mut branches = Vec::new();
+        for ret_raw in returns.into_iter().flatten() {
+            collect_branch_returns(ret_raw, ks, fs, &mut branches);
+        }
+        if branches.is_empty() {
+            return Vec::new();
+        }
+        let local_non_fns = self.collect_local_non_fn_vars(body);
+        let mut collected = Vec::new();
+        let mut visited = BTreeSet::new();
+        for branch_raw in branches {
+            let branch = strip_type_casts(branch_raw, ks);
+            let bk = branch.kind_id();
+            if bk == ks.null_kw || bk == ks.undefined_kw {
                 continue;
-            };
-            let ret_expr = unwrap_expr(ret_raw, ks);
-            if ret_expr.kind_id() != ks.identifier {
-                return None;
             }
-            let name = self.text(ret_expr);
-            let qualified = frame
-                .iter()
-                .find(|(short, _)| short == name)
-                .and_then(|(_, qual)| qual.as_ref())?;
-            if let Some((prev, _)) = &unified {
-                if prev != qualified {
-                    return None;
+            let targets =
+                self.resolve_return_callables(branch, frame, &local_non_fns, 0, &mut visited);
+            if targets.is_empty() {
+                return Vec::new();
+            }
+            for target in targets {
+                if !collected.contains(&target) {
+                    collected.push(target);
                 }
-            } else {
-                unified = Some((qualified.clone(), ret_expr.span()));
             }
         }
-        unified
+        collected
+    }
+
+    /// The values the `return`s of `body` return ([`Callable::returned_values`]) when at least
+    /// one branch names a local nested function, a non-shadowed top-level function, or a
+    /// call to a known callable-returning function (`init ? impl(init) : impl`). `null` /
+    /// `undefined` return no function. Empty when no `return` resolves to a known function.
+    fn returned_function_values(
+        &self,
+        body: AstNode<'_>,
+        frame: &[(String, Option<String>)],
+    ) -> Vec<ReturnedValue> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let mut returns = Vec::new();
+        if body.kind_id() == ks.statement_block {
+            collect_return_exprs(body, ks, &mut returns);
+        } else {
+            returns.push(Some(body));
+        }
+        if returns.is_empty() {
+            return Vec::new();
+        }
+        let mut branches = Vec::new();
+        for ret_raw in returns.into_iter().flatten() {
+            collect_branch_returns(ret_raw, ks, fs, &mut branches);
+        }
+        let local_non_fns = self.collect_local_non_fn_vars(body);
+        let mut out = Vec::new();
+        let mut names_function = false;
+        let mut visited = BTreeSet::new();
+        for branch_raw in branches {
+            let expr = strip_type_casts(branch_raw, ks);
+            let rk = expr.kind_id();
+            if rk == ks.null_kw || rk == ks.undefined_kw {
+                continue;
+            }
+            let targets =
+                self.resolve_return_callables(expr, frame, &local_non_fns, 0, &mut visited);
+            if targets.is_empty() {
+                out.push(ReturnedValue::new(None, expr.span()));
+            } else {
+                names_function = true;
+                for target in targets {
+                    out.push(ReturnedValue::new(Some(target), expr.span()));
+                }
+            }
+        }
+        if names_function { out } else { Vec::new() }
     }
 
     /// Looks up a field type from an inline `object_type` return of `callable_name` (walking
@@ -999,16 +1561,439 @@ impl<'src> Lowerer<'src> {
         }
     }
 
-    /// Extracts top-level statements.
+    /// Extracts top-level statements: their declarations, and the calls the code outside any
+    /// function makes when the module is evaluated (attributed to `module_init`).
     fn statements(&mut self, root: AstNode<'_>) {
         let export_kind = self.ks.export_statement;
         for_each_named_child(root, |child| {
+            let outer = self.init_stmt;
+            if outer.is_none() {
+                self.init_stmt = Some(child.span());
+            }
             if child.kind_id() == export_kind {
                 self.export_statement(child);
             } else {
                 self.declaration(child, false);
             }
+            self.module_level_code(child);
+            self.init_stmt = outer;
         });
+    }
+
+    /// The callable a call site being lowered belongs to: the enclosing function, or, for code
+    /// a module runs when it is evaluated (top-level statements, the body of a top-level IIFE,
+    /// top-level callbacks, class decorators and static initializers), the file's
+    /// `module_init` initializer ([`Callable::is_initializer`]), created on first use.
+    fn call_owner(&mut self, scope: Scope<'_>) -> Option<usize> {
+        if scope.callable.is_some() {
+            return scope.callable;
+        }
+        let stmt = self.init_stmt?;
+        self.init_span = Some(self.init_span.map_or(stmt, |span| join_spans(span, stmt)));
+        Some(*self.module_init.get_or_insert_with(|| {
+            let idx = self.hir.callables.len();
+            self.hir.callables.push(Callable::module_init(stmt));
+            idx
+        }))
+    }
+
+    /// Gives `module_init` its final span: the first through the last module-level statement
+    /// holding one of its call sites.
+    fn finish_module_init(&mut self) {
+        if let (Some(idx), Some(span)) = (self.module_init, self.init_span)
+            && let Some(init) = self.hir.callables.get_mut(idx)
+        {
+            init.span = span;
+        }
+    }
+
+    /// Walks the code of the module-level statement `stmt` that runs when the module is
+    /// evaluated, for its calls ([`Self::call_owner`]). Declarations, imports and bindings
+    /// are lowered by [`Self::declaration`]; function bodies lowered as callables of their
+    /// own are skipped ([`Self::lowered_fns`]).
+    fn module_level_code(&mut self, stmt: AstNode<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        let top = Scope {
+            callable: None,
+            class: None,
+        };
+        let kind = stmt.kind_id();
+        if kind == ks.export_statement {
+            let (src_opt, decl_opt, value_opt) =
+                three_fields(stmt, fs.source, fs.declaration, fs.value);
+            if src_opt.is_some() {
+                return;
+            }
+            if let Some(decl) = decl_opt {
+                self.module_level_code(decl);
+            } else if let Some(value) = value_opt {
+                // `export default <expr>` evaluates the expression.
+                self.walk(value, top, self.file_span, false);
+            } else {
+                // `export { a, b }` runs nothing.
+            }
+        } else if kind == ks.lexical_declaration || kind == ks.variable_declaration {
+            for_each_named_child(stmt, |decl| {
+                if decl.kind_id() != ks.variable_declarator {
+                    return;
+                }
+                let Some(value) = decl.child_by_field_id(fs.value) else {
+                    return;
+                };
+                if self.is_require_call(unwrap_expr(value, ks)) {
+                    return;
+                }
+                self.walk(value, top, self.file_span, false);
+            });
+        } else if kind == ks.expression_statement {
+            let Some(expr) = stmt.named_child(0) else {
+                return;
+            };
+            let ek = expr.kind_id();
+            if ek == ks.internal_module || ek == ks.module {
+                return;
+            }
+            if !self.lower_iife(expr) {
+                self.walk(expr, top, self.file_span, false);
+            }
+        } else if kind == ks.import_statement
+            || kind == ks.function_declaration
+            || kind == ks.generator_function_declaration
+            || kind == ks.function_signature
+            || kind == ks.class_declaration
+            || kind == ks.abstract_class_declaration
+            || kind == ks.interface_declaration
+            || kind == ks.type_alias_declaration
+            || kind == ks.enum_declaration
+            || kind == ks.ambient_declaration
+            || kind == ks.internal_module
+            || kind == ks.module
+            || kind == ks.comment
+        {
+            // Declarations: a class's evaluated parts are walked by `class`.
+        } else {
+            // `if`, `for`, `while`, `try`, blocks, `switch`, `throw` at module level.
+            self.walk(stmt, top, self.file_span, false);
+        }
+    }
+
+    /// Lowers a module-level immediately invoked function expression (`(function () {..})()`,
+    /// `(() => {..})()`, `!function () {..}()`, `void (async () => {..})()`,
+    /// `(function () {..}).call(this)`): its body is module code, so its declarations are
+    /// module-level callables and its statements run in `module_init`. Returns `false` when
+    /// `expr` is no IIFE.
+    fn lower_iife(&mut self, expr: AstNode<'_>) -> bool {
+        let ks = self.ks;
+        let fs = self.fs;
+        let Some((callee, args)) = self.iife_parts(expr) else {
+            return false;
+        };
+        let top = Scope {
+            callable: None,
+            class: None,
+        };
+        // A UMD wrapper: its factory's result is the module's exports and maybe a global.
+        let umd = self.umd_parts(callee, args);
+        if let Some(found) = &umd {
+            self.lower_umd_inline_exports(found);
+        }
+        if let Some(args_node) = args {
+            self.walk(args_node, top, self.file_span, false);
+        }
+        if let Some(found) = &umd {
+            self.finish_umd(found, expr.span());
+        }
+        let Some(body) = callee.child_by_field_id(fs.body) else {
+            return true;
+        };
+        let params = self.params(callee);
+        self.bind_params(&params, None, body.span(), callee.span(), None);
+        if body.kind_id() == ks.statement_block {
+            self.statements(body);
+        } else {
+            self.walk(body, top, self.file_span, false);
+        }
+        true
+    }
+
+    /// The function an immediately invoked function expression statement calls, and the
+    /// call's arguments; `None` when `expr` is no IIFE.
+    fn iife_parts<'tree>(
+        &self,
+        expr: AstNode<'tree>,
+    ) -> Option<(AstNode<'tree>, Option<AstNode<'tree>>)> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let mut node = unwrap_expr(expr, ks);
+        while node.kind_id() == ks.unary_expression {
+            node = unwrap_expr(node.child_by_field_id(fs.argument)?, ks);
+        }
+        if node.kind_id() != ks.call_expression {
+            return None;
+        }
+        let (callee_raw, args) = two_fields(node, fs.function, fs.arguments);
+        let mut callee = unwrap_expr(callee_raw?, ks);
+        if callee.kind_id() == ks.member_expression
+            && let (Some(object), Some(prop)) = two_fields(callee, fs.object, fs.property)
+            && matches!(self.text(prop), "call" | "apply")
+        {
+            callee = unwrap_expr(object, ks);
+        }
+        ks.is_function_value(callee.kind_id())
+            .then_some((callee, args))
+    }
+
+    /// Records the names `node` and its descendants use as a class
+    /// ([`Self::class_used_names`]).
+    fn scan_class_uses(&mut self, node: AstNode<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        let nk = node.kind_id();
+        let class_ref = if nk == ks.type_identifier {
+            Some(node)
+        } else if nk == ks.new_expression {
+            node.child_by_field_id(fs.constructor)
+        } else if nk == ks.extends_clause {
+            node.child_by_field_id(fs.value)
+        } else if nk == ks.binary_expression
+            && node
+                .child_by_field_id(fs.operator)
+                .is_some_and(|op| op.kind_id() == ks.op_instanceof)
+        {
+            node.child_by_field_id(fs.right)
+        } else {
+            None
+        };
+        if let Some(name) = class_ref.map(|name| unwrap_expr(name, ks))
+            && (name.kind_id() == ks.identifier || name.kind_id() == ks.type_identifier)
+        {
+            let _: bool = self.class_used_names.insert(self.text(name).to_owned());
+        }
+        for_each_named_child(node, |child| self.scan_class_uses(child));
+    }
+
+    /// Records the module-level names bound to functions (declarations, function-valued
+    /// `const`s, imports and `require`s), in `stmts` and the bodies of its IIFEs, so a
+    /// reference to one passed as a value is a function reference ([`Self::function_ref`]).
+    fn scan_function_names(&mut self, stmts: AstNode<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        for_each_named_child(stmts, |stmt| {
+            let inner = if stmt.kind_id() == ks.export_statement {
+                stmt.child_by_field_id(fs.declaration)
+            } else {
+                Some(stmt)
+            };
+            let Some(node) = inner else {
+                return;
+            };
+            let nk = node.kind_id();
+            if nk == ks.function_declaration || nk == ks.generator_function_declaration {
+                if let Some(name) = node.child_by_field_id(fs.name) {
+                    let _: bool = self.function_names.insert(self.text(name).to_owned());
+                }
+            } else if nk == ks.lexical_declaration || nk == ks.variable_declaration {
+                for_each_named_child(node, |decl| {
+                    if decl.kind_id() != ks.variable_declarator {
+                        return;
+                    }
+                    if let Some((name, _)) = self.function_declarator(decl) {
+                        let _: bool = self.function_names.insert(name);
+                    } else if let (Some(name), Some(value)) = two_fields(decl, fs.name, fs.value)
+                        && self.is_require_call(unwrap_expr(value, ks))
+                    {
+                        let mut names = Vec::new();
+                        collect_pattern_names(name, self.source, ks, fs, &mut names);
+                        if name.kind_id() == ks.identifier {
+                            let alias = self.text(name).to_owned();
+                            let relative = unwrap_expr(value, ks)
+                                .child_by_field_id(fs.arguments)
+                                .and_then(|args| args.named_child(0))
+                                .is_some_and(|spec| is_relative_spec(&unquote(self.text(spec))));
+                            if relative {
+                                let _: bool = self.module_call_aliases.insert(alias.clone());
+                            }
+                            let _: bool = self.namespace_imports.insert(alias.clone());
+                            names.push(alias);
+                        }
+                        self.function_names.extend(names);
+                    } else {
+                        // A value of unknown kind.
+                    }
+                });
+            } else if nk == ks.import_statement {
+                for_each_named_child(node, |clause| {
+                    if clause.kind_id() != ks.import_clause {
+                        return;
+                    }
+                    for_each_named_child(clause, |child| {
+                        let ck = child.kind_id();
+                        if ck == ks.identifier {
+                            let _: bool = self.function_names.insert(self.text(child).to_owned());
+                        } else if ck == ks.named_imports {
+                            for_each_named_child(child, |spec| {
+                                let (name, alias) = two_fields(spec, fs.name, fs.alias);
+                                if let Some(local) = alias.or(name) {
+                                    let _: bool =
+                                        self.function_names.insert(self.text(local).to_owned());
+                                }
+                            });
+                        } else if ck == ks.namespace_import {
+                            // A namespace import names a module, not a function.
+                            if let Some(alias) = child.named_child(0) {
+                                let _: bool =
+                                    self.namespace_imports.insert(self.text(alias).to_owned());
+                            }
+                        } else {
+                            // Other import clause child.
+                        }
+                    });
+                });
+            } else if nk == ks.expression_statement
+                && let Some(expr) = node.named_child(0)
+                && let Some((callee, _)) = self.iife_parts(expr)
+                && let Some(body) = callee.child_by_field_id(fs.body)
+                && body.kind_id() == ks.statement_block
+            {
+                self.scan_function_names(body);
+            } else {
+                // Other statement.
+            }
+        });
+    }
+
+    /// Emits a function reference ([`CallSite::function_reference`]) for a value expression
+    /// that names a function without calling it: a callback argument (`xs.map(parse)`,
+    /// `setTimeout(tick)`, `el.addEventListener("click", this.onClick)`,
+    /// `promise.then(handle)`) or a JSX attribute (`onClick={save}`). A bare name must be a
+    /// nested function, or a module-level function or import not shadowed by a local; a
+    /// member must be `this.m` naming a member of the enclosing class or `ns.f` on a
+    /// namespace import. Anything else (a constant, a parameter) is no reference.
+    fn function_ref(&mut self, value: AstNode<'_>, scope: Scope<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        let node = unwrap_expr(value, ks);
+        let nk = node.kind_id();
+        if nk == ks.call_expression {
+            // `this.onClick.bind(this)` / `handle.bind(null, 1)` is the bound function.
+            if let Some(func) = node
+                .child_by_field_id(fs.function)
+                .map(|callee| unwrap_expr(callee, ks))
+                && func.kind_id() == ks.member_expression
+                && let (Some(bound), Some(prop)) = two_fields(func, fs.object, fs.property)
+                && self.text(prop) == "bind"
+            {
+                self.function_ref(bound, scope);
+            }
+            return;
+        }
+        let target = if nk == ks.identifier {
+            let name = self.text(node);
+            self.nested_name(name)
+                .map(|nested| (None, nested))
+                .or_else(|| {
+                    (!self.is_shadowed_locally(name)
+                        && self.function_names.contains(name)
+                        && !self.class_used_names.contains(name))
+                    .then(|| (None, name.to_owned()))
+                })
+        } else if nk == ks.member_expression
+            && let (Some(object_raw), Some(prop)) = two_fields(node, fs.object, fs.property)
+        {
+            let object = unwrap_expr(object_raw, ks);
+            let member = self.text(prop);
+            if object.kind_id() == ks.this_kw {
+                scope
+                    .class
+                    .filter(|ctx| ctx.members.contains(member))
+                    .map(|_| (Some("this".to_owned()), member.to_owned()))
+            } else if object.kind_id() == ks.identifier
+                && self.namespace_imports.contains(self.text(object))
+                && !self.is_shadowed_locally(self.text(object))
+            {
+                Some((Some(self.text(object).to_owned()), member.to_owned()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((qualifier, callee)) = target else {
+            return;
+        };
+        let owner = self.call_owner(scope);
+        self.hir.calls.push(
+            CallSite::new(callee, qualifier, Vec::new(), owner, node.span())
+                .with_function_reference(true),
+        );
+    }
+
+    /// Lowers a JSX element's tag and attributes. A component tag (`<Panel />`, `<ui.Card>`:
+    /// capitalized or a member path; lowercase names are intrinsic HTML elements) is a call
+    /// of the component, as the compiled `jsx(Panel, props)` renders it: a `direct` edge to
+    /// the function component (a class component's constructor). An attribute naming a
+    /// function (`onClick={save}`, `onClick={this.save}`) is a function reference.
+    fn jsx_element(&mut self, node: AstNode<'_>, scope: Scope<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        if let Some(name) = node.child_by_field_id(fs.name) {
+            let nk = name.kind_id();
+            let target = if nk == ks.identifier {
+                let tag = self.text(name);
+                tag.starts_with(|ch: char| ch.is_ascii_uppercase())
+                    .then(|| (None, tag.to_owned()))
+            } else if nk == ks.member_expression
+                && let (Some(object), Some(prop)) = two_fields(name, fs.object, fs.property)
+            {
+                Some((
+                    Some(self.text(object).to_owned()),
+                    self.text(prop).to_owned(),
+                ))
+            } else {
+                None
+            };
+            if let Some((qualifier, tag)) = target {
+                let callee = if qualifier.is_none() {
+                    self.nested_name(&tag).unwrap_or(tag)
+                } else {
+                    tag
+                };
+                let owner = self.call_owner(scope);
+                self.hir.calls.push(CallSite::new(
+                    callee,
+                    qualifier,
+                    Vec::new(),
+                    owner,
+                    name.span(),
+                ));
+            }
+        }
+        for_each_named_child(node, |attr| {
+            for_each_named_child(attr, |part| {
+                if part.kind_id() == ks.jsx_expression
+                    && let Some(expr) = part.named_child(0)
+                {
+                    self.function_ref(expr, scope);
+                }
+            });
+        });
+    }
+
+    /// Emits the function references among a call's arguments ([`Self::function_ref`]).
+    fn argument_refs(&mut self, args: Option<AstNode<'_>>, scope: Scope<'_>) {
+        let Some(args_node) = args else {
+            return;
+        };
+        for_each_named_child(args_node, |arg| self.function_ref(arg, scope));
+    }
+
+    /// Whether `value` is a `require("..")` call.
+    fn is_require_call(&self, value: AstNode<'_>) -> bool {
+        value.kind_id() == self.ks.call_expression
+            && value
+                .child_by_field_id(self.fs.function)
+                .is_some_and(|func| self.text(func) == "require")
     }
 
     /// Lowers an `export` statement: a declaration, a re-export, or a default export.
@@ -1022,17 +2007,61 @@ impl<'src> Lowerer<'src> {
         }
         if let Some(decl) = decl_opt {
             self.declaration(decl, true);
+            if self.is_default_export(node, decl)
+                && let Some(name) = decl.child_by_field_id(fs.name)
+            {
+                // `export default function createLogger() {}` / `export default class Foo {}`.
+                self.default_export_binding(
+                    BindingSource::FunctionValue {
+                        target: self.text(name).to_owned(),
+                    },
+                    node.span(),
+                );
+            }
             return;
         }
         let Some(exported) = exported_opt else {
             self.local_aliased_exports(node);
             return;
         };
-        if let Some(value) = default_export_function(exported, self.ks, fs) {
+        let value = unwrap_expr(exported, self.ks);
+        if value.kind_id() == self.ks.identifier {
+            let target = self.text(value).to_owned();
+            if let Some(Some(obj_info)) = self.top_object_literals.get(&target).cloned() {
+                self.publish_top_object_export(&obj_info, node.span());
+            }
+            // `const ky = createInstance(); export default ky;`: the default export is the
+            // module variable's value (typed like it, and called through what it holds), not a
+            // function named `ky`.
+            let module_value = self.hir.bindings.iter().rev().any(|binding| {
+                binding.enclosing_callable.is_none()
+                    && binding.name == target
+                    && !matches!(binding.source, BindingSource::FunctionValue { target: _ })
+            }) && !self.hir.callables.iter().any(|callable| {
+                callable.owner_type.is_none() && !callable.is_initializer && callable.name == target
+            });
+            // `export default helper`.
+            let source = if module_value {
+                BindingSource::Alias { target }
+            } else {
+                BindingSource::FunctionValue { target }
+            };
+            self.default_export_binding(source, node.span());
+        } else if value.kind_id() == self.ks.new_expression
+            || value.kind_id() == self.ks.call_expression
+        {
+            // `export default new Store()` / `export default createStore()`: importers call
+            // the value's methods.
+            let source = self.value_source(value);
+            self.default_export_binding(source, node.span());
+        } else {
+            // A function value is the callable `default`; an object records its members.
+        }
+        if let Some(func) = default_export_function(exported, self.ks, fs) {
             let decl = Decl {
                 name: "default".to_owned(),
                 kind: CallableKind::Function,
-                func: value,
+                func,
                 span: node.span(),
                 is_static: false,
                 is_property: false,
@@ -1043,6 +2072,51 @@ impl<'src> Lowerer<'src> {
             self.default_export_members(exported);
             self.module_functions(exported, Some("default".to_owned()), Visibility::Public);
         }
+    }
+
+    /// Whether the `export` statement `node` exports its declaration `decl` as the module's
+    /// default (`export default function f() {}`, `@dec export default class C {}`).
+    fn is_default_export(&self, node: AstNode<'_>, decl: AstNode<'_>) -> bool {
+        let head = self
+            .source
+            .get(node.start_byte()..decl.start_byte())
+            .unwrap_or("");
+        head.rfind("export")
+            .and_then(|at| head.get(at.saturating_add("export".len())..))
+            .is_some_and(|rest| rest.trim_start().starts_with("default"))
+    }
+
+    /// Records the module's default export as the module-level binding `default`, which an
+    /// `import x from "./m"` binds whatever `x` is called.
+    fn default_export_binding(&mut self, source: BindingSource, span: Span) {
+        if let BindingSource::FunctionValue { target } = &source
+            && self.declared_types.contains(target)
+        {
+            self.export_type_alias("default", target, span);
+            return;
+        }
+        self.hir.bindings.push(Binding::new(
+            "default".to_owned(),
+            source,
+            None,
+            self.file_span,
+            span,
+        ));
+    }
+
+    /// Exports the class or interface `target` of this file under the name `alias`
+    /// (`export default class Foo`, `export { K as Klass }`): a type alias, so `new alias()`,
+    /// `alias.staticMethod()` and `x: alias` in an importer reach `target`.
+    fn export_type_alias(&mut self, alias: &str, target: &str, span: Span) {
+        self.hir.types.push(TypeDecl::new(
+            alias.to_owned(),
+            TypeKind::Alias,
+            Vec::new(),
+            vec![Field::new(None, target.to_owned(), span)],
+            Vec::new(),
+            Some(target.to_owned()),
+            span,
+        ));
     }
 
     /// Lowers local aliased exports (`export { _null as null, _enum as enum }`) into
@@ -1060,7 +2134,11 @@ impl<'src> Lowerer<'src> {
                 };
                 let orig_name = self.text(orig);
                 let alias_name = self.text(alias);
-                if alias_name != orig_name {
+                if alias_name == orig_name {
+                    // `export { x as x }` names nothing new.
+                } else if self.declared_types.contains(orig_name) {
+                    self.export_type_alias(alias_name, orig_name, spec.span());
+                } else {
                     self.hir.bindings.push(Binding::new(
                         alias_name.to_owned(),
                         BindingSource::FunctionValue {
@@ -1137,7 +2215,7 @@ impl<'src> Lowerer<'src> {
     fn re_export(&mut self, node: AstNode<'_>, src: AstNode<'_>) {
         let ks = self.ks;
         let fs = self.fs;
-        let path = unquote(self.text(src));
+        let path = crate::canonical_module_spec(unquote(self.text(src)));
         let mut emitted = false;
         for_each_named_child(node, |child| {
             let ck = child.kind_id();
@@ -1210,8 +2288,33 @@ impl<'src> Lowerer<'src> {
         } else if nk == ks.lexical_declaration || nk == ks.variable_declaration {
             self.top_var_decl(node, exported);
         } else if nk == ks.ambient_declaration {
-            // `declare class X {}` / `declare enum E {}` / `declare namespace ns {}`.
-            for_each_named_child(node, |child| self.declaration(child, true));
+            // `declare class X {}` / `declare enum E {}` / `declare namespace ns {}` /
+            // `declare global { ... }`.
+            let is_global_block =
+                any_named_child(node, |child| child.kind_id() == ks.statement_block)
+                    && self
+                        .text(node)
+                        .trim_start()
+                        .strip_prefix("declare")
+                        .is_some_and(|rest| rest.trim_start().starts_with("global"));
+            if is_global_block {
+                let prev = self.in_global_augmentation;
+                self.in_global_augmentation = true;
+                for_each_named_child(node, |child| {
+                    if child.kind_id() == ks.statement_block {
+                        for_each_named_child(child, |member| {
+                            if member.kind_id() == ks.export_statement {
+                                self.export_statement(member);
+                            } else {
+                                self.declaration(member, false);
+                            }
+                        });
+                    }
+                });
+                self.in_global_augmentation = prev;
+            } else {
+                for_each_named_child(node, |child| self.declaration(child, true));
+            }
         } else if nk == ks.expression_statement {
             // `namespace ns {}` parses as an expression statement.
             for_each_named_child(node, |child| {
@@ -1250,10 +2353,18 @@ impl<'src> Lowerer<'src> {
             return;
         };
         let raw_name = self.text(name_node);
-        let pushed_count = raw_name.split('.').count();
-        for seg in raw_name.split('.') {
-            self.ns_stack.push(seg.to_owned());
-        }
+        let is_global_aug = raw_name == "global";
+        let prev_global = self.in_global_augmentation;
+        let pushed_count = if is_global_aug {
+            self.in_global_augmentation = true;
+            0
+        } else {
+            let count = raw_name.split('.').count();
+            for seg in raw_name.split('.') {
+                self.ns_stack.push(seg.to_owned());
+            }
+            count
+        };
         for_each_named_child(body, |child| {
             // A namespace type member lowers under its simple name, so one that reuses a
             // top-level name (`type ApiError = ..` in `namespace client` beside `class ApiError`)
@@ -1273,7 +2384,8 @@ impl<'src> Lowerer<'src> {
                     || dk == ks.type_alias_declaration
                     || dk == ks.enum_declaration
             });
-            if is_type_decl
+            if !is_global_aug
+                && is_type_decl
                 && self
                     .declared_name(child)
                     .is_some_and(|name| self.top_level_names.contains(name))
@@ -1289,6 +2401,7 @@ impl<'src> Lowerer<'src> {
         for _ in 0..pushed_count {
             drop(self.ns_stack.pop());
         }
+        self.in_global_augmentation = prev_global;
     }
 
     /// Emits `TypeDecl` nodes for namespaces that have callables or nested namespaces (when no
@@ -1355,6 +2468,51 @@ impl<'src> Lowerer<'src> {
         }
     }
 
+    /// Synthesizes `TypeDecl` nodes for ES5 constructor functions (`X.prototype.m = fn`) when no
+    /// `class X` was declared in this file, and binds `this: X` inside the matching constructor
+    /// function if present.
+    fn finish_prototype_types(&mut self) {
+        if self.prototype_types.is_empty() {
+            return;
+        }
+        for (owner, span) in mem::take(&mut self.prototype_types) {
+            if self.declared_types.contains(&owner)
+                || self.hir.types.iter().any(|ty| ty.name == owner)
+            {
+                continue;
+            }
+            let _: bool = self.declared_types.insert(owner.clone());
+            self.hir.types.push(TypeDecl::new(
+                owner.clone(),
+                TypeKind::Class,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                span,
+            ));
+            for (ctor_idx, callable) in self.hir.callables.iter().enumerate() {
+                if callable.owner_type.is_none()
+                    && !callable.is_initializer
+                    && callable.name == owner
+                    && !self.hir.bindings.iter().any(|binding| {
+                        binding.enclosing_callable == Some(ctor_idx) && binding.name == "this"
+                    })
+                {
+                    self.hir.bindings.push(Binding::new(
+                        "this".to_owned(),
+                        BindingSource::ExplicitType {
+                            type_name: owner.clone(),
+                        },
+                        Some(ctor_idx),
+                        callable.span,
+                        callable.span,
+                    ));
+                }
+            }
+        }
+    }
+
     /// Records the members of the top-level (and nested) namespace `node` declares, if any.
     fn scan_namespace(&mut self, node: AstNode<'_>) {
         self.scan_namespace_in(node, None);
@@ -1383,6 +2541,9 @@ impl<'src> Lowerer<'src> {
                 return;
             };
             let raw_name = self.text(name_node);
+            if raw_name == "global" && parent_path.is_none() {
+                return;
+            }
             let mut full_path = parent_path.map(ToOwned::to_owned);
             for seg in raw_name.split('.') {
                 let next_path = match &full_path {
@@ -1505,7 +2666,7 @@ impl<'src> Lowerer<'src> {
         let Some(src) = node.child_by_field_id(fs.source) else {
             return;
         };
-        let path = unquote(self.text(src));
+        let path = crate::canonical_module_spec(unquote(self.text(src)));
         let mut emitted = false;
         for_each_named_child(node, |clause| {
             if clause.kind_id() != ks.import_clause {
@@ -1515,12 +2676,18 @@ impl<'src> Lowerer<'src> {
             for_each_named_child(clause, |child| {
                 let ck = child.kind_id();
                 if ck == ks.identifier {
-                    // `import Foo from './foo'` binds the default export, which by
-                    // convention (linter `import/no-named-as-default`) is the entity of
-                    // the same name: `export default class Foo` / `export default Foo`.
+                    // `import Foo from './foo'` binds the module's `default` export,
+                    // whatever its local name (the exporter records `default` for every
+                    // `export default` form). A package's default export is its module
+                    // object under CommonJS interop (`import path from "path"`,
+                    // `path.join()`; `import express from "express"`), so it binds like
+                    // `import * as path`: the index drops `default` from a bare specifier
+                    // no workspace manifest maps to a workspace file
+                    // (`Workspace::bind_js_default_imports`).
+                    let symbol = Some("default".to_owned());
                     self.hir.imports.push(Import::new(
                         path.clone(),
-                        Some(self.text(child).to_owned()),
+                        symbol,
                         Some(self.text(child).to_owned()),
                         false,
                         child.span(),
@@ -1584,6 +2751,8 @@ impl<'src> Lowerer<'src> {
                 && ks.is_function_value(func.kind_id())
             {
                 let name = self.text(name_node).to_owned();
+                let sig_arity = self.declarator_call_sig_arity(decl, value_raw);
+                let callable_idx = self.hir.callables.len();
                 let callable = Decl {
                     visibility: self.top_visibility(exported, &name),
                     name,
@@ -1594,31 +2763,50 @@ impl<'src> Lowerer<'src> {
                     is_property: false,
                 };
                 self.callable(&callable, None, None);
+                if let Some((min_req, any_var)) = sig_arity
+                    && let Some(entry) = self.hir.callables.get_mut(callable_idx)
+                {
+                    widen_callable_arity(entry, min_req, any_var);
+                }
                 return;
             }
-            if exported
+            // `export const devtools = devtoolsImpl as unknown as Devtools`: another name of a
+            // module-level function (whatever type it is asserted to have), as
+            // `export { devtoolsImpl as devtools }` is.
+            if self.text(node).starts_with("const")
                 && name_node.kind_id() == ks.identifier
-                && let Some(init) = value
+                && let Some(aliased) = value.map(|val| strip_type_casts(val, ks))
+                && aliased.kind_id() == ks.identifier
+                && self.function_names.contains(self.text(aliased))
+                && self.text(aliased) != self.text(name_node)
             {
-                let obj_node = if init.kind_id() == ks.object {
-                    Some(init)
-                } else if init.kind_id() == ks.call_expression
-                    && let (Some(func_raw), Some(args)) =
-                        two_fields(init, fs.function, fs.arguments)
-                    && self.text(unwrap_expr(func_raw, ks)) == "Object.freeze"
-                    && args.named_child_count() == 1
-                    && let Some(arg0) = args.named_child(0).map(|arg| unwrap_expr(arg, ks))
-                    && arg0.kind_id() == ks.object
-                {
-                    Some(arg0)
-                } else {
-                    None
-                };
-                if let Some(obj) = obj_node
-                    && self.lower_exported_fn_object(self.text(name_node), obj, decl.span())
-                {
-                    return;
+                let target = self.text(aliased);
+                // The function is exported under the other name: other files reach it.
+                if self.top_visibility(exported, self.text(name_node)) == Visibility::Public {
+                    for callable in &mut self.hir.callables {
+                        if callable.name == target
+                            && callable.owner_type.is_none()
+                            && callable.visibility == Visibility::File
+                        {
+                            callable.visibility = Visibility::Public;
+                        }
+                    }
                 }
+                self.hir.bindings.push(Binding::new(
+                    self.text(name_node).to_owned(),
+                    BindingSource::FunctionValue {
+                        target: target.to_owned(),
+                    },
+                    None,
+                    self.file_span,
+                    decl.span(),
+                ));
+                return;
+            }
+            if name_node.kind_id() == ks.identifier
+                && self.try_top_object_var(node, decl, self.text(name_node), value, exported)
+            {
+                return;
             }
             self.declarator(
                 decl,
@@ -1636,51 +2824,126 @@ impl<'src> Lowerer<'src> {
         });
     }
 
-    /// Lowers an exported object literal whose properties are all functions/methods (e.g.
-    /// `export const Utils = { parse: (s) => ... }` or `Object.freeze({ ... })`) as a `TypeDecl`
-    /// with static methods so `Utils.parse(...)` resolves both same-file and cross-file.
-    fn lower_exported_fn_object(&mut self, obj_name: &str, obj: AstNode<'_>, span: Span) -> bool {
+    /// Records a top-level object-literal variable in [`Self::top_object_literals`] and lowers
+    /// it via [`Self::lower_exported_fn_object`] when it holds functions/methods. Returns `true`
+    /// when fully lowered.
+    fn try_top_object_var(
+        &mut self,
+        stmt: AstNode<'_>,
+        decl: AstNode<'_>,
+        var_name: &str,
+        value: Option<AstNode<'_>>,
+        exported: bool,
+    ) -> bool {
+        let ks = self.ks;
+        let fs = self.fs;
+        let obj_node = value.and_then(|init| {
+            if init.kind_id() == ks.object {
+                Some(init)
+            } else if init.kind_id() == ks.call_expression
+                && let (Some(func_raw), Some(args)) = two_fields(init, fs.function, fs.arguments)
+                && self.text(unwrap_expr(func_raw, ks)) == "Object.freeze"
+                && args.named_child_count() == 1
+                && let Some(arg0) = args.named_child(0).map(|arg| unwrap_expr(arg, ks))
+                && arg0.kind_id() == ks.object
+            {
+                Some(arg0)
+            } else {
+                None
+            }
+        });
+        if let Some(obj) = obj_node {
+            if self.top_object_literals.contains_key(var_name) {
+                if let Some(slot) = self.top_object_literals.get_mut(var_name) {
+                    *slot = None;
+                }
+            } else {
+                let info = self.extract_top_object_info(var_name, obj);
+                let _prev = self
+                    .top_object_literals
+                    .insert(var_name.to_owned(), Some(info));
+            }
+            if (exported || self.text(stmt).starts_with("const"))
+                && self.lower_exported_fn_object(var_name, obj, decl.span(), exported)
+            {
+                return true;
+            }
+        } else if let Some(slot) = self.top_object_literals.get_mut(var_name) {
+            *slot = None;
+        } else {
+            // Not a tracked object literal.
+        }
+        false
+    }
+
+    /// Lowers an exported object literal whose properties are functions/methods or identifier
+    /// references (`export const Utils = { parse: (s) => ... }`, `{ build, renamed: helper }`,
+    /// or `Object.freeze({ ... })`) as a `TypeDecl` with static methods and member bindings so
+    /// `Utils.parse(...)` and `Utils.build(...)` resolve both same-file and cross-file.
+    fn lower_exported_fn_object(
+        &mut self,
+        obj_name: &str,
+        obj: AstNode<'_>,
+        span: Span,
+        exported: bool,
+    ) -> bool {
         let ks = self.ks;
         let fs = self.fs;
         if self.declared_types.contains(obj_name) || obj.named_child_count() == 0 {
             return false;
         }
-        let mut entries: Vec<(String, AstNode<'_>, Span)> = Vec::new();
-        let mut all_funcs = true;
+        let mut entries: Vec<(String, AstNode<'_>, Span, bool)> = Vec::new();
+        let mut named_entries: Vec<(String, String, Span)> = Vec::new();
+        let mut known_shape = true;
         for_each_named_child(obj, |member| {
-            if !all_funcs {
-                return;
-            }
             let mk = member.kind_id();
-            if mk == ks.method_definition {
+            if mk == ks.shorthand_property_identifier {
+                let name = self.text(member).to_owned();
+                named_entries.push((name.clone(), name, member.span()));
+            } else if mk == ks.method_definition {
                 if let Some(name_node) = member.child_by_field_id(fs.name)
                     && (name_node.kind_id() == ks.property_identifier
                         || name_node.kind_id() == ks.identifier)
                 {
-                    entries.push((self.text(name_node).to_owned(), member, member.span()));
-                } else {
-                    all_funcs = false;
+                    let is_getter = self.modifiers(member, name_node).contains(&"get");
+                    entries.push((
+                        self.text(name_node).to_owned(),
+                        member,
+                        member.span(),
+                        is_getter,
+                    ));
                 }
             } else if mk == ks.pair {
                 if let (Some(key_node), Some(val_raw)) = two_fields(member, fs.key, fs.value)
                     && (key_node.kind_id() == ks.property_identifier
                         || key_node.kind_id() == ks.identifier)
-                    && let val = unwrap_fn(unwrap_expr(val_raw, ks), ks)
-                    && ks.is_function_value(val.kind_id())
                 {
-                    entries.push((self.text(key_node).to_owned(), val, member.span()));
-                } else {
-                    all_funcs = false;
+                    let val = unwrap_fn(unwrap_expr(val_raw, ks), ks);
+                    if val.kind_id() == ks.identifier {
+                        named_entries.push((
+                            self.text(key_node).to_owned(),
+                            self.text(val).to_owned(),
+                            member.span(),
+                        ));
+                    } else if ks.is_function_value(val.kind_id()) {
+                        entries.push((self.text(key_node).to_owned(), val, member.span(), false));
+                    } else {
+                        // Data member.
+                    }
                 }
+            } else if mk == ks.spread_element {
+                // Members copied from elsewhere: the object's shape is not this literal's.
+                known_shape = false;
             } else {
-                all_funcs = false;
+                // Comment or other member.
             }
         });
-        if !all_funcs || entries.is_empty() {
+        if !known_shape || (entries.is_empty() && named_entries.is_empty()) {
             return false;
         }
         let owner_ctx = ClassCtx {
             name: obj_name.to_owned(),
+            object_literal: true,
             ..ClassCtx::default()
         };
         let _: bool = self.declared_types.insert(obj_name.to_owned());
@@ -1693,19 +2956,203 @@ impl<'src> Lowerer<'src> {
             None,
             span,
         ));
-        for (prop_name, func_node, entry_span) in entries {
+        for (prop_name, func_node, entry_span, is_property) in entries {
             let decl = Decl {
                 name: prop_name,
                 kind: CallableKind::Method,
                 func: func_node,
                 span: entry_span,
                 is_static: true,
-                is_property: false,
+                is_property,
                 visibility: Visibility::Public,
             };
             self.callable(&decl, Some(&owner_ctx), None);
         }
+        let is_exported = exported || self.local_exports.contains(obj_name);
+        for (prop_name, target, member_span) in named_entries {
+            if is_exported {
+                let _: bool = self.published_fn_visibility.insert(target.clone());
+                for callable in &mut self.hir.callables {
+                    if callable.owner_type.is_none()
+                        && callable.name == target
+                        && callable.visibility == Visibility::File
+                    {
+                        callable.visibility = Visibility::Public;
+                    }
+                }
+            }
+            self.hir.bindings.push(Binding::new(
+                format!("{obj_name}.{prop_name}"),
+                BindingSource::FunctionValue { target },
+                None,
+                self.file_span,
+                member_span,
+            ));
+        }
         true
+    }
+
+    /// Extracts [`TopObjectInfo`] from a top-level object literal `obj` named `obj_name` for
+    /// later `module.exports = <obj_name>` / `export default <obj_name>` publishing.
+    fn extract_top_object_info(&self, obj_name: &str, obj: AstNode<'_>) -> TopObjectInfo {
+        let ks = self.ks;
+        let fs = self.fs;
+        let mut named = Vec::new();
+        let mut members = Vec::new();
+        for_each_named_child(obj, |member| {
+            let mk = member.kind_id();
+            if mk == ks.shorthand_property_identifier {
+                let name = self.text(member).to_owned();
+                named.push((name.clone(), name.clone()));
+                members.push(hir::ExportMember::new(Some(name.clone()), Some(name)));
+            } else if mk == ks.pair || mk == ks.method_definition {
+                let (key_opt, val_opt) = if mk == ks.pair {
+                    two_fields(member, fs.key, fs.value)
+                } else {
+                    (member.child_by_field_id(fs.name), None)
+                };
+                let Some(key) = key_opt else {
+                    return;
+                };
+                let kk = key.kind_id();
+                let callable_key = kk == ks.property_identifier || kk == ks.identifier;
+                let key_name = if callable_key || kk == ks.number {
+                    Some(self.text(key).to_owned())
+                } else if kk == ks.string {
+                    Some(unquote(self.text(key)))
+                } else {
+                    None
+                };
+                let inline_val = || callable_key.then(|| format!("{obj_name}.{}", self.text(key)));
+                let value = if mk == ks.method_definition {
+                    inline_val()
+                } else {
+                    val_opt.map(|val| unwrap_fn(val, ks)).and_then(|val_node| {
+                        if val_node.kind_id() == ks.identifier {
+                            let target = self.text(val_node).to_owned();
+                            if let Some(key_str) = key_name.as_deref()
+                                && callable_key
+                            {
+                                named.push((key_str.to_owned(), target.clone()));
+                            }
+                            Some(target)
+                        } else if ks.is_function_value(val_node.kind_id()) {
+                            inline_val()
+                        } else {
+                            None
+                        }
+                    })
+                };
+                members.push(hir::ExportMember::new(key_name, value));
+            } else if mk == ks.comment {
+                // Ignore comments.
+            } else {
+                members.push(hir::ExportMember::new(None, None));
+            }
+        });
+        TopObjectInfo { named, members }
+    }
+
+    /// Publishes named entries and `default_export_members` for `module.exports = API` /
+    /// `export default API` when `API` is a top-level object literal.
+    fn publish_top_object_export(&mut self, info: &TopObjectInfo, span: Span) {
+        for (key, value) in &info.named {
+            self.published_exports
+                .push((key.clone(), value.clone(), span));
+        }
+        self.hir
+            .default_export_members
+            .extend(info.members.iter().cloned());
+    }
+
+    /// Computes the combined `(min_required, any_variadic)` arity from any type annotation or
+    /// cast (`: Type`, `as Type`, `satisfies Type`, `<Type>x`, or inline `as { (): ... }`)
+    /// wrapping a `variable_declarator` function initializer.
+    fn declarator_call_sig_arity(
+        &self,
+        decl: AstNode<'_>,
+        value_raw: Option<AstNode<'_>>,
+    ) -> Option<(usize, bool)> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let mut type_nodes = Vec::new();
+        if let Some(ty_ann) = decl.child_by_field_id(fs.type_) {
+            type_nodes.push(ty_ann);
+        }
+        if let Some(mut cur) = value_raw {
+            loop {
+                let ck = cur.kind_id();
+                if ck == ks.parenthesized_expression || ck == ks.non_null_expression {
+                    let Some(inner) = cur.named_child(0) else {
+                        break;
+                    };
+                    cur = inner;
+                } else if ck == ks.as_expression || ck == ks.satisfies_expression {
+                    if let Some(ty_node) = cur.named_child(1) {
+                        type_nodes.push(ty_node);
+                    }
+                    let Some(inner) = cur.named_child(0) else {
+                        break;
+                    };
+                    cur = inner;
+                } else if ks.type_assertion != 0 && ck == ks.type_assertion {
+                    if let Some(first) = cur.named_child(0) {
+                        let ty_node = if first.kind_id() == ks.type_arguments {
+                            first.named_child(0)
+                        } else {
+                            Some(first)
+                        };
+                        if let Some(ty) = ty_node {
+                            type_nodes.push(ty);
+                        }
+                    }
+                    let Some(inner) = cur.named_child(1) else {
+                        break;
+                    };
+                    cur = inner;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut combined: Option<(usize, bool)> = None;
+        let mut merge = |req: usize, var: bool| match combined {
+            Some((prev_req, prev_var)) => {
+                combined = Some((prev_req.min(req), prev_var || var));
+            }
+            None => combined = Some((req, var)),
+        };
+        for raw_ty in type_nodes {
+            let Some(ty) = unwrap_type_node(raw_ty, ks) else {
+                continue;
+            };
+            let tk = ty.kind_id();
+            if tk == ks.type_identifier || tk == ks.nested_type_identifier {
+                if let Some(&(req, var)) = self.call_sig_arities.get(self.text(ty)) {
+                    merge(req, var);
+                }
+            } else if tk == ks.generic_type {
+                if let Some(name_node) = ty.child_by_field_id(fs.name)
+                    && let Some(&(req, var)) = self.call_sig_arities.get(self.text(name_node))
+                {
+                    merge(req, var);
+                }
+            } else if tk == ks.object_type || tk == ks.intersection_type {
+                let mut members = Vec::new();
+                collect_intersection(ty, ks, &mut members);
+                for member in members {
+                    for_each_named_child(member, |child| {
+                        if child.kind_id() == ks.call_signature {
+                            let (req, var) = self.sig_arity(child);
+                            merge(req, var);
+                        }
+                    });
+                }
+            } else {
+                // Other type annotation.
+            }
+        }
+        combined
     }
 
     /// Lowers the functions a module-level expression holds outside any function, whose
@@ -1789,12 +3236,7 @@ impl<'src> Lowerer<'src> {
                 }
             });
         } else if nk == ks.assignment_expression {
-            let (Some(left), Some(right)) = two_fields(node, fs.left, fs.right) else {
-                return;
-            };
-            let target = self.text(left);
-            let member_path = is_dotted_name(target).then(|| target.to_owned());
-            self.module_functions(right, member_path, visibility);
+            self.module_assignment(node, path.is_none(), visibility);
         } else if nk == ks.call_expression || nk == ks.new_expression {
             let factory_owner = self.factory_object_owner(node, path.as_deref());
             if let Some(args) = node.child_by_field_id(fs.arguments) {
@@ -1814,6 +3256,134 @@ impl<'src> Lowerer<'src> {
             }
         } else {
             // Other expression.
+        }
+    }
+
+    /// Lowers the functions a module-level assignment `node` stores
+    /// ([`Self::module_functions`]): under the dotted target (`a.b = function () {}`), and,
+    /// for a statement of its own (`top`), the `CommonJS` exports (`exports.slug = ..`,
+    /// `module.exports.slug = ..` export `slug`; `module.exports = ..`).
+    fn module_assignment(&mut self, node: AstNode<'_>, top: bool, visibility: Visibility) {
+        let (Some(left), Some(right)) = two_fields(node, self.fs.left, self.fs.right) else {
+            return;
+        };
+        let target = self.text(left);
+        if top && matches!(target, "module.exports" | "exports") {
+            self.commonjs_default_export(right, node.span());
+            return;
+        }
+        // `window.Store = store`: a global of the runtime defined by this file.
+        if top && self.global_object_assignment(target, right, node.span()) {
+            return;
+        }
+        if let Some((owner, member)) = prototype_dot_member(left, self.source, self.ks, self.fs) {
+            let func = unwrap_fn(unwrap_expr(right, self.ks), self.ks);
+            if self.ks.is_function_value(func.kind_id()) {
+                let _: &mut Span = self
+                    .prototype_types
+                    .entry(owner.to_owned())
+                    .or_insert_with(|| node.span());
+                let ctx = ClassCtx {
+                    name: owner.to_owned(),
+                    ..ClassCtx::default()
+                };
+                let decl = Decl {
+                    name: member,
+                    kind: CallableKind::Method,
+                    func,
+                    span: node.span(),
+                    is_static: false,
+                    is_property: false,
+                    visibility: Visibility::Public,
+                };
+                let callable_idx = self.hir.callables.len();
+                self.callable(&decl, Some(&ctx), None);
+                if func.kind_id() == self.ks.arrow_function {
+                    self.hir.bindings.retain(|binding| {
+                        binding.name != "this" || binding.enclosing_callable != Some(callable_idx)
+                    });
+                }
+                return;
+            }
+        }
+        if top
+            && let Some(name) = target
+                .strip_prefix("module.exports.")
+                .or_else(|| target.strip_prefix("exports."))
+                .filter(|name| is_dotted_name(name) && !name.contains('.'))
+        {
+            self.module_functions(right, Some(name.to_owned()), Visibility::Public);
+            return;
+        }
+        let member_path = is_dotted_name(target).then(|| target.to_owned());
+        // A function stored on a member of an exported name (`export function f() {}` then
+        // `f.create = () => ..`) is reached through the export from other modules.
+        let stored = match target.split_once('.') {
+            Some((owner, member))
+                if top && !member.contains('.') && self.local_exports.contains(owner) =>
+            {
+                Visibility::Public
+            }
+            _ => visibility,
+        };
+        self.module_functions(right, member_path, stored);
+    }
+
+    /// Lowers `module.exports = <value>`, the `CommonJS` module's export: a function is the
+    /// module's `default` export (named by its own name when it has one, else `default`), as
+    /// is a named function, class or value (`module.exports = Store`); an object's inline
+    /// functions are exported under their keys (`module.exports = { parse() {} }`).
+    fn commonjs_default_export(&mut self, value: AstNode<'_>, span: Span) {
+        let ks = self.ks;
+        let fs = self.fs;
+        let node = unwrap_fn(value, ks);
+        let nk = node.kind_id();
+        if ks.is_function_value(nk) {
+            let own = node
+                .child_by_field_id(fs.name)
+                .map(|name| self.text(name).to_owned())
+                .filter(|name| !self.top_level_names.contains(name));
+            if let Some(name) = own {
+                self.module_callable(name.clone(), node, Visibility::Public);
+                self.default_export_binding(BindingSource::FunctionValue { target: name }, span);
+            } else {
+                self.module_callable("default".to_owned(), node, Visibility::Public);
+            }
+        } else if nk == ks.identifier {
+            let ident = self.text(node).to_owned();
+            if let Some(Some(obj_info)) = self.top_object_literals.get(&ident).cloned() {
+                self.publish_top_object_export(&obj_info, span);
+            }
+            self.default_export_binding(BindingSource::FunctionValue { target: ident }, span);
+        } else if nk == ks.object {
+            // `module.exports = { parse, run: runAll }` exports the functions it names.
+            self.publish_export_entries(node, span);
+            for_each_named_child(node, |member| {
+                let mk = member.kind_id();
+                let (key, func) = if mk == ks.method_definition {
+                    (member.child_by_field_id(fs.name), Some(member))
+                } else if mk == ks.pair {
+                    let (key, val) = two_fields(member, fs.key, fs.value);
+                    (key, val.map(|inner| unwrap_fn(inner, ks)))
+                } else {
+                    (None, None)
+                };
+                let (Some(key_node), Some(func_node)) = (key, func) else {
+                    return;
+                };
+                let kk = key_node.kind_id();
+                let is_fn = func_node.kind_id() == ks.method_definition
+                    || ks.is_function_value(func_node.kind_id());
+                if is_fn && (kk == ks.property_identifier || kk == ks.identifier) {
+                    let name = self.text(key_node).to_owned();
+                    self.module_callable(name, func_node, Visibility::Public);
+                }
+            });
+        } else if nk == ks.new_expression || nk == ks.call_expression {
+            let source = self.value_source(node);
+            self.default_export_binding(source, span);
+        } else {
+            // Another value exports no callable.
         }
     }
 
@@ -1920,7 +3490,33 @@ impl<'src> Lowerer<'src> {
         else {
             return false;
         };
-        let path = unquote(self.text(spec));
+        let path = crate::canonical_module_spec(unquote(self.text(spec)));
+        self.pattern_import(name_node, path)
+    }
+
+    /// The module a dynamic `import("./lib")` (with or without `await`) loads.
+    fn dynamic_import_spec(&self, value: AstNode<'_>) -> Option<String> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let call = unwrap_expr(value, ks);
+        if call.kind_id() != ks.call_expression {
+            return None;
+        }
+        let (func, args) = two_fields(call, fs.function, fs.arguments);
+        if func?.kind_id() != ks.import_kw {
+            return None;
+        }
+        let spec = args?
+            .named_child(0)
+            .filter(|arg| arg.kind_id() == ks.string)?;
+        Some(crate::canonical_module_spec(unquote(self.text(spec))))
+    }
+
+    /// Lowers the names `name_node` binds to the module `path` (`m` of `const m = require(..)`
+    /// or `await import(..)`, `a` and `c` of `const { a, b: c } = ..`) to imports.
+    fn pattern_import(&mut self, name_node: AstNode<'_>, path: String) -> bool {
+        let ks = self.ks;
+        let fs = self.fs;
         let nk = name_node.kind_id();
         if nk == ks.identifier {
             self.hir.imports.push(Import::new(
@@ -1972,6 +3568,7 @@ impl<'src> Lowerer<'src> {
             type_param_bounds: self.type_param_bounds(node),
             method_aliases: BTreeMap::new(),
             this_object_fields: BTreeMap::new(),
+            object_literal: false,
         };
         if let Some(body_node) = body {
             for_each_named_child(body_node, |member| {
@@ -2001,11 +3598,22 @@ impl<'src> Lowerer<'src> {
                 }
             });
         });
+        let first_member = self.hir.callables.len();
         if let Some(body_node) = body {
+            // A member's span covers the decorators written before it (`@Get('/a') m() {}`).
+            let mut decorated: Option<Span> = None;
             for_each_named_child(body_node, |member| {
-                self.class_member(member, &ctx, &mut fields);
+                if member.kind_id() == ks.decorator {
+                    decorated = decorated.or_else(|| Some(member.span()));
+                    return;
+                }
+                if member.kind_id() == ks.comment {
+                    return;
+                }
+                self.class_member(member, &ctx, &mut fields, decorated.take());
             });
         }
+        self.class_initializers(node, body, &ctx, first_member);
         self.hir.types.push(TypeDecl::new(
             ctx.name,
             TypeKind::Class,
@@ -2172,11 +3780,182 @@ impl<'src> Lowerer<'src> {
         });
     }
 
+    /// Lowers the code a class runs outside its methods. Decorators, the `extends` expression,
+    /// static field initializers and `static {}` blocks run when the class is defined (in
+    /// `module_init` for a module-level class); instance field initializers run in the
+    /// constructor, synthesized (`<Class>.constructor`, calling the base constructor) when
+    /// the class declares none and an initializer makes a call.
+    fn class_initializers(
+        &mut self,
+        node: AstNode<'_>,
+        body: Option<AstNode<'_>>,
+        ctx: &ClassCtx,
+        first_member: usize,
+    ) {
+        let ks = self.ks;
+        let fs = self.fs;
+        let defining = Scope {
+            callable: None,
+            class: Some(ctx),
+        };
+        for_each_named_child(node, |child| {
+            let ck = child.kind_id();
+            if ck == ks.decorator {
+                self.walk(child, defining, self.file_span, false);
+            } else if ck == ks.class_heritage {
+                for_each_named_child(child, |clause| {
+                    if clause.kind_id() == ks.extends_clause
+                        && let Some(value) = clause.child_by_field_id(fs.value)
+                    {
+                        self.walk(value, defining, self.file_span, false);
+                    }
+                });
+            } else {
+                // Name, type parameters, body.
+            }
+        });
+        let Some(body_node) = body else {
+            return;
+        };
+        let mut instance_inits = Vec::new();
+        for_each_named_child(body_node, |member| {
+            let mk = member.kind_id();
+            if mk == ks.decorator {
+                self.walk(member, defining, self.file_span, false);
+            } else if mk == ks.class_static_block {
+                if let Some(block) = member.child_by_field_id(fs.body) {
+                    self.walk(block, defining, block.span(), false);
+                }
+            } else if mk == ks.public_field_definition {
+                for_each_named_child(member, |part| {
+                    if part.kind_id() == ks.decorator {
+                        self.walk(part, defining, self.file_span, false);
+                    }
+                });
+                let (Some(name_node), Some(value)) = two_fields(member, fs.name, fs.value) else {
+                    return;
+                };
+                if self.modifiers(member, name_node).contains(&"static") {
+                    self.walk(value, defining, self.file_span, false);
+                } else {
+                    instance_inits.push((member, value));
+                }
+            } else if mk == ks.method_definition {
+                // Parameter decorators (`m(@Inject(T) t: T)`) run when the class is defined.
+                if let Some(params) = member.child_by_field_id(fs.parameters) {
+                    for_each_named_child(params, |param| {
+                        for_each_named_child(param, |part| {
+                            if part.kind_id() == ks.decorator {
+                                self.walk(part, defining, self.file_span, false);
+                            }
+                        });
+                    });
+                }
+            } else {
+                // Other members run nothing when the class is defined.
+            }
+        });
+        let runs_code: Vec<(AstNode<'_>, AstNode<'_>)> = instance_inits
+            .into_iter()
+            .filter(|(_, value)| {
+                !self
+                    .lowered_fns
+                    .contains(&unwrap_expr(*value, ks).start_byte())
+                    && self.contains_call(*value)
+            })
+            .collect();
+        let (Some(first), Some(last)) = (runs_code.first(), runs_code.last()) else {
+            return;
+        };
+        let ctor = self
+            .hir
+            .callables
+            .iter()
+            .enumerate()
+            .skip(first_member)
+            .find(|(_, callable)| {
+                callable.kind == CallableKind::Constructor
+                    && callable.owner_type.as_deref() == Some(ctx.name.as_str())
+            })
+            .map(|(idx, _)| idx);
+        let ctor_idx = ctor.unwrap_or_else(|| self.synthesize_constructor(ctx, first.0, last.0));
+        let in_ctor = Scope {
+            callable: Some(ctor_idx),
+            class: Some(ctx),
+        };
+        for (member, value) in runs_code {
+            self.walk(value, in_ctor, member.span(), false);
+        }
+    }
+
+    /// Emits the implicit constructor of a class that declares none but whose instance field
+    /// initializers (`first` through `last`) make calls: it runs them, after calling the base
+    /// class constructor (`super(...args)`) when the class extends one.
+    fn synthesize_constructor(
+        &mut self,
+        ctx: &ClassCtx,
+        first: AstNode<'_>,
+        last: AstNode<'_>,
+    ) -> usize {
+        let idx = self.hir.callables.len();
+        let span = join_spans(first.span(), last.span());
+        self.hir.callables.push(
+            Callable::new(
+                "constructor".to_owned(),
+                CallableKind::Constructor,
+                Some(ctx.name.clone()),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                span,
+            )
+            .with_arity(true, 0)
+            .with_visibility(Visibility::Public),
+        );
+        self.hir.bindings.push(Binding::new(
+            "this".to_owned(),
+            BindingSource::ExplicitType {
+                type_name: ctx.name.clone(),
+            },
+            Some(idx),
+            span,
+            span,
+        ));
+        if let Some(base) = ctx.base.clone() {
+            self.hir
+                .calls
+                .push(CallSite::new(base, None, Vec::new(), Some(idx), span));
+        }
+        idx
+    }
+
+    /// Whether `node` holds a call, `new` or tagged template outside nested functions.
+    fn contains_call(&self, node: AstNode<'_>) -> bool {
+        let ks = self.ks;
+        let kind = node.kind_id();
+        if kind == ks.call_expression || kind == ks.new_expression {
+            return true;
+        }
+        if ks.is_function_value(kind) || ks.is_walk_leaf(kind) {
+            return false;
+        }
+        any_named_child(node, |child| self.contains_call(child))
+    }
+
     /// Lowers one class body member (method, accessor, field, or abstract signature).
-    fn class_member(&mut self, member: AstNode<'_>, ctx: &ClassCtx, fields: &mut Vec<Field>) {
+    /// `decorated` is the span of the decorators written before it, if any.
+    fn class_member(
+        &mut self,
+        member: AstNode<'_>,
+        ctx: &ClassCtx,
+        fields: &mut Vec<Field>,
+        decorated: Option<Span>,
+    ) {
         let ks = self.ks;
         let fs = self.fs;
         let mk = member.kind_id();
+        let member_span =
+            decorated.map_or_else(|| member.span(), |deco| join_spans(deco, member.span()));
         if mk == ks.method_definition || mk == ks.abstract_method_signature {
             let Some(name_node) = member.child_by_field_id(fs.name) else {
                 return;
@@ -2198,7 +3977,7 @@ impl<'src> Lowerer<'src> {
                 name,
                 kind,
                 func: member,
-                span: member.span(),
+                span: member_span,
                 is_static,
                 is_property: modifiers.contains(&"get"),
                 visibility,
@@ -2226,7 +4005,7 @@ impl<'src> Lowerer<'src> {
                     name,
                     kind: CallableKind::Method,
                     func,
-                    span: member.span(),
+                    span: member_span,
                     is_static,
                     is_property: false,
                     visibility,
@@ -2261,13 +4040,7 @@ impl<'src> Lowerer<'src> {
             if let Some(node) = ty_node {
                 self.ref_fields(&name, node, &ty, &ctx.type_params, fields);
             }
-            if let Some(init) = value {
-                let scope = Scope {
-                    callable: None,
-                    class: Some(ctx),
-                };
-                self.walk(init, scope, self.file_span, false);
-            }
+            // The initializer's calls are lowered by `class_initializers`.
         } else {
             // Other class member.
         }
@@ -2294,6 +4067,7 @@ impl<'src> Lowerer<'src> {
         fields: Option<&mut Vec<Field>>,
     ) {
         let fs = self.fs;
+        let _: bool = self.lowered_fns.insert(decl.func.start_byte());
         let (params, return_types) = self.callable_signature(decl, class);
         let callable_idx = self.hir.callables.len();
         let ns_owner = if class.is_none() {
@@ -2322,7 +4096,9 @@ impl<'src> Lowerer<'src> {
             .with_arity(params.is_variadic, params.optional)
             .with_static(is_static)
             .with_property(decl.is_property)
-            .with_visibility(decl.visibility),
+            .with_visibility(decl.visibility)
+            // An `abstract m(): T;` member is a declaration: implementations override it.
+            .with_body(decl.func.kind_id() != self.ks.abstract_method_signature),
         );
         let (params_node_opt, body_opt) = two_fields(decl.func, fs.parameters, fs.body);
         if let Some(body) = body_opt {
@@ -2344,7 +4120,7 @@ impl<'src> Lowerer<'src> {
             self.local_names.push(BTreeSet::new());
             self.local_call_callees.push(BTreeMap::new());
             self.local_uniform_objects.push(BTreeMap::new());
-            self.bind_params(&params, Some(callable_idx), scope_span, decl.span);
+            self.bind_params(&params, Some(callable_idx), scope_span, decl.span, None);
             let scope = Scope {
                 callable: Some(callable_idx),
                 class,
@@ -2393,7 +4169,7 @@ impl<'src> Lowerer<'src> {
     }
 
     /// Synthesizes a return struct for an unannotated callable that returns an object literal
-    /// exposing local nested functions, or records a single returned nested callable on
+    /// exposing local nested functions or inline methods, or records returned callables on
     /// [`Callable::returned_values`].
     fn prepare_callable_return_shape(
         &mut self,
@@ -2403,7 +4179,11 @@ impl<'src> Lowerer<'src> {
         body: AstNode<'_>,
         scope_span: Span,
         frame: &[(String, Option<String>)],
-    ) -> Option<(String, String, BTreeSet<String>)> {
+    ) -> Option<RetObjMethods> {
+        let returned = self.returned_function_values(body, frame);
+        if let Some(entry) = self.hir.callables.get_mut(callable_idx) {
+            entry.returned_values = returned;
+        }
         if !self
             .hir
             .callables
@@ -2412,28 +4192,32 @@ impl<'src> Lowerer<'src> {
         {
             return None;
         }
-        let returned_methods = self.infer_returned_object_methods(body, frame);
-        if returned_methods.is_empty() {
-            if let Some((qualified, ret_span)) = self.infer_returned_nested_callable(body, frame)
-                && let Some(entry) = self.hir.callables.get_mut(callable_idx)
-            {
-                entry
-                    .returned_values
-                    .push(ReturnedValue::new(Some(qualified), ret_span));
-            }
+        let shape = self.collect_returned_object_shape(body, frame);
+        if shape.named_methods.is_empty() && shape.inline_methods.is_empty() {
             return None;
         }
-        let synth_name = class.map_or_else(
+        let base_synth = class.map_or_else(
             || format!("__ret_{}", decl.name),
             |ctx| format!("__ret_{}_{}", ctx.name, decl.name),
         );
+        let synth_name = if self.declared_types.insert(base_synth.clone()) {
+            base_synth
+        } else {
+            let dedup = format!("{base_synth}_{callable_idx}");
+            let _: bool = self.declared_types.insert(dedup.clone());
+            dedup
+        };
         let self_binding = format!("__ret_self_{callable_idx}");
+        let mut method_names: BTreeSet<String> = shape.named_methods.keys().cloned().collect();
+        for (name, _, _, _, _) in &shape.inline_methods {
+            let _: bool = method_names.insert(name.clone());
+        }
         self.hir.types.push(TypeDecl::new(
             synth_name.clone(),
             TypeKind::Struct,
             Vec::new(),
             Vec::new(),
-            returned_methods.iter().cloned().collect(),
+            method_names.into_iter().collect(),
             None,
             decl.span,
         ));
@@ -2449,7 +4233,40 @@ impl<'src> Lowerer<'src> {
             scope_span,
             decl.span,
         ));
-        Some((synth_name, self_binding, returned_methods))
+        for (method_name, func_node, entry_span, is_property, is_arrow) in shape.inline_methods {
+            let ret_owner_ctx = ClassCtx {
+                name: synth_name.clone(),
+                object_literal: !is_arrow,
+                ..ClassCtx::default()
+            };
+            let method_idx = self.hir.callables.len();
+            let method_decl = Decl {
+                name: method_name,
+                kind: CallableKind::Method,
+                func: func_node,
+                span: entry_span,
+                is_static: false,
+                is_property,
+                visibility: Visibility::Public,
+            };
+            self.callable(&method_decl, Some(&ret_owner_ctx), None);
+            if is_arrow {
+                self.hir.bindings.retain(|binding| {
+                    binding.name != "this" || binding.enclosing_callable != Some(method_idx)
+                });
+            }
+            self.captures
+                .push((callable_idx, method_idx, entry_span, is_arrow));
+        }
+        let mut local_to_key = BTreeMap::new();
+        for (key, local) in shape.named_methods {
+            let _: &mut String = local_to_key.entry(local).or_insert(key);
+        }
+        Some(RetObjMethods {
+            synth_name,
+            self_binding,
+            local_to_key,
+        })
     }
 
     /// Lowers a callable's parameters and return types, applying inline object-type param
@@ -2511,7 +4328,12 @@ impl<'src> Lowerer<'src> {
             {
                 return_types.push(ctx.name.clone());
             } else if let Some(inferred) = self.infer_return_type(body, class, &fn_tparams) {
-                return_types.push(inferred);
+                // An `async` function returns a promise of what its `return`s return.
+                if self.is_async(decl.func) && !inferred.starts_with("Promise<") {
+                    return_types.push(format!("Promise<{inferred}>"));
+                } else {
+                    return_types.push(inferred);
+                }
             } else {
                 // No inferred return type.
             }
@@ -2624,6 +4446,22 @@ impl<'src> Lowerer<'src> {
         }
     }
 
+    /// Whether the function, arrow or method `func` is declared `async`.
+    fn is_async(&self, func: AstNode<'_>) -> bool {
+        let fs = self.fs;
+        let Some(params) = func
+            .child_by_field_id(fs.parameters)
+            .or_else(|| func.child_by_field_id(fs.parameter))
+        else {
+            return false;
+        };
+        self.source
+            .get(func.start_byte()..params.start_byte())
+            .unwrap_or("")
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .any(|word| word == "async")
+    }
+
     /// Lowers a callable's return type annotation, substituting `this` with the enclosing class.
     fn callable_return_type(&self, ret: AstNode<'_>, class: Option<&ClassCtx>) -> String {
         let text = self.type_text(ret);
@@ -2662,7 +4500,11 @@ impl<'src> Lowerer<'src> {
             else {
                 return;
             };
-            let is_optional = ck == ks.optional_parameter || val_opt.is_some();
+            let is_optional = ck == ks.optional_parameter
+                || val_opt.is_some()
+                || ty_opt.is_some_and(|ty_node| {
+                    type_includes_undefined_or_void(ty_node, ks, self.source)
+                });
             let pk = pattern.kind_id();
             if pk == ks.this_kw {
                 if let Some(ty_node) = ty_opt {
@@ -2714,13 +4556,16 @@ impl<'src> Lowerer<'src> {
 
     /// Binds typed parameters to their types and untyped ones to an opaque function value,
     /// so a call through a parameter (`callback()`) is an indirect call, never a declared
-    /// function of the same name.
+    /// function of the same name. An untyped parameter of an inline callback (`host`: the
+    /// call it is an argument of, and its position) is a [`BindingSource::LambdaParam`]: the
+    /// callee says what it is passed.
     fn bind_params(
         &mut self,
         params: &Params,
         callable: Option<usize>,
         scope_span: Span,
         decl_span: Span,
+        host: Option<(Span, u32)>,
     ) {
         if let Some(this_ty) = params.this_type.as_deref() {
             let resolved_this = callable
@@ -2742,13 +4587,21 @@ impl<'src> Lowerer<'src> {
                 decl_span,
             ));
         }
-        for param in &params.list {
+        for (position, param) in params.list.iter().enumerate() {
             let Some(name) = param.name.as_deref() else {
                 continue;
             };
             let source = if param.type_name.is_empty() {
-                BindingSource::FunctionValue {
-                    target: "<closure>".to_owned(),
+                match (host, u32::try_from(position)) {
+                    (Some((call, arg_index)), Ok(param_index)) => BindingSource::LambdaParam {
+                        call: Some(call),
+                        arg_index,
+                        param_index,
+                        declared: None,
+                    },
+                    (Some(_) | None, _) => BindingSource::FunctionValue {
+                        target: "<closure>".to_owned(),
+                    },
                 }
             } else {
                 BindingSource::ExplicitType {
@@ -2802,8 +4655,83 @@ impl<'src> Lowerer<'src> {
                 fields.push(Field::new(None, primary, ty.span()));
             });
         });
-        let decl = self.object_type(self.text(name_node).to_owned(), node, body, fields);
+        let iface = self.text(name_node).to_owned();
+        let decl = self.object_type(iface.clone(), node, body, fields);
         self.hir.types.push(decl);
+        if !self.in_global_augmentation
+            && let Some(body_node) = body
+        {
+            self.interface_methods(&iface, body_node);
+        }
+    }
+
+    /// Emits the interface method declarations ([`Self::interface_methods`]) once the file is
+    /// lowered, except where the file also defines a method of that owner and name (an
+    /// interface merged with a same-named object of methods: `interface Schema { check(): this }`
+    /// beside `const Schema = make<Schema>({ check() {..} })`), whose definition stands for it.
+    fn finish_interface_methods(&mut self) {
+        for decl in mem::take(&mut self.iface_methods) {
+            let defined = self.hir.callables.iter().any(|callable| {
+                callable.name == decl.name && callable.owner_type == decl.owner_type
+            });
+            if !defined {
+                self.hir.callables.push(decl);
+            }
+        }
+    }
+
+    /// Records each method an interface declares (`find(id: string): Repo;`) as a bodyless
+    /// declaration callable of the interface: calls through the interface bind to it, and it
+    /// dispatches to the implementations. Overloads and merged declarations share one.
+    fn interface_methods(&mut self, iface: &str, body: AstNode<'_>) {
+        let ks = self.ks;
+        let fs = self.fs;
+        for_each_named_child(body, |member| {
+            if member.kind_id() != ks.method_signature {
+                return;
+            }
+            let (Some(name_node), ret_opt) = two_fields(member, fs.name, fs.return_type) else {
+                return;
+            };
+            let nk = name_node.kind_id();
+            if nk != ks.property_identifier && nk != ks.private_property_identifier {
+                return;
+            }
+            let name = self.text(name_node).to_owned();
+            let exists = self.iface_methods.iter().any(|callable| {
+                callable.name == name && callable.owner_type.as_deref() == Some(iface)
+            });
+            if exists {
+                return;
+            }
+            let params = self.params(member);
+            let returns = ret_opt
+                .map(|ret| {
+                    // `m(): this` returns the implementing value: the interface, here.
+                    let text = self.type_text(ret);
+                    if text == "this" {
+                        iface.to_owned()
+                    } else {
+                        text
+                    }
+                })
+                .into_iter()
+                .collect();
+            self.iface_methods.push(
+                Callable::new(
+                    name,
+                    CallableKind::Method,
+                    Some(iface.to_owned()),
+                    self.type_params(member),
+                    params.list,
+                    returns,
+                    member.span(),
+                )
+                .with_arity(params.is_variadic, params.optional)
+                .with_visibility(Visibility::Public)
+                .with_body(false),
+            );
+        });
     }
 
     /// Builds an interface [`TypeDecl`] from an object type body.
@@ -3214,8 +5142,9 @@ impl<'src> Lowerer<'src> {
         }
     }
 
-    /// For a pure index-signature object type (`{ [k: string]: V }` with no named members and
-    /// no mapped-type clause), returns `Some(V)` when `V` is a concrete type.
+    /// For a pure index-signature or mapped object type (`{ [k: string]: V }` or
+    /// `{ [K in keyof E]: V }` with no named members), returns `Some(V)` (falling back to
+    /// `"unknown"` for mapped types whose value depends on `K` or indexed accesses).
     fn pure_index_signature_value(&self, object: AstNode<'_>) -> Option<String> {
         let ks = self.ks;
         let mut index_sig = None;
@@ -3227,7 +5156,11 @@ impl<'src> Lowerer<'src> {
             let ck = child.kind_id();
             if ck == ks.comment {
                 // Ignore comments.
-            } else if ck == ks.index_signature && index_sig.is_none() {
+            } else if (ck == ks.index_signature
+                || (ck == ks.property_signature
+                    && any_named_child(child, |sub| sub.kind_id() == ks.mapped_type_clause)))
+                && index_sig.is_none()
+            {
                 index_sig = Some(child);
             } else {
                 invalid = true;
@@ -3237,10 +5170,25 @@ impl<'src> Lowerer<'src> {
             return None;
         }
         let sig = index_sig?;
-        if any_named_child(sig, |child| child.kind_id() == ks.mapped_type_clause) {
-            return None;
-        }
+        let mut mapped_clause = None;
+        for_each_named_child(sig, |child| {
+            if mapped_clause.is_none() && child.kind_id() == ks.mapped_type_clause {
+                mapped_clause = Some(child);
+            }
+        });
         let val_ty = self.type_text(sig.child_by_field_id(self.fs.type_)?);
+        if let Some(clause) = mapped_clause {
+            let mut bound_vars = Vec::new();
+            if let Some(name_node) = clause.child_by_field_id(self.fs.name) {
+                bound_vars.push(self.text(name_node).to_owned());
+            }
+            let cleaned = strip_bound_var_in_generics(&val_ty, &bound_vars);
+            return Some(if is_concrete_type_name(&cleaned) {
+                cleaned
+            } else {
+                "unknown".to_owned()
+            });
+        }
         is_concrete_type_name(&val_ty).then_some(val_ty)
     }
 
@@ -3356,7 +5304,12 @@ impl<'src> Lowerer<'src> {
             }
         } else if nk == ks.array_type {
             node.named_child(0).map_or_else(String::new, |elem| {
-                format!("Array<{}>", self.type_text(elem))
+                let elem_ty = self.type_text(elem);
+                if elem_ty.is_empty() {
+                    "Array<unknown>".to_owned()
+                } else {
+                    format!("Array<{elem_ty}>")
+                }
             })
         } else if nk == ks.generic_type {
             self.generic_type_text(node)
@@ -3374,11 +5327,13 @@ impl<'src> Lowerer<'src> {
         }
     }
 
-    /// Normalizes `Readonly<T>` / `Partial<T>` to `T` and `ReadonlyArray<T>` to `Array<T>`.
+    /// Normalizes `Readonly<T>` / `Partial<T>` to `T`, `ReadonlyArray<T>` to `Array<T>`, and
+    /// generic type arguments recursively (`Box<Todo[]>` to `Box<Array<Todo>>`, `Set<Events[K]>`
+    /// to `Set`).
     fn generic_type_text(&self, node: AstNode<'_>) -> String {
         let fs = self.fs;
         let (name_opt, list_opt) = two_fields(node, fs.name, fs.type_arguments);
-        let name = name_opt.map_or("", |ident| self.text(ident));
+        let name = name_opt.map_or("", |ident| self.text(ident)).trim();
         if name == "ReturnType"
             && let Some(list) = list_opt
             && list.named_child_count() == 1
@@ -3395,10 +5350,43 @@ impl<'src> Lowerer<'src> {
             && list.named_child_count() == 1
             && let Some(only) = list.named_child(0)
         {
+            let inner = self.type_text(only);
             return match name {
-                "Array" | "ReadonlyArray" => format!("Array<{}>", self.type_text(only)),
-                _ => self.type_text(only),
+                "Array" | "ReadonlyArray" => {
+                    if inner.is_empty() {
+                        "Array".to_owned()
+                    } else {
+                        format!("Array<{inner}>")
+                    }
+                }
+                _ => inner,
             };
+        }
+        if !name.is_empty()
+            && let Some(list) = list_opt
+        {
+            let mut args = Vec::with_capacity(list.named_child_count());
+            for_each_named_child(list, |arg| {
+                if arg.kind_id() != self.ks.comment {
+                    args.push(self.type_text(arg));
+                }
+            });
+            if !args.is_empty() {
+                if args.iter().all(String::is_empty) {
+                    return name.to_owned();
+                }
+                let formatted: Vec<&str> = args
+                    .iter()
+                    .map(|arg| {
+                        if arg.is_empty() {
+                            "unknown"
+                        } else {
+                            arg.as_str()
+                        }
+                    })
+                    .collect();
+                return format!("{name}<{}>", formatted.join(", "));
+            }
         }
         self.text(node).trim().to_owned()
     }
@@ -3443,7 +5431,19 @@ impl<'src> Lowerer<'src> {
             let base = self.text(ctor);
             Some(value.child_by_field_id(self.fs.type_arguments).map_or_else(
                 || base.to_owned(),
-                |targs| format!("{base}{}", self.text(targs).trim()),
+                |targs| {
+                    let mut args = Vec::with_capacity(targs.named_child_count());
+                    for_each_named_child(targs, |arg| {
+                        if arg.kind_id() != ks.comment {
+                            args.push(self.type_text(arg));
+                        }
+                    });
+                    if args.is_empty() {
+                        format!("{base}{}", self.text(targs).trim())
+                    } else {
+                        format!("{base}<{}>", args.join(", "))
+                    }
+                },
             ))
         } else if vk == ks.as_expression {
             value
@@ -3675,6 +5675,35 @@ impl<'src> Lowerer<'src> {
         self.walk_cursor(&mut cursor, scope, scope_span, is_callee);
     }
 
+    /// Lowers the call expression `node` ([`Self::call`]), walks its callee and arguments, and
+    /// records the functions it passes as values ([`Self::argument_refs`]).
+    fn walk_call(&mut self, node: AstNode<'_>, scope: Scope<'_>, scope_span: Span) {
+        let (func, args) = two_fields(node, self.fs.function, self.fs.arguments);
+        if let Some(func_node) = func {
+            self.call(node, func_node, args, scope);
+            self.walk(func_node, scope, scope_span, true);
+        }
+        if let Some(args_node) = args {
+            let ks = self.ks;
+            let mut position = 0_u32;
+            for_each_named_child(args_node, |arg| {
+                if ks.is_function_value(arg.kind_id()) {
+                    let _: Option<(Span, u32)> = self
+                        .callback_hosts
+                        .insert(arg.start_byte(), (node.span(), position));
+                }
+                if arg.kind_id() != ks.comment {
+                    position = position.saturating_add(1);
+                }
+            });
+            self.walk(args_node, scope, scope_span, false);
+            if let Some(func_node) = func {
+                self.bind_collection_callback_param(func_node, args_node, scope);
+            }
+        }
+        self.argument_refs(args, scope);
+    }
+
     /// Cursor-reusing worker for [`Self::walk`].
     #[expect(
         clippy::too_many_lines,
@@ -3683,7 +5712,7 @@ impl<'src> Lowerer<'src> {
     fn walk_cursor(
         &mut self,
         cursor: &mut TreeCursor<'_>,
-        scope: Scope<'_>,
+        mut scope: Scope<'_>,
         scope_span: Span,
         is_callee: bool,
     ) {
@@ -3700,20 +5729,13 @@ impl<'src> Lowerer<'src> {
             scope_span
         };
         if kind == ks.call_expression {
-            let (func, args) = two_fields(node, fs.function, fs.arguments);
-            if let Some(func_node) = func {
-                self.call(node, func_node, args, scope);
-                self.walk(func_node, scope, next_scope, true);
-            }
-            if let Some(args_node) = args {
-                self.walk(args_node, scope, next_scope, false);
-                if let Some(func_node) = func {
-                    self.bind_collection_callback_param(func_node, args_node, scope);
-                }
-            }
+            self.walk_call(node, scope, next_scope);
             return;
         } else if kind == ks.new_expression {
             self.new_expr(node, scope);
+            self.argument_refs(node.child_by_field_id(fs.arguments), scope);
+        } else if kind == ks.jsx_opening_element || kind == ks.jsx_self_closing_element {
+            self.jsx_element(node, scope);
         } else if kind == ks.member_expression && !is_callee {
             self.property_read(node, scope);
         } else if kind == ks.assignment_expression || kind == ks.augmented_assignment_expression {
@@ -3750,7 +5772,15 @@ impl<'src> Lowerer<'src> {
                     && let Some(qualified) = self.own_nested_name(&short)
                 {
                     let is_arrow = func.kind_id() == ks.arrow_function;
+                    let sig_arity =
+                        self.declarator_call_sig_arity(decl, decl.child_by_field_id(fs.value));
+                    let callable_idx = self.hir.callables.len();
                     self.nested_callable(qualified, func, decl.span(), scope, is_arrow);
+                    if let Some((min_req, any_var)) = sig_arity
+                        && let Some(entry) = self.hir.callables.get_mut(callable_idx)
+                    {
+                        widen_callable_arity(entry, min_req, any_var);
+                    }
                     return;
                 }
                 self.declarator(decl, scope, next_scope);
@@ -3781,10 +5811,28 @@ impl<'src> Lowerer<'src> {
                     }
                 }
             }
-        } else if ks.is_function_value(kind) {
+        } else if (ks.is_function_value(kind) || kind == ks.method_definition)
+            && self.lowered_fns.contains(&node.start_byte())
+        {
+            // Lowered as a callable of its own: its body is not this code's.
+            return;
+        } else if ks.is_function_value(kind) || kind == ks.method_definition {
+            // An inline method of an object literal (`run({ fetch(request) {..} })`) binds
+            // its parameters like any function value: they hide outer names in its body.
+            if scope.callable.is_none()
+                && node
+                    .child_by_field_id(fs.body)
+                    .is_some_and(|body| self.contains_call(body))
+            {
+                // An inline callback in module-level code (`test("x", async (t) => {..})`)
+                // runs as part of `module_init`: its parameters and locals are
+                // `module_init`'s, scoped to its body, never module globals.
+                scope.callable = self.call_owner(scope);
+            }
             if let Some(body) = node.child_by_field_id(fs.body) {
                 let params = self.params(node);
-                self.bind_params(&params, scope.callable, body.span(), node.span());
+                let host = self.callback_hosts.get(&node.start_byte()).copied();
+                self.bind_params(&params, scope.callable, body.span(), node.span(), host);
             }
         } else if kind == ks.function_declaration || kind == ks.generator_function_declaration {
             self.nested_function(node, scope);
@@ -3887,15 +5935,15 @@ impl<'src> Lowerer<'src> {
     }
 
     /// If `name` resolves in the nested-function stack to a method exposed on an enclosing
-    /// callable's synthesized object-literal return struct, returns `(self_binding_name, name)`.
-    fn ret_obj_method_self(&self, name: &str) -> Option<String> {
+    /// callable's synthesized object-literal return struct, returns `(self_binding_name, exposed_key)`.
+    fn ret_obj_method_self(&self, name: &str) -> Option<(String, String)> {
         for (frame, ret_obj) in self.nested.iter().zip(self.ret_obj_methods.iter()).rev() {
             if let Some((_, qual)) = frame.iter().find(|(short, _)| short == name) {
                 if qual.is_some()
-                    && let Some((_, self_binding, methods)) = ret_obj
-                    && methods.contains(name)
+                    && let Some(info) = ret_obj
+                    && let Some(exposed_key) = info.local_to_key.get(name)
                 {
-                    return Some(self_binding.clone());
+                    return Some((info.self_binding.clone(), exposed_key.clone()));
                 }
                 return None;
             }
@@ -3919,8 +5967,11 @@ impl<'src> Lowerer<'src> {
             .ret_obj_methods
             .last()
             .and_then(|entry| entry.as_ref())
-            .filter(|(_, _, methods)| methods.contains(&short_name))
-            .map(|(synth_name, _, _)| synth_name.clone());
+            .and_then(|info| {
+                info.local_to_key
+                    .get(&short_name)
+                    .map(|exposed_key| (info.synth_name.clone(), exposed_key.clone()))
+            });
         let decl = Decl {
             name,
             kind: CallableKind::Function,
@@ -3931,11 +5982,11 @@ impl<'src> Lowerer<'src> {
             visibility: Visibility::File,
         };
         self.callable(&decl, scope.class, None);
-        if let Some(synth_owner) = ret_obj_owner
+        if let Some((synth_owner, exposed_name)) = ret_obj_owner
             && let Some(entry) = self.hir.callables.get_mut(callable_idx)
         {
             entry.owner_type = Some(synth_owner);
-            entry.name = short_name;
+            entry.name = exposed_name;
             entry.kind = CallableKind::Method;
             entry.visibility = Visibility::Public;
         }
@@ -4009,10 +6060,13 @@ impl<'src> Lowerer<'src> {
         let fk = func_node.kind_id();
         let (qualifier, callee) = if fk == ks.identifier {
             let name = self.text(func_node);
-            if let Some(self_binding) = self.ret_obj_method_self(name) {
-                (Some(self_binding), name.to_owned())
+            if let Some((self_binding, exposed_name)) = self.ret_obj_method_self(name) {
+                (Some(self_binding), exposed_name)
             } else if let Some(nested) = self.nested_name(name) {
                 (None, nested)
+            } else if self.module_call_aliases.contains(name) && !self.is_shadowed_locally(name) {
+                // `const build = require("./single"); build()` calls its `module.exports`.
+                (Some(name.to_owned()), "default".to_owned())
             } else if !self.ns_stack.is_empty() && !self.is_shadowed_locally(name) {
                 let mut found_ns = None;
                 for depth in (1..=self.ns_stack.len()).rev() {
@@ -4059,24 +6113,19 @@ impl<'src> Lowerer<'src> {
             let Some((qual, target)) = self.member_call_target(func_node, scope) else {
                 return;
             };
-            (qual, target)
+            let temp = func_node
+                .child_by_field_id(self.fs.object)
+                .zip(qual.as_deref())
+                .and_then(|(object, qual_text)| {
+                    self.element_receiver(object, qual_text, scope, node.span())
+                });
+            (temp.or(qual), target)
         } else if fk == ks.call_expression {
-            let Some(inner_fn_raw) = func_node.child_by_field_id(self.fs.function) else {
+            let outer_argc = args.and_then(|list| call_arg_count_opt(list, ks));
+            let Some(target) = self.resolve_curried_callee(func_node, outer_argc) else {
                 return;
             };
-            let inner_fn = unwrap_expr(inner_fn_raw, ks);
-            if inner_fn.kind_id() == ks.identifier {
-                let inner_name = self.text(inner_fn);
-                if !self.is_shadowed_locally(inner_name)
-                    && let Some(target) = self.returned_callables.get(inner_name)
-                {
-                    (None, target.clone())
-                } else {
-                    return;
-                }
-            } else {
-                return;
-            }
+            (None, target)
         } else {
             return;
         };
@@ -4084,8 +6133,152 @@ impl<'src> Lowerer<'src> {
         if let Some(list) = node.child_by_field_id(self.fs.type_arguments) {
             for_each_named_child(list, |arg| type_args.push(self.type_text(arg)));
         }
-        let site = CallSite::new(callee, qualifier, type_args, scope.callable, node.span());
-        self.hir.calls.push(with_args(site, node, args, ks));
+        // `super.m()` names the base class's `m` statically: it never dispatches back to an
+        // override (the calling override included).
+        let via_super = fk == ks.member_expression
+            && func_node
+                .child_by_field_id(self.fs.object)
+                .is_some_and(|object| unwrap_expr(object, ks).kind_id() == ks.super_kw);
+        let owner = self.call_owner(scope);
+        let site = CallSite::new(callee, qualifier, type_args, owner, node.span())
+            .with_non_virtual(via_super);
+        self.push_call_site(site, node, args);
+    }
+
+    /// Resolves a curried call chain `f(...)(...)` (up to 4 hops) through
+    /// [`Self::returned_callables`], using `arg_count` to pick between multi-branch targets.
+    fn resolve_curried_callee(
+        &self,
+        mut inner_call: AstNode<'_>,
+        outer_argc: Option<usize>,
+    ) -> Option<String> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let mut hop_argcs = vec![outer_argc];
+        let head_name = loop {
+            if hop_argcs.len() > 4 {
+                return None;
+            }
+            let inner_fn_raw = inner_call.child_by_field_id(fs.function)?;
+            let inner_fn = unwrap_expr(inner_fn_raw, ks);
+            if inner_fn.kind_id() == ks.identifier {
+                let name = self.text(inner_fn);
+                if self.is_shadowed_locally(name) {
+                    return None;
+                }
+                break name.to_owned();
+            }
+            if inner_fn.kind_id() == ks.call_expression {
+                let hop_argc = inner_call
+                    .child_by_field_id(fs.arguments)
+                    .and_then(|list| call_arg_count_opt(list, ks));
+                hop_argcs.push(hop_argc);
+                inner_call = inner_fn;
+            } else {
+                return None;
+            }
+        };
+        let mut current = head_name;
+        for argc in hop_argcs.into_iter().rev() {
+            let candidates = self.returned_callables.get(&current)?;
+            let chosen = self.filter_callables_by_arity(candidates, argc);
+            current = chosen.into_iter().next()?;
+        }
+        Some(current)
+    }
+
+    /// Records `site` with its argument count and, when every argument is counted,
+    /// [`CallSite::arg_types`] ([`Self::call_arg_types`]).
+    fn push_call_site(&mut self, site: CallSite, node: AstNode<'_>, args: Option<AstNode<'_>>) {
+        let counted = with_args(site, node, args, self.ks);
+        let typed = match (counted.arg_count, args) {
+            (Some(_), Some(list)) => {
+                let arg_types = self.call_arg_types(list);
+                counted.with_arg_types(arg_types)
+            }
+            _ => counted,
+        };
+        self.hir.calls.push(typed);
+    }
+
+    /// [`CallSite::arg_types`] of a call's arguments: a function value is a lambda
+    /// ([`hir::LAMBDA_ARG`]), `new T(..)` and `x as T` are a `T`, a name or member chain is
+    /// left for the core to type (`#expr:pets`), anything else (a literal, a call, an
+    /// operator) unknown.
+    fn call_arg_types(&self, args: AstNode<'_>) -> Vec<Option<String>> {
+        let ks = self.ks;
+        let mut out = Vec::new();
+        for_each_named_child(args, |arg| {
+            if arg.kind_id() == ks.comment {
+                return;
+            }
+            let value = unwrap_expr(arg, ks);
+            let vk = value.kind_id();
+            let ty = if ks.is_function_value(unwrap_fn(arg, ks).kind_id()) {
+                Some(hir::LAMBDA_ARG.to_owned())
+            } else if vk == ks.new_expression {
+                self.new_type(value)
+            } else if vk == ks.as_expression {
+                value
+                    .named_child(1)
+                    .map(|ty| self.type_text(ty))
+                    .filter(|ty| is_concrete_type_name(ty))
+            } else if (vk == ks.identifier && !matches!(self.text(value), "undefined" | "NaN"))
+                || (vk == ks.member_expression && is_dotted_name(self.text(value)))
+            {
+                Some(format!("#expr:{}", self.text(value)))
+            } else {
+                None
+            };
+            out.push(ty);
+        });
+        out
+    }
+
+    /// A temporary typing a call's receiver `object` (written `qual`) as an element of
+    /// another value, when it is one: `(await r.load())` is what the promise resolves to, and
+    /// `items.get(k)` on a `Map<K, V>` is a `V` (the map's values, typed by the resolver from
+    /// `items`'s own declared type, so a same-named map elsewhere never types it). `None` for
+    /// any other receiver.
+    fn element_receiver(
+        &mut self,
+        object: AstNode<'_>,
+        qual: &str,
+        scope: Scope<'_>,
+        call_span: Span,
+    ) -> Option<String> {
+        let ks = self.ks;
+        let fs = self.fs;
+        let collection = if awaits(object, ks) {
+            qual.to_owned()
+        } else {
+            let inner = unwrap_expr(object, ks);
+            let (func_raw, args) = two_fields(inner, fs.function, fs.arguments);
+            let func = unwrap_expr(func_raw?, ks);
+            let (recv, prop) = two_fields(func, fs.object, fs.property);
+            if inner.kind_id() != ks.call_expression
+                || func.kind_id() != ks.member_expression
+                || self.text(prop?) != "get"
+                || args?.named_child_count() != 1
+            {
+                return None;
+            }
+            let recv_text = self.rewrite_object_qualifier(self.qualifier_text(recv?));
+            let last_seg = recv_text.rsplit('.').next().unwrap_or(&recv_text);
+            if !self.known_map_values.contains_key(last_seg) {
+                return None;
+            }
+            format!("{recv_text}.values()")
+        };
+        let temp = format!("__elem_{}", object.start_byte());
+        self.hir.bindings.push(Binding::new(
+            temp.clone(),
+            BindingSource::CollectionElem { collection },
+            scope.callable,
+            call_span,
+            object.span(),
+        ));
+        Some(temp)
     }
 
     /// Binds the first untyped parameter of a collection-iteration callback
@@ -4106,12 +6299,14 @@ impl<'src> Lowerer<'src> {
         let (Some(recv_raw), Some(prop)) = two_fields(func, fs.object, fs.property) else {
             return;
         };
-        if !matches!(
-            self.text(prop),
-            "map" | "forEach" | "filter" | "find" | "findLast" | "some" | "every" | "flatMap"
-        ) {
-            return;
-        }
+        // Which parameter of the callback is handed an element: a promise's `then` hands
+        // its value (as `await` gives it), `reduce` its accumulator first.
+        let element_param = match self.text(prop) {
+            "map" | "forEach" | "filter" | "find" | "findLast" | "findIndex" | "some" | "every"
+            | "flatMap" | "then" => 0_usize,
+            "reduce" | "reduceRight" => 1_usize,
+            _ => return,
+        };
         let Some(callback) = args_node
             .named_child(0)
             .map(|arg| unwrap_fn(arg, ks))
@@ -4122,8 +6317,31 @@ impl<'src> Lowerer<'src> {
         let Some(body) = callback.child_by_field_id(fs.body) else {
             return;
         };
+        let recv = unwrap_expr(recv_raw, ks);
+        let object_iter = unwrap_object_iter_call(recv, ks, fs, self.source);
+        let body_span = body.span();
+        let cb_span = callback.span();
+        let owner_matches = |enclosing: Option<usize>| -> bool {
+            enclosing == scope.callable
+                || (scope.callable.is_none() && enclosing == self.module_init)
+        };
+        let entries_arg = match object_iter {
+            Some(("entries", arg0)) => Some(arg0),
+            None => unwrap_method_entries_call(recv, ks, fs, self.source),
+            _ => None,
+        };
+        if let Some(arg0) = entries_arg {
+            self.bind_entries_callback_param(
+                arg0,
+                callback,
+                element_param,
+                scope,
+                (body_span, cb_span),
+            );
+            return;
+        }
         let params = self.params(callback);
-        let Some(first_param) = params.list.first() else {
+        let Some(first_param) = params.list.get(element_param) else {
             return;
         };
         if !first_param.type_name.is_empty() {
@@ -4132,26 +6350,110 @@ impl<'src> Lowerer<'src> {
         let Some(param_name) = first_param.name.as_deref() else {
             return;
         };
-        let recv = unwrap_expr(recv_raw, ks);
-        let base_coll = self.rewrite_object_qualifier(self.qualifier_text(recv));
+        let base_coll = if let Some(("values", arg0)) = object_iter {
+            let base = self.rewrite_object_qualifier(self.qualifier_text(arg0));
+            if base.ends_with(".values()") {
+                base
+            } else {
+                format!("{base}.values()")
+            }
+        } else {
+            self.rewrite_object_qualifier(self.qualifier_text(recv))
+        };
         let last_seg = base_coll.rsplit('.').next().unwrap_or(&base_coll);
+        // `byName.forEach((v, k) => ..)` on a `Map<K, V>` (built here, or declared so) hands
+        // its values.
+        let declared_map = || {
+            self.hir.bindings.iter().rev().any(|entry| {
+                entry.name == last_seg
+                    && matches!(&entry.source, BindingSource::ExplicitType { type_name }
+                        if ["Map<", "ReadonlyMap<", "WeakMap<"]
+                            .iter()
+                            .any(|map| type_name.trim_start().starts_with(map)))
+            })
+        };
         let collection = if self.text(prop) == "forEach"
-            && self.known_map_values.contains_key(last_seg)
+            && (self.known_map_values.contains_key(last_seg) || declared_map())
             && !base_coll.ends_with(".values()")
         {
             format!("{base_coll}.values()")
         } else {
             base_coll
         };
-        let body_span = body.span();
-        let cb_span = callback.span();
         if let Some(binding) = self.hir.bindings.iter_mut().rev().find(|entry| {
             entry.name == param_name
-                && entry.enclosing_callable == scope.callable
+                && owner_matches(entry.enclosing_callable)
                 && entry.scope_span == body_span
                 && entry.span == cb_span
         }) {
             binding.source = BindingSource::CollectionElem { collection };
+        }
+    }
+
+    /// Rebinds `([k, v])` / `([, v])` destructured callback parameters of `Object.entries(arg0)`
+    /// or `<map>.entries()` to [`BindingSource::CollectionKey`] and [`BindingSource::CollectionElem`].
+    fn bind_entries_callback_param(
+        &mut self,
+        arg0: AstNode<'_>,
+        callback: AstNode<'_>,
+        element_param: usize,
+        scope: Scope<'_>,
+        (body_span, cb_span): (Span, Span),
+    ) {
+        let ks = self.ks;
+        let fs = self.fs;
+        let Some((pattern, ty_opt)) = callback_nth_param_pattern(callback, element_param, ks, fs)
+        else {
+            return;
+        };
+        if ty_opt.is_some() || pattern.kind_id() != ks.array_pattern {
+            return;
+        }
+        let arg0_qual = self.rewrite_object_qualifier(self.qualifier_text(arg0));
+        let values_coll = if arg0_qual.ends_with(".values()") {
+            arg0_qual.clone()
+        } else {
+            format!("{arg0_qual}.values()")
+        };
+        let owner_matches = |enclosing: Option<usize>| -> bool {
+            enclosing == scope.callable
+                || (scope.callable.is_none() && enclosing == self.module_init)
+        };
+        let mut slot_idx = 0_usize;
+        let mut cursor = pattern.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = AstNode::new(cursor.node());
+                let text = self.text(child);
+                if text == "," {
+                    slot_idx = slot_idx.saturating_add(1);
+                } else if child.kind_id() == ks.identifier {
+                    let new_source = match slot_idx {
+                        0 => Some(BindingSource::CollectionKey {
+                            collection: arg0_qual.clone(),
+                        }),
+                        1 => Some(BindingSource::CollectionElem {
+                            collection: values_coll.clone(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(source) = new_source
+                        && let Some(binding) = self.hir.bindings.iter_mut().rev().find(|entry| {
+                            entry.name == text
+                                && owner_matches(entry.enclosing_callable)
+                                && entry.scope_span == body_span
+                                && entry.span == cb_span
+                        })
+                    {
+                        binding.source = source;
+                    }
+                } else {
+                    // Punctuation or nested destructuring.
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
         }
     }
 
@@ -4220,6 +6522,13 @@ impl<'src> Lowerer<'src> {
             && let Some(aliased_method) = ctx.method_aliases.get(&callee)
         {
             return Some((Some("this".to_owned()), aliased_method.clone()));
+        }
+        if ok == ks.this_kw
+            && let Some(ctx) = scope.class
+            && ctx.object_literal
+        {
+            // `this.log()` in a method of `const store = { inc() { this.log(); } }`.
+            return Some((Some(ctx.name.clone()), callee));
         }
         if let Some(ctor_ty) = self.resolve_this_object_field(unwrapped_obj, scope) {
             return Some((Some(ctor_ty), callee));
@@ -4319,63 +6628,92 @@ impl<'src> Lowerer<'src> {
                 self.text(inner).to_owned()
             }
         } else if ik == ks.subscript_expression {
-            if let (Some(obj), Some(idx_raw)) =
-                (inner.child_by_field_id(fs.object), inner.named_child(1))
-            {
+            if let (Some(obj), Some(idx_raw)) = two_fields(inner, fs.object, fs.index) {
                 let idx = unwrap_expr(idx_raw, ks);
                 if idx.kind_id() == ks.number {
-                    return format!("{}.{}", self.qualifier_text(obj), self.text(idx));
+                    // A heterogeneous tuple (`[A, B]`, lowered as a `__tuple_` struct) reads
+                    // the field of that position; an array's index reads its element.
+                    let base = self.qualifier_text(obj);
+                    let is_tuple = self.hir.bindings.iter().rev().any(|binding| {
+                        binding.name == base
+                            && matches!(&binding.source, BindingSource::ExplicitType { type_name }
+                                if type_name.starts_with("__tuple_"))
+                    });
+                    return if is_tuple {
+                        format!("{base}.{}", self.text(idx))
+                    } else {
+                        format!("{base}[{}]", self.text(idx))
+                    };
                 }
             }
             self.text(inner).to_owned()
         } else if ik == ks.call_expression {
-            if let (Some(func_raw), Some(args)) = two_fields(inner, fs.function, fs.arguments) {
-                let func = unwrap_expr(func_raw, ks);
-                let fk = func.kind_id();
-                if !self.member_aliases.is_empty() && fk == ks.identifier {
-                    let fn_name = self.text(func);
-                    if !self.is_shadowed_locally(fn_name)
-                        && let Some(target) = self.member_aliases.get(fn_name)
-                    {
-                        return format!("{target}{}", self.text(args));
-                    }
-                } else if fk == ks.member_expression
-                    && let (Some(obj), Some(prop)) = two_fields(func, fs.object, fs.property)
-                {
-                    let prop_name = self.text(prop);
-                    if prop_name == "get"
-                        && args.named_child_count() == 1
-                        && !self.known_map_values.is_empty()
-                    {
-                        let recv_text = self.qualifier_text(obj);
-                        let last_seg = recv_text.rsplit('.').next().unwrap_or(&recv_text);
-                        if let Some(val_ty) = self.known_map_values.get(last_seg)
-                            && is_concrete_type_name(val_ty)
-                        {
-                            return val_ty.clone();
-                        }
-                    }
-                    let obj_unwrapped = unwrap_expr(obj, ks);
-                    let ok = obj_unwrapped.kind_id();
-                    if ok == ks.new_expression
-                        || ok == ks.as_expression
-                        || (ks.type_assertion != 0 && ok == ks.type_assertion)
-                    {
-                        return format!(
-                            "{}.{}{}",
-                            self.qualifier_text(obj_unwrapped),
-                            prop_name,
-                            self.text(args)
-                        );
-                    }
-                } else {
-                    // Other call target.
-                }
-            }
-            self.text(inner).to_owned()
+            self.call_qualifier_text(inner)
         } else {
             self.text(inner).to_owned()
         }
+    }
+
+    /// Formats a `call_expression` receiver for [`Self::qualifier_text`], normalizing explicit
+    /// type arguments and expanding unshadowed member aliases.
+    fn call_qualifier_text(&self, call_node: AstNode<'_>) -> String {
+        let ks = self.ks;
+        let fs = self.fs;
+        if let (Some(func_raw), Some(args)) = two_fields(call_node, fs.function, fs.arguments) {
+            let func = unwrap_expr(func_raw, ks);
+            let fk = func.kind_id();
+            let targs_suffix =
+                call_node
+                    .child_by_field_id(fs.type_arguments)
+                    .map_or_else(String::new, |targs| {
+                        let mut norm_args = Vec::with_capacity(targs.named_child_count());
+                        for_each_named_child(targs, |arg| {
+                            if arg.kind_id() != ks.comment {
+                                norm_args.push(self.type_text(arg));
+                            }
+                        });
+                        if norm_args.is_empty() {
+                            self.text(targs).trim().to_owned()
+                        } else {
+                            format!("<{}>", norm_args.join(", "))
+                        }
+                    });
+            if !self.member_aliases.is_empty() && fk == ks.identifier {
+                let fn_name = self.text(func);
+                if !self.is_shadowed_locally(fn_name)
+                    && let Some(target) = self.member_aliases.get(fn_name)
+                {
+                    return format!("{target}{targs_suffix}{}", self.text(args));
+                }
+            } else if fk == ks.member_expression
+                && let (Some(obj), Some(prop)) = two_fields(func, fs.object, fs.property)
+            {
+                let prop_name = self.text(prop);
+                let obj_unwrapped = unwrap_expr(obj, ks);
+                let ok = obj_unwrapped.kind_id();
+                if ok == ks.new_expression
+                    || ok == ks.as_expression
+                    || (ks.type_assertion != 0 && ok == ks.type_assertion)
+                {
+                    return format!(
+                        "{}.{}{targs_suffix}{}",
+                        self.qualifier_text(obj_unwrapped),
+                        prop_name,
+                        self.text(args)
+                    );
+                }
+            } else {
+                // Other call target.
+            }
+            if !targs_suffix.is_empty() {
+                return format!(
+                    "{}{targs_suffix}{}",
+                    self.qualifier_text(func),
+                    self.text(args)
+                );
+            }
+        }
+        self.text(call_node).to_owned()
     }
 
     /// Lowers a `new Server(...)` / `new ns.Server(...)` constructor call.
@@ -4409,7 +6747,8 @@ impl<'src> Lowerer<'src> {
         } else {
             return;
         };
-        let site = CallSite::new(callee, qualifier, Vec::new(), scope.callable, node.span());
+        let owner = self.call_owner(scope);
+        let site = CallSite::new(callee, qualifier, Vec::new(), owner, node.span());
         self.hir.calls.push(with_args(site, node, args, ks));
     }
 
@@ -4468,6 +6807,12 @@ impl<'src> Lowerer<'src> {
             return;
         };
         let value_opt = value_raw.map(|val| unwrap_expr(val, ks));
+        if let Some(path) = value_opt.and_then(|val| self.dynamic_import_spec(val))
+            && self.pattern_import(name_node, path)
+        {
+            // `const m = await import("./lib")` binds the module like `import * as m`.
+            return;
+        }
         let nk = name_node.kind_id();
         if nk != ks.identifier {
             if nk == ks.object_pattern
@@ -4579,7 +6924,40 @@ impl<'src> Lowerer<'src> {
             }
         } else if let Some(value) = value_opt {
             self.record_local_object_or_call(&name, value);
-            if value.kind_id() == ks.subscript_expression
+            if value_raw.is_some_and(|raw| awaits(raw, ks)) {
+                // `await e` is what the `Promise<T>` `e` resolves to: its element, or directly
+                // `Array<...>` when awaiting a non-generic same-file `Promise<Array<T>>` function
+                // so subsequent `us[0]` / `for..of` keeps the inner element type.
+                let awaited_collection = value
+                    .kind_id()
+                    .eq(&ks.call_expression)
+                    .then(|| value.child_by_field_id(fs.function))
+                    .flatten()
+                    .map(|func| unwrap_expr(func, ks))
+                    .filter(|func| func.kind_id() == ks.identifier)
+                    .map(|func| self.text(func))
+                    .filter(|fn_name| {
+                        !self.is_shadowed_locally(fn_name)
+                            && !self.generic_fn_names.contains(*fn_name)
+                    })
+                    .and_then(|fn_name| self.fn_return_types.get(fn_name))
+                    .and_then(|ret| {
+                        ret.trim()
+                            .strip_prefix("Promise<")
+                            .or_else(|| ret.trim().strip_prefix("PromiseLike<"))
+                            .and_then(|rest| rest.strip_suffix('>'))
+                            .map(str::trim)
+                    })
+                    .filter(|inner| inner.starts_with("Array<"));
+                awaited_collection.map_or_else(
+                    || BindingSource::CollectionElem {
+                        collection: self.rewrite_object_qualifier(self.qualifier_text(value)),
+                    },
+                    |inner_arr| BindingSource::ExplicitType {
+                        type_name: inner_arr.to_owned(),
+                    },
+                )
+            } else if value.kind_id() == ks.subscript_expression
                 && let Some(obj_raw) = value.child_by_field_id(fs.object)
                 && let obj = unwrap_expr(obj_raw, ks)
                 && obj.kind_id() == ks.identifier
@@ -4599,7 +6977,11 @@ impl<'src> Lowerer<'src> {
                 )
             }
         } else {
-            return;
+            // `let done;`: a local whose value is assigned later. Unbound, the name would
+            // read as one nothing declares (a runtime global).
+            BindingSource::FunctionValue {
+                target: "<closure>".to_owned(),
+            }
         };
         if let BindingSource::ExplicitType { type_name } = &source {
             if let Some(val_ty) = extract_map_value_type(type_name) {
@@ -5116,12 +7498,21 @@ impl<'src> Lowerer<'src> {
             .is_some_and(|between| between.split_whitespace().any(|word| word == "of"));
         let right_unwrapped = unwrap_expr(right, ks);
         let collection = if is_of
-            && right_unwrapped.kind_id() == ks.call_expression
-            && let Some(func_raw) = right_unwrapped.child_by_field_id(fs.function)
-            && let func = unwrap_expr(func_raw, ks)
-            && func.kind_id() == ks.member_expression
-            && let (Some(recv), Some(prop)) = two_fields(func, fs.object, fs.property)
-            && self.text(prop) == "entries"
+            && let Some((method, arg0)) =
+                unwrap_object_iter_call(right_unwrapped, ks, fs, self.source)
+        {
+            let base = self.rewrite_object_qualifier(self.qualifier_text(arg0));
+            if method == "values" {
+                if base.ends_with(".values()") {
+                    base
+                } else {
+                    format!("{base}.values()")
+                }
+            } else {
+                base
+            }
+        } else if is_of
+            && let Some(recv) = unwrap_method_entries_call(right_unwrapped, ks, fs, self.source)
         {
             self.rewrite_object_qualifier(self.qualifier_text(recv))
         } else {
@@ -5380,6 +7771,57 @@ impl<'src> Lowerer<'src> {
     }
 }
 
+/// Whether `node` awaits its value: an `await_expression`, possibly in parentheses, `!` or
+/// `satisfies` ([`unwrap_expr`] strips all of them).
+fn awaits(mut node: AstNode<'_>, ks: &TsKindIds) -> bool {
+    loop {
+        let nk = node.kind_id();
+        if nk == ks.await_expression {
+            return true;
+        }
+        if (nk == ks.parenthesized_expression
+            || nk == ks.non_null_expression
+            || nk == ks.satisfies_expression)
+            && let Some(child) = node.named_child(0)
+        {
+            node = child;
+            continue;
+        }
+        return false;
+    }
+}
+
+/// Whether a module specifier names a file relative to the importer (`./a`, `../b`, `.`).
+fn is_relative_spec(spec: &str) -> bool {
+    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+}
+
+/// The smallest span covering both `left` and `right`.
+const fn join_spans(left: Span, right: Span) -> Span {
+    Span::new(
+        if left.start_line < right.start_line {
+            left.start_line
+        } else {
+            right.start_line
+        },
+        if left.end_line > right.end_line {
+            left.end_line
+        } else {
+            right.end_line
+        },
+        if left.start_byte < right.start_byte {
+            left.start_byte
+        } else {
+            right.start_byte
+        },
+        if left.end_byte > right.end_byte {
+            left.end_byte
+        } else {
+            right.end_byte
+        },
+    )
+}
+
 /// Visibility of a class member: `private` and `#name` members are file-private.
 fn member_visibility(name: &str, modifiers: &[&str]) -> Visibility {
     if name.starts_with('#') || modifiers.contains(&"private") {
@@ -5617,23 +8059,305 @@ fn default_export_function<'tree>(
     }
 }
 
-/// [`unwrap_expr`], also through a cast of a function value (`((x) => x) as Fn` or `<Fn>((x) => x)`).
+/// [`unwrap_expr`], also through casts (`as Fn`, `<Fn>fn`, `fn as unknown as Fn`) when
+/// the underlying expression is a function value.
 fn unwrap_fn<'tree>(node: AstNode<'tree>, ks: &TsKindIds) -> AstNode<'tree> {
     let inner = unwrap_expr(node, ks);
-    if inner.kind_id() == ks.as_expression
-        && let Some(value) = inner.named_child(0).map(|child| unwrap_expr(child, ks))
-        && ks.is_function_value(value.kind_id())
-    {
-        return value;
-    }
-    if ks.type_assertion != 0
-        && inner.kind_id() == ks.type_assertion
-        && let Some(value) = inner.named_child(1).map(|child| unwrap_expr(child, ks))
-        && ks.is_function_value(value.kind_id())
-    {
-        return value;
+    let stripped = strip_type_casts(inner, ks);
+    if ks.is_function_value(stripped.kind_id()) {
+        return stripped;
     }
     inner
+}
+
+/// Inserts or merges `(required, is_variadic)` into an arity table keyed by `name`.
+fn record_arity(
+    map: &mut BTreeMap<String, (usize, bool)>,
+    name: String,
+    required: usize,
+    is_variadic: bool,
+) {
+    match map.get_mut(&name) {
+        Some((min_req, any_var)) => {
+            if required < *min_req {
+                *min_req = required;
+            }
+            *any_var = *any_var || is_variadic;
+        }
+        None => {
+            let _prev = map.insert(name, (required, is_variadic));
+        }
+    }
+}
+
+/// Widens a lowered `Callable`'s `optional_params` and `is_variadic` from an external
+/// overload/call-signature minimum arity `(min_required, any_variadic)`.
+fn widen_callable_arity(callable: &mut Callable, min_required: usize, any_variadic: bool) {
+    callable.is_variadic = callable.is_variadic || any_variadic;
+    let rest_count = usize::from(callable.is_variadic);
+    let non_rest = callable.params.len().saturating_sub(rest_count);
+    let widened = u32::try_from(non_rest.saturating_sub(min_required)).unwrap_or(u32::MAX);
+    if widened > callable.optional_params {
+        callable.optional_params = widened;
+    }
+}
+
+/// Returns the argument count of `arguments` when it contains no `spread_element`.
+fn call_arg_count_opt(args: AstNode<'_>, ks: &TsKindIds) -> Option<usize> {
+    if args.kind_id() != ks.arguments
+        || any_named_child(args, |arg| arg.kind_id() == ks.spread_element)
+    {
+        return None;
+    }
+    let mut count = 0_usize;
+    for_each_named_child(args, |arg| {
+        if arg.kind_id() != ks.comment {
+            count = count.saturating_add(1);
+        }
+    });
+    Some(count)
+}
+
+/// Whether a CST parameter type annotation includes `undefined` or `void` (including inside a
+/// `union_type` before `type_text` strips nullable members).
+fn type_includes_undefined_or_void(node: AstNode<'_>, ks: &TsKindIds, source: &str) -> bool {
+    let Some(inner) = unwrap_type_node(node, ks) else {
+        return false;
+    };
+    if inner.kind_id() == ks.union_type {
+        let mut members = Vec::new();
+        collect_union(inner, ks, &mut members);
+        return members
+            .iter()
+            .any(|member| matches!(member.text(source).trim(), "undefined" | "void"));
+    }
+    matches!(inner.text(source).trim(), "undefined" | "void")
+}
+
+/// Splits `ternary_expression` and logical `binary_expression` (`&&`, `||`, `??`) into their
+/// returned branch expressions, stripping casts via [`strip_type_casts`].
+fn collect_branch_returns<'tree>(
+    expr: AstNode<'tree>,
+    ks: &TsKindIds,
+    fs: &TsFieldIds,
+    out: &mut Vec<AstNode<'tree>>,
+) {
+    let inner = strip_type_casts(expr, ks);
+    let ik = inner.kind_id();
+    if ik == ks.ternary_expression {
+        let (cons_opt, alt_opt) = two_fields(inner, fs.consequence, fs.alternative);
+        if let Some(cons) = cons_opt {
+            collect_branch_returns(cons, ks, fs, out);
+        }
+        if let Some(alt) = alt_opt {
+            collect_branch_returns(alt, ks, fs, out);
+        }
+    } else if ik == ks.binary_expression {
+        let (op_opt, left_opt, right_opt) = three_fields(inner, fs.operator, fs.left, fs.right);
+        if let Some(op) = op_opt {
+            let ok = op.kind_id();
+            if ok == ks.op_and {
+                if let Some(right) = right_opt {
+                    collect_branch_returns(right, ks, fs, out);
+                }
+                return;
+            }
+            if ok == ks.op_or || ok == ks.op_nullish {
+                if let Some(left) = left_opt {
+                    collect_branch_returns(left, ks, fs, out);
+                }
+                if let Some(right) = right_opt {
+                    collect_branch_returns(right, ks, fs, out);
+                }
+                return;
+            }
+        }
+        out.push(inner);
+    } else {
+        out.push(inner);
+    }
+}
+
+/// Strips mapped-type bound variables (`K`, etc.) inside generic type arguments (`Set<K>` ->
+/// `"Set"`, `Map<K, V>` -> `"Map<unknown, V>"`), or clears an exact bound-var match.
+fn strip_bound_var_in_generics(ty: &str, bound_vars: &[String]) -> String {
+    let trimmed = ty.trim();
+    if bound_vars.is_empty() || trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    if bound_vars.iter().any(|var| var == trimmed) {
+        return String::new();
+    }
+    let Some(open) = trimmed.find('<') else {
+        return trimmed.to_owned();
+    };
+    let Some(close) = trimmed.rfind('>') else {
+        return trimmed.to_owned();
+    };
+    let Some(head) = trimmed.get(..open).map(str::trim) else {
+        return trimmed.to_owned();
+    };
+    let Some(args_str) = trimmed.get(open.saturating_add(1)..close) else {
+        return trimmed.to_owned();
+    };
+    let mut args = Vec::new();
+    let mut depth = 0_u32;
+    let mut start = 0_usize;
+    for (idx, ch) in args_str.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth = depth.saturating_add(1),
+            '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if let Some(part) = args_str.get(start..idx) {
+                    args.push(strip_bound_var_in_generics(part, bound_vars));
+                }
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = args_str.get(start..) {
+        args.push(strip_bound_var_in_generics(tail, bound_vars));
+    }
+    if args.iter().all(String::is_empty) {
+        head.to_owned()
+    } else {
+        let formatted: Vec<&str> = args
+            .iter()
+            .map(|arg| {
+                if arg.is_empty() {
+                    "unknown"
+                } else {
+                    arg.as_str()
+                }
+            })
+            .collect();
+        format!("{head}<{}>", formatted.join(", "))
+    }
+}
+
+/// Matches `Object.values(arg0)` or `Object.entries(arg0)` with a single non-spread argument,
+/// returning `("values" | "entries", arg0)`.
+fn unwrap_object_iter_call<'tree>(
+    node: AstNode<'tree>,
+    ks: &TsKindIds,
+    fs: &TsFieldIds,
+    source: &str,
+) -> Option<(&'static str, AstNode<'tree>)> {
+    let inner = unwrap_expr(node, ks);
+    if inner.kind_id() != ks.call_expression {
+        return None;
+    }
+    let (func_raw, args_opt) = two_fields(inner, fs.function, fs.arguments);
+    let func = unwrap_expr(func_raw?, ks);
+    let method = match func.text(source).trim() {
+        "Object.values" => "values",
+        "Object.entries" => "entries",
+        _ => return None,
+    };
+    let arg_list = args_opt?;
+    let mut single_arg = None;
+    let mut count = 0_usize;
+    for_each_named_child(arg_list, |arg| {
+        if arg.kind_id() != ks.comment {
+            count = count.saturating_add(1);
+            if single_arg.is_none() {
+                single_arg = Some(arg);
+            }
+        }
+    });
+    if count != 1 {
+        return None;
+    }
+    let target_arg = single_arg?;
+    if target_arg.kind_id() == ks.spread_element {
+        return None;
+    }
+    Some((method, unwrap_expr(target_arg, ks)))
+}
+
+/// Matches `<recv>.entries()` with 0 arguments, returning `recv`.
+fn unwrap_method_entries_call<'tree>(
+    node: AstNode<'tree>,
+    ks: &TsKindIds,
+    fs: &TsFieldIds,
+    source: &str,
+) -> Option<AstNode<'tree>> {
+    let inner = unwrap_expr(node, ks);
+    if inner.kind_id() != ks.call_expression {
+        return None;
+    }
+    let (func_raw, args_opt) = two_fields(inner, fs.function, fs.arguments);
+    let func = unwrap_expr(func_raw?, ks);
+    if func.kind_id() != ks.member_expression {
+        return None;
+    }
+    let (recv_opt, prop_opt) = two_fields(func, fs.object, fs.property);
+    if prop_opt?.text(source) != "entries" {
+        return None;
+    }
+    if let Some(args) = args_opt
+        && call_arg_count_opt(args, ks) != Some(0)
+    {
+        return None;
+    }
+    recv_opt.map(|recv| unwrap_expr(recv, ks))
+}
+
+/// Returns `(pattern, type_annotation)` for the `target_idx`-th formal parameter of `callback`
+/// (excluding any `this:` parameter).
+fn callback_nth_param_pattern<'tree>(
+    callback: AstNode<'tree>,
+    target_idx: usize,
+    ks: &TsKindIds,
+    fs: &TsFieldIds,
+) -> Option<(AstNode<'tree>, Option<AstNode<'tree>>)> {
+    let list = callback.child_by_field_id(fs.parameters)?;
+    let mut idx = 0_usize;
+    let mut found = None;
+    for_each_named_child(list, |child| {
+        if found.is_some() {
+            return;
+        }
+        let ck = child.kind_id();
+        if ck != ks.required_parameter && ck != ks.optional_parameter {
+            return;
+        }
+        let (Some(pattern), ty_opt) = two_fields(child, fs.pattern, fs.type_) else {
+            return;
+        };
+        if pattern.kind_id() == ks.this_kw {
+            return;
+        }
+        if idx == target_idx {
+            found = Some((pattern, ty_opt));
+        }
+        idx = idx.saturating_add(1);
+    });
+    found
+}
+
+/// Strips parentheses, `!`, `satisfies`, `as T` and `<T>x` around an expression: the value
+/// itself, whatever type it is asserted to have.
+fn strip_type_casts<'tree>(mut node: AstNode<'tree>, ks: &TsKindIds) -> AstNode<'tree> {
+    loop {
+        let nk = node.kind_id();
+        let inner = if nk == ks.parenthesized_expression
+            || nk == ks.non_null_expression
+            || nk == ks.satisfies_expression
+            || nk == ks.as_expression
+        {
+            node.named_child(0)
+        } else if ks.type_assertion != 0 && nk == ks.type_assertion {
+            node.named_child(1)
+        } else {
+            None
+        };
+        match inner {
+            Some(child) => node = child,
+            None => return node,
+        }
+    }
 }
 
 /// Strips parentheses, `!`, `satisfies`, and `await` around an expression.
@@ -5891,6 +8615,26 @@ fn prototype_owner<'src>(
     (owner.kind_id() == ks.identifier).then(|| owner.text(source))
 }
 
+/// For `Owner.prototype.prop` (a `member_expression`), returns `("Owner", "prop")`.
+fn prototype_dot_member<'src>(
+    left: AstNode<'_>,
+    source: &'src str,
+    ks: &TsKindIds,
+    fs: &TsFieldIds,
+) -> Option<(&'src str, String)> {
+    let inner = unwrap_expr(left, ks);
+    if inner.kind_id() != ks.member_expression {
+        return None;
+    }
+    let owner = prototype_owner(inner, source, ks, fs)?;
+    let prop = inner.child_by_field_id(fs.property)?;
+    let pk = prop.kind_id();
+    if pk != ks.property_identifier && pk != ks.identifier {
+        return None;
+    }
+    Some((owner, prop.text(source).to_owned()))
+}
+
 /// Whether `text` is a plain dotted name (`Base`, `ns.Base`).
 fn is_dotted_name(text: &str) -> bool {
     !text.is_empty()
@@ -5943,9 +8687,12 @@ mod tests {
         assert_eq!(hir.types[1].kind, TypeKind::Class);
         assert_eq!(hir.types[1].type_params, ["T"]);
 
-        assert_eq!(hir.callables.len(), 2);
+        // The class's constructor and method, then the interface's `run` declaration.
+        assert_eq!(hir.callables.len(), 3);
         assert_eq!(hir.callables[0].kind, CallableKind::Constructor);
         assert_eq!(hir.callables[1].kind, CallableKind::Method);
+        assert_eq!(hir.callables[2].owner_type.as_deref(), Some("Runner"));
+        assert!(!hir.callables[2].has_body);
 
         assert!(hir.bindings.iter().any(|binding| {
             binding.name == "client"
@@ -6073,9 +8820,34 @@ mod tests {
                 ("./y", None, Some("ns"), false),
                 ("./w", Some("d"), None, false),
                 ("./w", Some("e"), Some("f"), false),
-                ("node:path", None, Some("path"), false),
+                // A Node built-in is one module with or without the `node:` scheme.
+                ("path", None, Some("path"), false),
             ]
         );
+    }
+
+    #[test]
+    fn a_const_naming_a_function_through_casts_is_that_function() {
+        let source = concat!(
+            "type Pub = (n: number) => number\n",
+            "const impl = (n: number) => n + 1\n",
+            "export const pub = impl as unknown as Pub\n",
+            "export const same = impl\n",
+            "export const value = other as unknown as Pub\n",
+        );
+        let hir = file(source).expect("valid TS should extract");
+        let aliases: Vec<(&str, &str)> = hir
+            .bindings
+            .iter()
+            .filter_map(|binding| {
+                if let BindingSource::FunctionValue { target } = &binding.source {
+                    Some((binding.name.as_str(), target.as_str()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(aliases, [("pub", "impl"), ("same", "impl")]);
     }
 
     #[test]
@@ -6280,20 +9052,24 @@ mod tests {
             "const rows = [{ verify() { f(); } }];\n",
         );
         let hir = file(source).expect("valid TS should extract");
-        let callables: Vec<&str> = hir
+        let callables: Vec<(Option<&str>, &str)> = hir
             .callables
             .iter()
-            .map(|callable| callable.name.as_str())
+            .map(|callable| (callable.owner_type.as_deref(), callable.name.as_str()))
             .collect();
+        // `cookies` is an object of methods (a type); the module's own top-level code (the
+        // `forEach` calls and the calls of the inline callbacks and the array's object
+        // method) runs in `module_init`.
         assert_eq!(
             callables,
             [
-                "cookies.read",
-                "cookies.write",
-                "default.list",
-                "default.nested.go",
-                "validators.transitional",
-                "each"
+                (Some("cookies"), "read"),
+                (Some("cookies"), "write"),
+                (None, "default.list"),
+                (None, "default.nested.go"),
+                (None, "validators.transitional"),
+                (None, "each"),
+                (None, "module-init"),
             ]
         );
         let callers: Vec<(&str, Option<usize>)> = hir
@@ -6303,8 +9079,11 @@ mod tests {
             .collect();
         assert!(callers.contains(&("decode", Some(0))), "{callers:?}");
         assert!(callers.contains(&("d", Some(5))), "{callers:?}");
+        assert!(callers.contains(&("forEach", Some(6))), "{callers:?}");
+        assert!(callers.contains(&("e", Some(6))), "{callers:?}");
+        assert!(callers.contains(&("f", Some(6))), "{callers:?}");
         assert!(
-            !callers.iter().any(|(callee, _)| *callee == "f"),
+            !callers.iter().any(|(_, owner)| owner.is_none()),
             "{callers:?}"
         );
     }
@@ -6460,12 +9239,12 @@ mod tests {
                         target: "base".to_owned(),
                     }
         }));
+        // `await getClient()` is what the returned promise resolves to.
         assert!(hir.bindings.iter().any(|binding| {
             binding.name == "client"
                 && binding.source
-                    == BindingSource::CallReturn {
-                        expr: "getClient()".to_owned(),
-                        return_index: 0,
+                    == BindingSource::CollectionElem {
+                        collection: "getClient()".to_owned(),
                     }
         }));
     }
@@ -6776,6 +9555,223 @@ mod tests {
                     == BindingSource::FunctionValue {
                         target: "_null".to_owned(),
                     }
+        }));
+    }
+
+    #[test]
+    fn normalizes_generic_array_args_mapped_types_and_curried_call_signatures() {
+        let source = concat!(
+            "interface Todo { id: number; }\n",
+            "class Box<T> { value!: T; }\n",
+            "function useBox(b: Box<Todo[]>, m: Map<string, Todo[]>, r: Box<readonly Todo[]>) {}\n",
+            "interface Events { ready: () => void; }\n",
+            "type EventMap = { [K in keyof Events]: Set<Events[K]> };\n",
+            "type Mirror<T> = { [K in keyof T]: T[K] };\n",
+            "type Create = {\n",
+            "  <T>(init: () => T): () => T;\n",
+            "  <T>(): (init: () => T) => () => T;\n",
+            "};\n",
+            "const impl = <T>(init: () => T) => {\n",
+            "  function useStore() { return init(); }\n",
+            "  return useStore;\n",
+            "};\n",
+            "export const create = (<T>(init: (() => T) | undefined) => (init ? impl(init) : impl)) as Create;\n",
+            "export function run() {\n",
+            "  const s1 = create(() => ({ a: 1 }));\n",
+            "  const s2 = create<{ a: number }>()(() => ({ a: 1 }));\n",
+            "  return [s1, s2];\n",
+            "}\n",
+            "export {};\n",
+            "declare global {\n",
+            "  interface Window { extraTrack(): void; }\n",
+            "}\n",
+        );
+        let hir = file(source).expect("valid TS should extract");
+
+        let use_box = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "useBox")
+            .expect("useBox");
+        assert_eq!(use_box.params[0].type_name, "Box<Array<Todo>>");
+        assert_eq!(use_box.params[1].type_name, "Map<string, Array<Todo>>");
+        assert_eq!(use_box.params[2].type_name, "Box<Array<Todo>>");
+
+        let event_map = hir
+            .types
+            .iter()
+            .find(|ty| ty.name == "EventMap")
+            .expect("EventMap");
+        assert_eq!(event_map.kind, TypeKind::Alias);
+        assert_eq!(event_map.alias_target.as_deref(), Some("map[string]Set"));
+
+        let mirror = hir
+            .types
+            .iter()
+            .find(|ty| ty.name == "Mirror")
+            .expect("Mirror");
+        assert_eq!(mirror.kind, TypeKind::Alias);
+        assert_eq!(mirror.alias_target.as_deref(), Some("map[string]unknown"));
+
+        let create_fn = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "create")
+            .expect("create");
+        assert_eq!(create_fn.optional_params, 1);
+        let returned_names: Vec<&str> = create_fn
+            .returned_values
+            .iter()
+            .filter_map(|val| val.name.as_deref())
+            .collect();
+        assert!(
+            returned_names.contains(&"impl.useStore"),
+            "{returned_names:?}"
+        );
+        assert!(returned_names.contains(&"impl"), "{returned_names:?}");
+
+        let run_idx = hir
+            .callables
+            .iter()
+            .position(|callable| callable.name == "run")
+            .expect("run");
+        let run_calls: Vec<&str> = hir
+            .calls
+            .iter()
+            .filter(|call| call.enclosing_callable == Some(run_idx) && !call.is_property_access)
+            .map(|call| call.callee.as_str())
+            .collect();
+        assert!(run_calls.contains(&"create"), "{run_calls:?}");
+        assert!(run_calls.contains(&"impl"), "{run_calls:?}");
+
+        assert!(
+            !hir.callables
+                .iter()
+                .any(|callable| callable.owner_type.as_deref() == Some("Window")),
+            "{:?}",
+            hir.callables
+        );
+        assert!(hir.types.iter().any(|ty| ty.name == "Window"));
+    }
+
+    #[test]
+    fn lowers_object_values_entries_and_prototype_methods() {
+        let source = concat!(
+            "function Widget() { this.ready(); }\n",
+            "Widget.prototype.ready = function () {};\n",
+            "Widget.prototype.render = function () { return this.ready(); };\n",
+            "Widget.prototype.arrow = () => 1;\n",
+            "function iterRec(rec: Record<string, Widget>) {\n",
+            "  for (const w of Object.values(rec)) { w.render(); }\n",
+            "  for (const [k, w] of Object.entries(rec)) { w.render(); }\n",
+            "  Object.values(rec).forEach((v) => v.render());\n",
+            "  Object.entries(rec).forEach(([, v2]) => v2.render());\n",
+            "}\n",
+        );
+        let hir = file(source).expect("valid TS should extract");
+
+        assert!(
+            hir.types
+                .iter()
+                .any(|ty| ty.name == "Widget" && ty.kind == TypeKind::Class)
+        );
+        assert!(hir.callables.iter().any(|callable| {
+            callable.owner_type.as_deref() == Some("Widget")
+                && callable.name == "render"
+                && !callable.is_static
+        }));
+        let widget_arrow_idx = hir
+            .callables
+            .iter()
+            .position(|callable| {
+                callable.owner_type.as_deref() == Some("Widget") && callable.name == "arrow"
+            })
+            .expect("Widget.arrow");
+        assert!(
+            !hir.bindings.iter().any(|binding| {
+                binding.enclosing_callable == Some(widget_arrow_idx) && binding.name == "this"
+            }),
+            "arrow prototype method must not bind `this` to Widget"
+        );
+        for (var_name, expected_coll) in [
+            ("w", "rec.values()"),
+            ("v", "rec.values()"),
+            ("v2", "rec.values()"),
+        ] {
+            assert!(
+                hir.bindings.iter().any(|binding| {
+                    binding.name == var_name
+                        && binding.source
+                            == BindingSource::CollectionElem {
+                                collection: expected_coll.to_owned(),
+                            }
+                }),
+                "missing binding for {var_name}"
+            );
+        }
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "k"
+                && binding.source
+                    == BindingSource::CollectionKey {
+                        collection: "rec".to_owned(),
+                    }
+        }));
+    }
+
+    #[test]
+    fn lowers_exported_objects_and_ret_inline_methods() {
+        let source = concat!(
+            "function build() { return helper(); }\n",
+            "function helper() { return 1; }\n",
+            "const API = { build, renamed: helper, inline() { return helper(); } };\n",
+            "module.exports = API;\n",
+            "export const api = { build, renamed: helper, inline() { return 2; } };\n",
+            "let state = {};\n",
+            "globalThis.acquireVsCodeApi = () => ({\n",
+            "  postMessage(msg) { state = msg; },\n",
+            "  getState() { return this.setState(state); },\n",
+            "  setState(s) { return s; },\n",
+            "});\n",
+        );
+        let hir = file(source).expect("valid TS should extract");
+
+        assert!(hir.types.iter().any(|ty| ty.name == "API"));
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "API.renamed"
+                && binding.source
+                    == BindingSource::FunctionValue {
+                        target: "helper".to_owned(),
+                    }
+        }));
+        assert!(hir.bindings.iter().any(|binding| {
+            binding.name == "api.renamed"
+                && binding.source
+                    == BindingSource::FunctionValue {
+                        target: "helper".to_owned(),
+                    }
+        }));
+        let helper_fn = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "helper" && callable.owner_type.is_none())
+            .expect("helper");
+        assert_eq!(helper_fn.visibility, Visibility::Public);
+
+        let acquire = hir
+            .callables
+            .iter()
+            .find(|callable| callable.name == "acquireVsCodeApi")
+            .expect("acquireVsCodeApi");
+        assert_eq!(acquire.return_types, ["__ret_acquireVsCodeApi"]);
+        assert!(hir.callables.iter().any(|callable| {
+            callable.owner_type.as_deref() == Some("__ret_acquireVsCodeApi")
+                && callable.name == "postMessage"
+                && !callable.is_static
+        }));
+        assert!(hir.callables.iter().any(|callable| {
+            callable.owner_type.as_deref() == Some("__ret_acquireVsCodeApi")
+                && callable.name == "getState"
+                && !callable.is_static
         }));
     }
 }

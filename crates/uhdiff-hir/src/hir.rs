@@ -59,6 +59,14 @@ pub struct File {
     /// default-exports no object literal.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub default_export_members: Vec<ExportMember>,
+    /// The names a glob import of this file brings in, when the file states them (Python's
+    /// `__all__ = [...]`, a list or tuple of string literals, extended by `+=`,
+    /// `.extend([...])` and `.append(...)`). Listed names are exported even when they start
+    /// with `_`, and so are names the file only imports (a package `__init__.py` re-exporting
+    /// `from .impl import f`). `None` when the file states no list or computes it, in which
+    /// case the language default applies ([`crate::language::Adapter::glob_import_exports`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glob_exports: Option<Vec<String>>,
 }
 
 /// One entry of a default-exported object literal ([`File::default_export_members`]).
@@ -102,6 +110,17 @@ pub struct ModDecl {
     pub macro_use: bool,
     /// Source span of the whole item (the body included, for an inline module).
     pub span: Span,
+    /// The proto package (`"user.v1"`) whose prost/tonic code an inline module's body
+    /// includes (`mod pb { tonic::include_proto!("user.v1"); }`, or
+    /// `include!(concat!(env!("OUT_DIR"), "/user.v1.rs"))`): the generated names of that
+    /// package are reachable as `<this module's path>::<name>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_proto: Option<String>,
+    /// Whether the module is compiled for tests only (`#[cfg(test)] mod name;`): everything
+    /// in an out-of-line module's file, and in the files of the modules it declares, is
+    /// test code.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub cfg_test: bool,
 }
 
 impl ModDecl {
@@ -113,7 +132,23 @@ impl ModDecl {
             inline,
             macro_use,
             span,
+            include_proto: None,
+            cfg_test: false,
         }
+    }
+
+    /// Sets [`Self::cfg_test`].
+    #[must_use]
+    pub const fn with_cfg_test(mut self, cfg_test: bool) -> Self {
+        self.cfg_test = cfg_test;
+        self
+    }
+
+    /// Sets [`Self::include_proto`].
+    #[must_use]
+    pub fn with_include_proto(mut self, package: Option<String>) -> Self {
+        self.include_proto = package;
+        self
     }
 }
 
@@ -207,10 +242,126 @@ pub struct GeneratedName {
     /// methods): `(generated method name, rpc callable name)`. The rpc is the callable of
     /// this file owned by [`Self::declared`] with that name.
     pub rpcs: Vec<(String, String)>,
+    /// What the generated name is to the code that refers to it.
+    pub role: GeneratedRole,
+    /// What members of this name return, where the generator fixes it: `(member, shape)`,
+    /// the shape in the [`GENERATED_SHAPE_GRAMMAR`]. The member [`GENERATED_SELF_MEMBER`]
+    /// gives the shape of a value of this name itself (Go `Chat_ListServer` is a
+    /// `grpc.ServerStreamingServer[Msg]`), [`GENERATED_CALL_MEMBER`] the result of calling
+    /// the name (a [`GeneratedRole::Function`]). A member without an entry keeps the default
+    /// (an accessor has its field's type, any other member the generated type itself).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<(String, String)>,
+    /// For a [`GeneratedRole::Registrar`], the 0-based position of the argument that is the
+    /// service implementation (`1` in Go `RegisterFooServer(s, impl)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_arg: Option<u32>,
+}
+
+/// The grammar of a [`GeneratedName::returns`] shape: what a generated member returns.
+///
+/// ```text
+/// shape  := slot (';' slot)*          one slot per return index (Go `(*Resp, error)`)
+/// slot   := layer* target
+/// layer  := '[' '?'? '!'? origin '|' type '|' yields ']'
+/// yields := (member '+'? (',' member '+'?)*)?
+/// target := ''  |  '~'  |  '=' proto-type  |  '@' generated-name
+/// ```
+///
+/// A `layer` is a type of the generator's runtime library that wraps the rest of the slot
+/// (`[google.golang.org/grpc|ServerStreamingClient|Recv+]=Msg`, `[!java.util|Iterator|next]=Msg`,
+/// `!` marking the language's standard library): a call on the value is an external boundary
+/// `ext::<origin>.<type>.<member>`, and the members listed in `yields` return the rest of the
+/// slot (with `+`, their other return slots are builtins: Go `Recv() (*Msg, error)`). A layer marked
+/// `?` is see-through: a member it does not yield is a member of the rest of the slot (a
+/// Rust `Result<_, _>`, which `?` and `.await` peel without a call). The `target` is nothing
+/// the workspace types (`''`: `void`, or a value the runtime owns), a builtin of the language
+/// (`~`: Go `error`), a message or enum (`=`: proto type text, resolved in the `.proto`
+/// file's scope), or a value of another generated name of the same file and language (`@`:
+/// its last name segment, `@FooBlockingStub`).
+pub const GENERATED_SHAPE_GRAMMAR: &str = "slot (';' slot)*";
+
+/// Placeholder in a [`GeneratedName::module`] for the stem of the declaring file's name.
+///
+/// The stem is `user` for `proto/user.proto`; the adapter does not see it (Python's
+/// `{stem}_pb2`). The index fills it in, and matches such a module by the trailing segments of an import
+/// path (the generated module's directory need not be the `.proto` file's).
+pub const GENERATED_STEM: &str = "{stem}";
+
+/// Prefix of the [`GeneratedName::declared`] of a *module binding*.
+///
+/// A module binding is an entry of a build file (not of the `.proto` file) saying that the generated code of the proto file at the path
+/// after the prefix, relative to the build file's directory, is imported as
+/// [`GeneratedName::module`] in [`GeneratedName::language`] (a Bazel `go_proto_library`'s
+/// `importpath`). Such an entry names no type; [`GeneratedName::name`] is empty.
+pub const GENERATED_MODULE_BINDING: &str = "#proto:";
+
+/// The [`GeneratedName::declared`] of a *repository binding*.
+///
+/// A repository binding is an entry of a Bazel root file (`MODULE.bazel`, `WORKSPACE`) saying that labels of the repository
+/// [`GeneratedName::name`] (`@name//pkg:file`), written below that file's directory, name
+/// files of the directory [`GeneratedName::module`], relative to the file's own (`""` for
+/// the repository's names for itself: `module(name =, repo_name =)`, `workspace(name =)`;
+/// a path for `local_path_override` and `local_repository`). Such an entry names no type.
+pub const GENERATED_REPO_BINDING: &str = "#repo";
+
+/// The [`GeneratedName::returns`] member naming the shape of a value of the name itself.
+pub const GENERATED_SELF_MEMBER: &str = "#self";
+
+/// The [`GeneratedName::returns`] member naming the result of calling the name itself.
+pub const GENERATED_CALL_MEMBER: &str = "#call";
+
+/// The suffix of the [`GeneratedName::returns`] member naming the shape of a member read
+/// without being called.
+///
+/// For example `Get#value`: Python `stub.Get` is a `grpc.UnaryUnaryMultiCallable`,
+/// with its own `future` and `with_call`). A generated method read without being called and
+/// without such a shape has no known type.
+pub const GENERATED_VALUE_SUFFIX: &str = "#value";
+
+/// The part a [`GeneratedName`] plays for the code that refers to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedRole {
+    /// A message or enum, or a class that only holds other generated names (Java `FooGrpc`).
+    #[default]
+    Type,
+    /// A gRPC client stub (Go `FooClient`, Java `FooBlockingStub`, Rust `FooClient`, C++
+    /// `Stub`): a call of one of its [`GeneratedName::rpcs`] methods invokes the rpc.
+    Client,
+    /// A gRPC server base (Go `UnimplementedFooServer` / `UnsafeFooServer`, Java
+    /// `FooImplBase` / `AsyncService`, Rust `foo_server::Foo`, C++ `Service`): a workspace
+    /// type extending or embedding it implements the rpcs.
+    Server,
+    /// A gRPC server interface (Go `FooServer`): a workspace type implementing or
+    /// embedding it implements the rpcs, and calls on a value of its type dispatch to the
+    /// server implementations rather than over the wire.
+    ServerInterface,
+    /// A generated free function (Go `NewFooClient`): a call of it returns a value of
+    /// [`GeneratedName::declared`]'s generated client.
+    Function,
+    /// A generated function that registers an implementation of
+    /// [`GeneratedName::declared`] with a server (Go `RegisterFooServer(s, impl)`, Python
+    /// `add_FooServicer_to_server(impl, server)`): the type of the argument at
+    /// [`GeneratedName::impl_arg`] implements the service's rpcs.
+    Registrar,
+    /// A generated value that describes [`GeneratedName::declared`] to a generic
+    /// registration call (Go `Foo_ServiceDesc` in `s.RegisterService(&pb.Foo_ServiceDesc,
+    /// impl)`): the argument after it implements the service's rpcs.
+    Descriptor,
+}
+
+impl GeneratedRole {
+    /// Returns `true` when this role is a generated server base or server interface
+    /// ([`Self::Server`] or [`Self::ServerInterface`]).
+    #[must_use]
+    pub const fn is_server_or_interface(self) -> bool {
+        matches!(self, Self::Server | Self::ServerInterface)
+    }
 }
 
 impl GeneratedName {
-    /// Creates a [`GeneratedName`] with no rpc methods.
+    /// Creates a [`GeneratedName`] with no rpc methods and the [`GeneratedRole::Type`] role.
     #[must_use]
     pub const fn new(
         language: String,
@@ -224,13 +375,39 @@ impl GeneratedName {
             name,
             declared,
             rpcs: Vec::new(),
+            role: GeneratedRole::Type,
+            returns: Vec::new(),
+            impl_arg: None,
         }
+    }
+
+    /// Attaches member result shapes ([`Self::returns`]).
+    #[must_use]
+    pub fn with_returns(mut self, returns: Vec<(String, String)>) -> Self {
+        self.returns = returns;
+        self
+    }
+
+    /// Makes the name a [`GeneratedRole::Registrar`] taking the implementation as argument
+    /// `impl_arg`.
+    #[must_use]
+    pub const fn with_registrar(mut self, impl_arg: u32) -> Self {
+        self.role = GeneratedRole::Registrar;
+        self.impl_arg = Some(impl_arg);
+        self
     }
 
     /// Attaches generated rpc methods (`(generated method, rpc name)`).
     #[must_use]
     pub fn with_rpcs(mut self, rpcs: Vec<(String, String)>) -> Self {
         self.rpcs = rpcs;
+        self
+    }
+
+    /// Sets the [`GeneratedRole`].
+    #[must_use]
+    pub const fn with_role(mut self, role: GeneratedRole) -> Self {
+        self.role = role;
         self
     }
 }
@@ -251,6 +428,13 @@ pub struct Import {
     /// where the language re-exports every import (`from .a import B` in a Python package).
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub is_private: bool,
+    /// Whether a type of the importing file's own package named like the import's alias takes
+    /// precedence over the import: the name reached the file through an on-demand import or
+    /// an implicit one (Java's `import java.util.*;` and `java.lang.*`, JLS 6.4.1), which a
+    /// declaration of the package shadows. `false` for an import that binds its name
+    /// outright (`import java.util.Optional;`).
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub yields_to_package: bool,
     /// Source span of the import specification.
     pub span: Span,
 }
@@ -271,8 +455,17 @@ impl Import {
             alias,
             is_glob,
             is_private: false,
+            yields_to_package: false,
             span,
         }
+    }
+
+    /// Marks the import as one a type of the importing file's own package shadows
+    /// ([`Self::yields_to_package`]).
+    #[must_use]
+    pub const fn with_yielding(mut self, yields_to_package: bool) -> Self {
+        self.yields_to_package = yields_to_package;
+        self
     }
 
     /// Marks the import private to its module ([`Self::is_private`]).
@@ -425,6 +618,42 @@ impl TypeDecl {
     }
 }
 
+/// Name of the marker [`Field`] of a transparent [`TypeKind::Alias`].
+///
+/// A transparent alias (Go `type ID = string`) denotes its target type itself, not a new type
+/// defined from it (Go `type ID string`). The marker has an empty type. Type identity expands
+/// such an alias before comparing; a defined type stays distinct.
+pub const TRANSPARENT_ALIAS_FIELD: &str = "#alias";
+
+/// Name prefix of the module-level [`Binding`] recording a global a file defines.
+///
+/// A property of the runtime's global object (TS/JS `window.Store = store`,
+/// `globalThis.api = ..`, a UMD wrapper's `root.Model = factory()`): the binding
+/// `globalThis.<name>` says that `<name>`, bare or through any global-object name, is a
+/// workspace value from this file. Its source is a [`BindingSource::Alias`] naming the module-level value assigned, or
+/// [`GLOBAL_OBJECT_MODULE`] when the value is the module's own exports (a UMD factory's
+/// result). No identifier contains the `.`, so the binding never shadows a name.
+pub const GLOBAL_OBJECT_BINDING_PREFIX: &str = "globalThis.";
+
+/// The [`BindingSource::Alias`] target of a [`GLOBAL_OBJECT_BINDING_PREFIX`] binding whose
+/// global is the declaring module's exports themselves.
+pub const GLOBAL_OBJECT_MODULE: &str = "*";
+
+/// Name prefix of a package-level [`Binding`] emitted when a function assigns to a package
+/// variable (`X = rhs` or `pkg.X = rhs`).
+pub const GO_PKG_VAR_SET_PREFIX: &str = "{set}";
+
+/// Companion [`Binding`] name prefix emitted alongside [`GO_PKG_VAR_SET_PREFIX`] when the
+/// assignment target is package-qualified (`pkg.X = rhs`), carrying the qualifier alias.
+pub const GO_PKG_VAR_SET_IN_PREFIX: &str = "{set-in}";
+
+/// Name prefix of marker [`Field`]s recording `Annotated[Base, Depends(...)]` / `Security(...)`
+/// dependencies on a Python type alias.
+pub const ANNOTATED_DEP_PREFIX: &str = "#dep:";
+
+/// Name prefix of module- or class-scoped [`Binding`]s recording pytest fixture definitions.
+pub const FIXTURE_DEF_PREFIX: &str = "__fixture_def__.";
+
 /// A field or embedded type inside a struct or interface declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Field {
@@ -562,6 +791,19 @@ pub struct Callable {
     /// auto-deref (`&T` / `&mut T` via `Deref`) cannot dispatch to it.
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub consumes_self: bool,
+    /// Whether the owner type of a Rust `impl` is a reference (`impl Add for &V` vs
+    /// `impl Add for V`), used by non-auto-ref operator dispatch while preserving auto-ref
+    /// on ordinary method calls.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub owner_is_ref: bool,
+    /// Whether this callable is exported over the C ABI (e.g. Rust `#[no_mangle]` /
+    /// `#[export_name = "..."]`, Zig `export fn`), making it reachable by bare C/C++/Zig calls.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub is_c_exported: bool,
+    /// Optional C-ABI symbol name when exported under a symbol different from [`Self::name`]
+    /// (e.g. Rust `#[export_name = "sym"]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c_abi_export: Option<String>,
     /// Declared access level.
     pub visibility: Visibility,
     /// Whether the last parameter accepts any number of arguments (`...T`, `*args`, `T...`).
@@ -594,9 +836,57 @@ pub struct Callable {
     /// bound to a call of it reaches the function returned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub returned_values: Vec<ReturnedValue>,
+    /// Whether this is a synthetic *initializer callable*: no declaration in the source, it
+    /// stands for code the runtime runs when a module, package or class is initialized, so
+    /// that the calls in that code have a caller.
+    ///
+    /// # The initializer-callable convention
+    ///
+    /// Every call site and function reference an extractor records must have an enclosing
+    /// callable. Code outside any function (a Go package-level `var x = New()`, the body of a
+    /// func literal stored in a package var, Python module-level statements and
+    /// `if __name__ == "__main__": main()`, Python class-body statements, Starlark BUILD
+    /// targets and `.bzl` top-level calls, TS/JS module bodies, Java field initializers) is
+    /// attributed to an initializer callable instead:
+    ///
+    /// - The module-level one is named [`MODULE_INIT`] (`module-init`, which is no identifier
+    ///   in any language, so that no declaration of the file can share its name or its node
+    ///   id): [`CallableKind::Function`], no owner,
+    ///   [`Visibility::File`], `has_body = true`. It is emitted only when the file has at
+    ///   least one module-level call site or function reference, and spans the first
+    ///   through the last module-level statement that contains one. Bindings declared at
+    ///   module level stay module-scoped (`enclosing_callable = None`); only call sites and
+    ///   function references take the initializer as their enclosing callable.
+    /// - A class-level one (Java `static_init` / `instance_init`) is a method of its class,
+    ///   with the same visibility and span rules.
+    ///
+    /// The resolver never binds a call to an initializer by name (user code calling a
+    /// function that happens to be named `static_init` does not reach it), never offers it
+    /// as a same-named fallback candidate, and never treats it as an override or dispatch
+    /// target. Only a call site marked [`CallSite::runs_initializer`] (Java's synthetic
+    /// call from each constructor to its class's `instance_init`) reaches one.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub is_initializer: bool,
+    /// The start line of a later definition that unconditionally rebinds this one's name in
+    /// the same scope (Python `def f(): ...` followed by another `def f(): ...` in the same
+    /// block, or in a block enclosing this one's), or `None` when nothing replaces it. The
+    /// callable is still real code and still a node, but a name lookup never binds to it,
+    /// except from a statement of the same scope that runs between the two definitions
+    /// (a module-level call, attributed to the module initializer, written between them).
+    /// Definitions in mutually exclusive arms (`if`/`else`, `try`/`except`) and decorated
+    /// definitions (a decorator may register the function before the name is rebound:
+    /// `@app.route`, `@f.register`, `@x.setter`) are never superseded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_at: Option<u32>,
     /// Source span covering the entire declaration.
     pub span: Span,
 }
+
+/// Name of the module-level initializer callable ([`Callable::is_initializer`]).
+///
+/// The hyphen keeps it apart from every name a source file can declare: a user function
+/// `module_init` is `m.py::module_init`, the initializer `m.py::module-init`.
+pub const MODULE_INIT: &str = "module-init";
 
 /// A value a `return` statement of a [`Callable`] returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -667,6 +957,9 @@ impl Callable {
             is_property: false,
             is_static: false,
             consumes_self: false,
+            owner_is_ref: false,
+            is_c_exported: false,
+            c_abi_export: None,
             visibility: Visibility::Unknown,
             is_variadic: false,
             optional_params: 0,
@@ -677,14 +970,61 @@ impl Callable {
             is_overload_signature: false,
             implements: None,
             returned_values: Vec::new(),
+            is_initializer: false,
+            superseded_at: None,
             span,
         }
+    }
+
+    /// Creates the module-level initializer callable `module_init` spanning `span`, following
+    /// the convention documented on [`Self::is_initializer`].
+    #[must_use]
+    pub fn module_init(span: Span) -> Self {
+        Self::new(
+            MODULE_INIT.to_owned(),
+            CallableKind::Function,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            span,
+        )
+        .with_visibility(Visibility::File)
+        .with_initializer(true)
+    }
+
+    /// Marks a synthetic initializer callable ([`Self::is_initializer`]).
+    #[must_use]
+    pub const fn with_initializer(mut self, is_initializer: bool) -> Self {
+        self.is_initializer = is_initializer;
+        self
     }
 
     /// Marks a method that consumes its receiver by value ([`Self::consumes_self`]).
     #[must_use]
     pub const fn with_consumes_self(mut self, consumes_self: bool) -> Self {
         self.consumes_self = consumes_self;
+        self
+    }
+
+    /// Marks an `impl` method whose owner type is a reference ([`Self::owner_is_ref`]).
+    #[must_use]
+    pub const fn with_owner_is_ref(mut self, owner_is_ref: bool) -> Self {
+        self.owner_is_ref = owner_is_ref;
+        self
+    }
+
+    /// Marks a callable exported over the C ABI ([`Self::is_c_exported`]).
+    #[must_use]
+    pub const fn with_c_exported(mut self, is_c_exported: bool) -> Self {
+        self.is_c_exported = is_c_exported;
+        self
+    }
+
+    /// Sets the explicit C-ABI exported symbol name ([`Self::c_abi_export`]).
+    #[must_use]
+    pub fn with_c_abi_export(mut self, c_abi_export: Option<String>) -> Self {
+        self.c_abi_export = c_abi_export;
         self
     }
 
@@ -865,6 +1205,13 @@ pub struct Binding {
     /// bound in): code there never runs after it, so it never types a use there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclusive_with: Vec<Span>,
+    /// The conditional arm the binding is made in, when narrower than [`Self::scope_span`]
+    /// (the `if`/`elif`/`else` branch, `try` body or `except` handler of a Python
+    /// assignment): a use after the arm may see an earlier binding of the name instead (the
+    /// arm did not run, or a sibling arm did), so the value is one of them. `None` for a
+    /// binding every path to the rest of its scope makes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm: Option<Span>,
     /// Every trait bound of the binding's type when it is a type parameter with several
     /// (`io: T` with `T: Read + Write` gives `["Read", "Write"]`), in source order; external
     /// bounds keep the adapter's external spelling. Empty with one bound.
@@ -890,6 +1237,7 @@ impl Binding {
             span,
             possible: None,
             exclusive_with: Vec::new(),
+            arm: None,
             bounds: Vec::new(),
         }
     }
@@ -907,6 +1255,60 @@ impl Binding {
         self.bounds = bounds;
         self
     }
+}
+
+/// The [`CallSite::arg_types`] entry of a lambda or method reference argument: it passes
+/// only to a functional interface parameter, and what it returns is bound under
+/// [`lambda_result_binding`].
+pub const LAMBDA_ARG: &str = "<lambda>";
+
+/// The name of the [`Binding`]s that hold what the lambda or method reference passed as
+/// argument `arg_index` of the call site at `call` returns.
+///
+/// There is one binding per returned expression (`x -> x.name()` has one, a block body one
+/// per `return`), each typed by its [`BindingSource`] where the expression is written
+/// ([`Binding::span`]). The name is one no source identifier can spell, so no lookup by name
+/// ever finds it. An adapter that cannot type a returned expression binds it to the unknown
+/// type `?`, so the returns never agree.
+#[must_use]
+pub fn lambda_result_binding(call: Span, arg_index: u32) -> String {
+    format!("<lambda:{}:{}:{arg_index}>", call.start_byte, call.end_byte)
+}
+
+/// The name of the module-level [`Binding`] holding the *signature* of `member` of `owner`.
+///
+/// A signature is the declared type of a field (`member` is the field name, `Variant#0` for
+/// an enum variant's payload), of what a function or method returns (`name()`), of the
+/// parameters of the closure it takes as argument `i` (`name()i`), of a constant (`NAME`)
+/// or of what a type alias names (`=`), written in full, type arguments included, in a
+/// grammar only the adapter that emitted it reads
+/// ([`crate::language::Adapter::finish_type`]). `owner` is the [`TypeDecl::name`] or
+/// [`Callable::owner_type`] the member belongs to, `None` for a free function or a
+/// module-level constant.
+///
+/// The other fields of the HIR keep one type per value; an adapter whose language needs the
+/// whole generic type to follow a value through its library (`HashMap<K, Vec<T>>::get`)
+/// states it here, where the core can hand it to the file that uses the declaration. Like
+/// [`lambda_result_binding`], the name is one no source identifier can spell, so no lookup
+/// by name ever finds it, and being module-level it is part of what a file exports: a
+/// change to it re-resolves the files that read it.
+#[must_use]
+pub fn signature_binding(owner: Option<&str>, member: &str) -> String {
+    owner.map_or_else(
+        || format!("<sig:{member}>"),
+        |ty| format!("<sig:{ty}.{member}>"),
+    )
+}
+
+/// The name of the [`Binding`] holding the deferred receiver type of the method call `call`.
+///
+/// `call` is a [`CallSite::span`]; the binding's type is an expression only the whole
+/// workspace can evaluate ([`crate::language::Adapter::finish_type`]): the adapter typed the
+/// receiver as far as its own file goes and left what other files declare symbolic. The
+/// core asks for it when the receiver chain itself has no type.
+#[must_use]
+pub fn receiver_type_binding(call: Span) -> String {
+    format!("<recv:{}:{}>", call.start_byte, call.end_byte)
 }
 
 /// Contextual receiver of an implicit member expression passed as a call argument.
@@ -995,10 +1397,29 @@ pub struct CallSite {
     /// node, no unresolved count), and so is a name match found only by fallback.
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub function_reference: bool,
+    /// Whether the site is an extractor-synthesized call that runs an initializer callable
+    /// ([`Callable::is_initializer`]), such as Java's call from each constructor to its
+    /// class's `instance_init`. Only such a site reaches an initializer.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub runs_initializer: bool,
     /// Enclosing call argument that provides the receiver type for an implicit member call
     /// (`.foo(...)`) whose contextual type is only known workspace-wide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contextual_arg: Option<ContextualArg>,
+    /// The trait a fully qualified call names (Rust `<Page as Render>::render(p)` ->
+    /// `Render`), as written: of the qualifier type's methods called `callee`, only the
+    /// one implementing that trait runs, never an inherent method of the same name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_trait: Option<String>,
+    /// Whether the receiver / LHS operand at an operator call site is known to be a reference
+    /// (`Some(true)`), a value (`Some(false)`), or unknown (`None`), used to select
+    /// non-auto-ref operator implementations (`impl Add for &V` vs `impl Add for V`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_is_ref: Option<bool>,
+    /// Whether the call syntax forces a field/function-value read rather than a method call
+    /// (e.g. Rust `(self.run)(x)`), so resolution checks fields before inherent methods.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub is_field_call: bool,
     /// Source span of the call expression.
     pub span: Span,
 }
@@ -1029,9 +1450,43 @@ impl CallSite {
             macro_invocation: false,
             constructs_this_class: false,
             function_reference: false,
+            runs_initializer: false,
             contextual_arg: None,
+            via_trait: None,
+            receiver_is_ref: None,
+            is_field_call: false,
             span,
         }
+    }
+
+    /// Records the trait a fully qualified call names ([`Self::via_trait`]).
+    #[must_use]
+    pub fn with_via_trait(mut self, via_trait: Option<String>) -> Self {
+        self.via_trait = via_trait;
+        self
+    }
+
+    /// Records whether the operator receiver / LHS operand is a reference
+    /// ([`Self::receiver_is_ref`]).
+    #[must_use]
+    pub const fn with_receiver_is_ref(mut self, receiver_is_ref: Option<bool>) -> Self {
+        self.receiver_is_ref = receiver_is_ref;
+        self
+    }
+
+    /// Marks the site as a parenthesized field call ([`Self::is_field_call`]).
+    #[must_use]
+    pub const fn with_field_call(mut self, is_field_call: bool) -> Self {
+        self.is_field_call = is_field_call;
+        self
+    }
+
+    /// Marks the site as a synthesized call running an initializer
+    /// ([`Self::runs_initializer`]).
+    #[must_use]
+    pub const fn with_runs_initializer(mut self, runs_initializer: bool) -> Self {
+        self.runs_initializer = runs_initializer;
+        self
     }
 
     /// Records the enclosing call argument that provides this implicit member call's receiver

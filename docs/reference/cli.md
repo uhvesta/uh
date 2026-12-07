@@ -59,7 +59,8 @@ uh parse [OPTIONS] <PATH>
 | `--pretty-json` | | off | Shorthand for `--format pretty-json`. |
 
 - `--pretty-json` wins over `--format`.
-- A file whose extension no adapter handles fails with `unsupported file type: '<path>'`.
+- The adapter is chosen by file name or extension alone, so a file in a directory `uh graph` skips (a Go `testdata/` directory) still parses.
+- A file whose name and extension no adapter handles fails with `unsupported file type: '<path>'`.
 
 Guide: [graph.md](../graph.md).
 
@@ -91,8 +92,8 @@ Format precedence: `--format`, then `--binary`, then `--pretty-json`, then `--js
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--layer` | `calls` \| `types` \| `both` | `calls` | `calls`: call graph only. `types`: type/schema graph only. `both`: call graph plus companion type graph. |
-| `--boundaries` | `all` \| `third-party` \| `none` | `all` | External boundary visibility. `all`: stdlib and third-party. `third-party`: third-party only. `none`: omit all. |
-| `--exclude-tests` | | off | Exclude test files and inline test callables. Tests are included by default. |
+| `--boundaries` | `all` \| `third-party` \| `none` | `all` | External boundary visibility. `all`: every boundary (`stdlib`, `dependency`, `interface`, `generated`). `third-party`: `dependency` boundaries only (drops `stdlib`, `interface` and `generated`). `none`: omit all. |
+| `--exclude-tests` | | off | Exclude test files and inline test callables from the graph. Tests are included by default; test files are still read so production calls into test code stay unresolved rather than becoming external boundaries. |
 
 ### Diff mode and bridges
 
@@ -133,53 +134,60 @@ Language aliases accepted in rules:
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
-| `--strict` | | off | Exit non-zero if any internal call remains unresolved. |
+| `--strict` | | off | Exit non-zero if any internal call remains unresolved or any source file was skipped. |
 | `--cache` | | from config (`parse_cache_enabled`, default `true`) | Enable the on-disk incremental parse cache. |
 | `--no-cache` | | off | Disable the on-disk incremental cache for this run. |
 | `--cache-dir` | `<dir>` | config `parse_cache_dir`, else `$XDG_CACHE_HOME/uhdiff/parse`, else `~/.cache/uhdiff/parse` | Cache directory. Implicitly enables caching. |
-| `--cache-verify-hash` | | off | Always verify file content hashes on cache lookup instead of trusting `(mtime, size)`. |
+| `--cache-verify-hash` | | off | Always verify file content hashes on cache lookup instead of trusting `(mtime, size)` or git's index. |
 | `--progress` | `auto` \| `always` \| `plain` \| `off` | `off` if config `progress = false`, else `auto` | Progress output on stderr. `auto`: animate on interactive stderr terminals, silent when piped. `always`: always animate. `plain`: plain phase lines. `off`: none. |
 
 - `--no-cache` conflicts with `--cache` and `--cache-dir` (usage error).
 - Caching is on when `--no-cache` is absent and any of `--cache`, `--cache-dir` or config `parse_cache_enabled = true` holds.
-- `--strict` still writes the full output, then fails with `strict mode failed: <n> unresolved internal call(s)`.
+- `--strict` still writes the full output, then fails with `strict mode failed: <n> unresolved internal call(s)` and/or `<m> skipped source file(s)`. Calls in `opaque_external_chains` do not fail `--strict`.
 
 Guide: [graph.md](../graph.md). Config keys: [configuration.md](../configuration.md).
 
 ## uh review
 
-Serve the inline DAG diff review web UI for a git range, GitHub PR, or GitHub commit.
+Serve the review web UI for local changes, two revisions, or a GitHub pull request or commit.
 
 ```text
-uh review [OPTIONS] [TARGET] [RANGE]
+uh review [OPTIONS] [WHAT]...
 ```
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `[TARGET]` | `.` | Repository directory, GitHub PR URL (`https://github.com/owner/repo/pull/123`), or GitHub commit URL (`https://github.com/owner/repo/commit/<sha>`). |
-| `[RANGE]` | see below | Git revision range: `<base>..<head>` or `<base>...<head>`. |
+`[WHAT]...` is zero to three words:
+
+| Words | Reviews |
+| --- | --- |
+| none | Local changes: uncommitted changes if any, else the current branch against the default branch, else unpushed commits, else the last commit. |
+| `<base> <head>` or `<base>...<head>` | merge-base of `<base>` and `<head>` to `<head>`, like a pull request. |
+| `<base>..<head>` | `<base>` to `<head>` directly. |
+| `<rev>` (a branch, tag or other ref) | merge-base of `<rev>` and `HEAD` to `HEAD`. |
+| `<sha>` (7 to 40 hex characters, not a ref name) | That commit against its first parent. |
+| `<PR URL>`, `owner/repo#123`, `host/owner/repo#123` | The pull request. |
+| `123` or `'#123'` | Pull request 123 of the current repository, found with `gh`. |
+| `<commit URL>` | The commit on GitHub against its first parent. |
+| `<file>` | A patch file, like `--diff <file>`. |
+| `<dir>` followed by any of the above | The same, in the repository at `<dir>`. |
+
+An empty head in a range (`main..`, `main...`) means `HEAD`. A word that could be two things (a directory and a branch, a number and a tag) is an error that shows how to write each. Rules and examples: [review.md](../review.md#how-the-diff-is-chosen).
 
 ### Input selection
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
-| `--base` | `<rev>` | none | Base git revision. |
-| `--head` | `<rev>` | `HEAD` when `--base` is set | Head git revision. |
+| `--base` | `<rev>` | the default branch when `--head` is set | Base git revision: compare head with its merge base with `<rev>`. |
+| `--head` | `<rev>` | `HEAD` | Head git revision. |
+| `--pr` | `[=<number\|url>]` | the current branch's pull request | Review a pull request found with `gh`. Write the value with `=`. |
+| `--commit` | `[=<rev>]` | `HEAD` | Review one commit against its first parent. Write the value with `=`. |
+| `--uncommitted` | | off | Staged and unstaged changes against `HEAD`. |
+| `--staged` | | off | The index against `HEAD`. |
+| `--unstaged` | | off | The working tree against the index. |
+| `--include-uncommitted` | | off | Add uncommitted changes to a merge-base comparison whose head is `HEAD`. |
+| `--dirs` | `<old> <new>` | none | Compare two directories, or two files, that need not be in git. |
 | `--diff` | `<path>` \| `-` | none | Unified diff patch file, or `-` to read from stdin. |
 
-For a repository directory, the diff is chosen in this order:
-
-| Input | Diff |
-| --- | --- |
-| `--diff` | The patch, as is. |
-| `RANGE` = `<base>...<head>` | merge-base of `<base>` and `<head>` to `<head>`. |
-| `RANGE` = `<base>..<head>` | `<base>` to `<head>`. |
-| `RANGE` = `<rev>` (no dots) | merge-base of `<rev>` and `HEAD` to `HEAD`. |
-| `--base` [`--head`] | merge-base of base and head to head. |
-| none, working tree dirty | `HEAD` to the uncommitted working tree. |
-| none, working tree clean | `HEAD~1` to `HEAD`. |
-
-An empty head in a range (`main..`, `main...`) means `HEAD`. For PR and commit URLs, `RANGE`, `--base`, `--head` and `--diff` are ignored.
+Flags that name different comparisons cannot be combined; the error names the two that clash.
 
 ### Output
 
@@ -198,16 +206,20 @@ An empty head in a range (`main..`, `main...`) means `HEAD`. For PR and commit U
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--gh-account` | `<login>` | config `default_gh_account`, else the active `gh` account | `gh` CLI account for GitHub PR or commit reviews. |
-| `--set-default-gh-account` | `<login>` | none | Save `<login>` as `default_gh_account` in the config file. An empty value clears it. With no `TARGET`, `--diff` or `--base`, saves and exits. |
+| `--set-default-gh-account` | `<login>` | none | Save `<login>` as `default_gh_account` in the config file. An empty value clears it. With nothing to review named (no word, `--diff` or `--base`), saves and exits. |
 | `--settings-path` | `<path>` | resolved config path | Config file to read UI settings and the default account from. |
 
 ### UI defaults
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--ast-diff` | off | Turn on scoped structural AST diff highlighting by default. |
+| `--simple` | on | Open on the simple screen (file and symbol picker, diff, file graphs on demand), whatever `default_view` in the config file says. |
+| `--advanced` | off | Open on the advanced screen: flow reader, lenses and graph canvas. |
 | `--classic` | off | Open in classic flat file-order PR diff mode with inline definition peeks. |
+| `--ast-diff` | off | Turn on scoped structural AST diff highlighting by default. |
 | `--inlay-diffs` | off | Turn on inline LSP-style type/call diff inlays by default. |
+
+`--simple`, `--advanced` and `--classic` exclude each other.
 
 !!! note "Settings path"
     The `--help` text for `--settings-path` and `--set-default-gh-account` names `~/.config/uhdiff/settings.json`. Both resolve to the same file as [`uh config path`](#uh-config-path): `--settings-path`, else `$UHDIFF_CONFIG`, else `$XDG_CONFIG_HOME/uhdiff/config.toml`, else `~/.config/uhdiff/config.toml`. A missing `config.toml` falls back to a sibling `config.json`, then `settings.json`, for reading. No separate `settings.json` exists by default. Passing `--set-default-gh-account ""` clears the saved account. See [configuration.md](../configuration.md).
@@ -464,7 +476,7 @@ Notable error messages (after the `uhdiff: ` prefix):
 
 | Message | Cause |
 | --- | --- |
-| `strict mode failed: <n> unresolved internal call(s)` | `uh graph --strict` with unresolved internal calls. |
+| `strict mode failed: ...` | `uh graph --strict` with unresolved internal calls (`<n> unresolved internal call(s)`) or skipped source files (`<m> skipped source file(s)`). |
 | `not a directory: '<path>'` | `uh graph` `PATH` is not a directory. |
 | `unsupported file type: '<path>'` | `uh parse` on a file no language adapter handles. |
 | `bridge rule cannot be empty` | Empty rule in `--bridge-include` / `--bridge-exclude`. |

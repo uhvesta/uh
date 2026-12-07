@@ -10,7 +10,7 @@ use core::fmt;
 use core::mem::{align_of, size_of};
 use core::slice;
 use core::str;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
@@ -198,6 +198,9 @@ enum MappedBacking {
 pub struct MappedFile {
     /// Underlying OS mapping or aligned buffer.
     backing: MappedBacking,
+    /// Number of leading bytes [`Self::as_bytes`] exposes (`usize::MAX` for the whole mapping;
+    /// a sealed archive hides its trailing seal this way).
+    limit: usize,
 }
 
 impl fmt::Debug for MappedFile {
@@ -227,6 +230,7 @@ impl MappedFile {
                     words: Vec::new(),
                     byte_len: 0,
                 },
+                limit: usize::MAX,
             });
         }
         #[cfg(unix)]
@@ -234,6 +238,7 @@ impl MappedFile {
             let raw = unix_mmap::RawMmap::map_file(&file, len, will_need)?;
             Ok(Self {
                 backing: MappedBacking::Mmap(raw),
+                limit: usize::MAX,
             })
         }
         #[cfg(not(unix))]
@@ -272,13 +277,20 @@ impl MappedFile {
                 words,
                 byte_len: bytes.len(),
             },
+            limit: usize::MAX,
         }
     }
 
-    /// Returns the mapped file contents as a read-only byte slice (at least 8-byte aligned).
+    /// Restricts [`Self::as_bytes`] to the first `len` bytes of the mapping.
     #[must_use]
+    fn with_limit(mut self, len: usize) -> Self {
+        self.limit = len;
+        self
+    }
+
+    /// Returns every mapped byte, ignoring any limit set by [`Self::with_limit`].
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
+    fn all_bytes(&self) -> &[u8] {
         match &self.backing {
             #[cfg(unix)]
             MappedBacking::Mmap(raw) => raw.as_bytes(),
@@ -287,6 +299,14 @@ impl MappedFile {
                 full.get(..*byte_len).unwrap_or(&[])
             }
         }
+    }
+
+    /// Returns the mapped file contents as a read-only byte slice (at least 8-byte aligned).
+    #[must_use]
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        let all = self.all_bytes();
+        all.get(..self.limit).unwrap_or(all)
     }
 
     /// Returns the mapped byte length.
@@ -313,6 +333,199 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
     }
     hash
+}
+
+/// Fast 64-bit integrity checksum over `bytes`.
+///
+/// Four independent word-at-a-time lanes (several GiB/s): any change confined to one 8-byte
+/// word always changes the result, and any other change does with probability `1 - 2^-64`.
+/// Not cryptographic: it detects corruption, not tampering.
+#[must_use]
+pub fn checksum64(bytes: &[u8]) -> u64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const K3: u64 = 0x1656_67b1_9e37_79f9;
+    const K4: u64 = 0x27d4_eb2f_1656_67c5;
+    let step = |lane: u64, word: u64, mul: u64| (lane ^ word).rotate_left(29).wrapping_mul(mul);
+    let [mut lane_a, mut lane_b, mut lane_c, mut lane_d] = [K1, K2, K3, K4];
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        if let [word_a, word_b, word_c, word_d] = *words {
+            lane_a = step(lane_a, u64::from_le_bytes(word_a), K1);
+            lane_b = step(lane_b, u64::from_le_bytes(word_b), K2);
+            lane_c = step(lane_c, u64::from_le_bytes(word_c), K3);
+            lane_d = step(lane_d, u64::from_le_bytes(word_d), K4);
+        }
+    }
+    // The tail is zero-padded to a whole block; the total length is mixed in below, so a
+    // trailing zero byte still changes the result.
+    if !tail.is_empty() {
+        let mut padded = [0_u8; 32];
+        if let Some(dst) = padded.get_mut(..tail.len()) {
+            dst.copy_from_slice(tail);
+        }
+        let (words, _) = padded.as_chunks::<8>();
+        if let [word_a, word_b, word_c, word_d] = *words {
+            lane_a = step(lane_a, u64::from_le_bytes(word_a), K1);
+            lane_b = step(lane_b, u64::from_le_bytes(word_b), K2);
+            lane_c = step(lane_c, u64::from_le_bytes(word_c), K3);
+            lane_d = step(lane_d, u64::from_le_bytes(word_d), K4);
+        }
+    }
+    let lanes = [lane_a, lane_b, lane_c, lane_d];
+    let mut mixed = (bytes.len() as u64).wrapping_mul(K4);
+    for lane in lanes {
+        mixed = (mixed.rotate_left(23) ^ lane).wrapping_mul(K1);
+    }
+    mixed ^= mixed >> 29;
+    mixed = mixed.wrapping_mul(K3);
+    mixed ^ (mixed >> 32)
+}
+
+/// Magic bytes ending every sealed file.
+const SEAL_MAGIC: [u8; 8] = *b"UHDSEAL1";
+
+/// Byte length of the seal appended to a sealed file.
+const SEAL_BYTES: usize = 32;
+
+/// Identity of a sealed cache file: what kind of artefact it is and the key of the exact
+/// inputs it was derived from.
+///
+/// A sealed file is the payload (for a `.uhdm` archive, the archive bytes, unchanged) followed
+/// by a 32-byte seal: `key`, `kind`, a reserved zero word, a [`checksum64`] over everything
+/// before it, and [`SEAL_MAGIC`]. [`open_sealed_payload`] hands the payload out only when the
+/// kind and key are the expected ones and the checksum matches, so a file that was derived
+/// from other inputs, or whose bytes changed on disk, is never read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seal {
+    /// Caller-chosen artefact kind (one per file role).
+    pub kind: u32,
+    /// Key of the inputs the payload was derived from.
+    pub key: u64,
+}
+
+impl Seal {
+    /// Creates a seal for artefact `kind` derived from the inputs identified by `key`.
+    #[must_use]
+    pub const fn new(kind: u32, key: u64) -> Self {
+        Self { kind, key }
+    }
+
+    /// The 16 seal bytes that precede the checksum.
+    fn prefix(self) -> [u8; 16] {
+        let mut out = [0_u8; 16];
+        let (key_dst, rest) = out.split_at_mut(8);
+        key_dst.copy_from_slice(&self.key.to_le_bytes());
+        if let Some(kind_dst) = rest.get_mut(..4) {
+            kind_dst.copy_from_slice(&self.kind.to_le_bytes());
+        }
+        out
+    }
+
+    /// Checksum of `payload` followed by this seal's prefix.
+    fn checksum(self, payload: &[u8]) -> u64 {
+        checksum64(payload) ^ checksum64(&self.prefix()).rotate_left(31)
+    }
+
+    /// The complete 32-byte seal for `payload`.
+    fn trailer(self, payload: &[u8]) -> [u8; SEAL_BYTES] {
+        let mut out = [0_u8; SEAL_BYTES];
+        let (prefix_dst, rest) = out.split_at_mut(16);
+        prefix_dst.copy_from_slice(&self.prefix());
+        let (sum_dst, magic_dst) = rest.split_at_mut(8);
+        sum_dst.copy_from_slice(&self.checksum(payload).to_le_bytes());
+        magic_dst.copy_from_slice(&SEAL_MAGIC);
+        out
+    }
+}
+
+/// Atomically writes `payload` followed by its `seal` to `path` (a unique sibling temp file,
+/// then a rename), creating the parent directory first.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if creating, writing, or renaming the file fails.
+pub fn write_sealed_atomic(path: &Path, payload: &[u8], seal: Seal) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1_u64, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{pid}.{seq}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("sealed.bin")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_result = (|| -> io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(payload)?;
+        file.write_all(&seal.trailer(payload))?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if write_result.is_err() {
+        drop(fs::remove_file(&tmp_path));
+    }
+    write_result
+}
+
+/// Maps the sealed file at `path` and returns its payload, after checking that it ends with a
+/// seal of the `expected` kind and key whose checksum matches the payload.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if the file cannot be mapped, or [`io::ErrorKind::InvalidData`] when
+/// the seal is missing, names another kind or key, or its checksum does not match.
+pub fn open_sealed_payload(path: &Path, expected: Seal) -> io::Result<MappedFile> {
+    let result = open_sealed_payload_inner(path, expected);
+    if let Err(err) = &result
+        && err.kind() != io::ErrorKind::NotFound
+        && SEAL_TRACE.load(Ordering::Relaxed)
+    {
+        drop(writeln!(
+            io::stderr(),
+            "uh: cache: not using {}: {err}",
+            path.display()
+        ));
+    }
+    result
+}
+
+/// Whether [`open_sealed_payload`] reports each file it refuses on stderr.
+static SEAL_TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Turns on (or off) a one-line stderr note for every sealed file that is refused.
+///
+/// A file is refused when it is damaged, truncated, or sealed for other inputs than the
+/// caller expects. The caller then rebuilds what the file held; the note says why the cache
+/// was not used.
+pub fn trace_seal_rejections(enabled: bool) {
+    SEAL_TRACE.store(enabled, Ordering::Relaxed);
+}
+
+/// [`open_sealed_payload`] without the trace note.
+fn open_sealed_payload_inner(path: &Path, expected: Seal) -> io::Result<MappedFile> {
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mapped = MappedFile::open(path)?;
+    let all = mapped.all_bytes();
+    let payload_len = all
+        .len()
+        .checked_sub(SEAL_BYTES)
+        .ok_or_else(|| invalid("file too small for a seal"))?;
+    let (payload, seal_bytes) = all.split_at(payload_len);
+    if seal_bytes.get(24..) != Some(SEAL_MAGIC.as_slice()) {
+        return Err(invalid("missing seal"));
+    }
+    if seal_bytes.get(..16) != Some(expected.prefix().as_slice()) {
+        return Err(invalid("sealed for other inputs"));
+    }
+    if seal_bytes.get(16..24) != Some(expected.checksum(payload).to_le_bytes().as_slice()) {
+        return Err(invalid("seal checksum mismatch"));
+    }
+    Ok(mapped.with_limit(payload_len))
 }
 
 /// On-disk header at offset 0 of every `.uhdm` archive (32 bytes, 8-byte aligned).
@@ -772,6 +985,16 @@ impl FlatArchiveWriter {
         }
         write_result
     }
+
+    /// Writes the archive followed by its `seal` atomically to `path` (see [`Seal`]); read it
+    /// back with [`FlatArchive::open_sealed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if creating, writing, or renaming the file fails.
+    pub fn write_sealed_atomic(&self, path: &Path, seal: Seal) -> io::Result<()> {
+        write_sealed_atomic(path, &self.finish_to_vec(), seal)
+    }
 }
 
 /// Rounds `val` up to the next multiple of 8.
@@ -818,6 +1041,19 @@ impl FlatArchive {
     pub fn open(path: &Path) -> io::Result<Self> {
         let mapped = MappedFile::open(path)?;
         Self::from_mapped(mapped)
+    }
+
+    /// Opens a sealed `.uhdm` archive written by [`FlatArchiveWriter::write_sealed_atomic`]:
+    /// the seal must name the `expected` kind and key and its checksum must match every archive
+    /// byte, so an archive derived from other inputs or corrupted on disk is rejected.
+    /// [`Self::as_bytes`] returns the archive without its seal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the file cannot be mapped, the seal check fails, or the archive
+    /// fails structural validation.
+    pub fn open_sealed(path: &Path, expected: Seal) -> io::Result<Self> {
+        Self::from_mapped(open_sealed_payload(path, expected)?)
     }
 
     /// Validates an already-mapped [`MappedFile`] as a `.uhdm` archive in O(1).
@@ -1092,5 +1328,66 @@ mod tests {
         let last = bad_tail.len() - 1;
         bad_tail[last] ^= 0xff;
         assert!(FlatArchive::from_mapped(MappedFile::from_bytes(&bad_tail)).is_err());
+    }
+
+    #[test]
+    fn checksum64_sees_every_single_byte_change_and_the_length() {
+        let base: Vec<u8> = (0_u32..203).map(|idx| (idx * 7 + 3) as u8).collect();
+        let sum = checksum64(&base);
+        for pos in 0..base.len() {
+            for bit in 0..8 {
+                let mut flipped = base.clone();
+                flipped[pos] ^= 1 << bit;
+                assert_ne!(checksum64(&flipped), sum, "flip of byte {pos} bit {bit}");
+            }
+            assert_ne!(checksum64(&base[..pos]), sum, "truncation to {pos}");
+        }
+        let mut padded = base;
+        padded.push(0);
+        assert_ne!(checksum64(&padded), sum);
+        assert_ne!(checksum64(&[]), checksum64(&[0]));
+    }
+
+    #[test]
+    fn sealed_archive_rejects_other_keys_kinds_and_any_flipped_byte() {
+        let path = temp_archive_path("sealed");
+        let mut writer = FlatArchiveWriter::new();
+        writer.push_slice::<u32>(7, &[10, 20, 30, 40, 50]);
+        writer.push_bytes(8, b"payload bytes");
+        let seal = Seal::new(3, 0xdead_beef_0123_4567);
+        writer.write_sealed_atomic(&path, seal).expect("write");
+
+        let archive = FlatArchive::open_sealed(&path, seal).expect("open with its own seal");
+        assert_eq!(archive.as_bytes(), writer.finish_to_vec().as_slice());
+        assert_eq!(
+            archive.section_slice::<u32>(7),
+            Some(&[10, 20, 30, 40, 50][..])
+        );
+        drop(archive);
+
+        // Derived from other inputs, or another artefact kind: never served.
+        assert!(FlatArchive::open_sealed(&path, Seal::new(3, 1)).is_err());
+        assert!(FlatArchive::open_sealed(&path, Seal::new(4, seal.key)).is_err());
+        // A plain archive (no seal) and a sealed file read as a plain archive are both rejected.
+        assert!(FlatArchive::open(&path).is_err());
+
+        let good = fs::read(&path).expect("read");
+        for pos in 0..good.len() {
+            let mut bad = good.clone();
+            bad[pos] ^= 0x10;
+            fs::write(&path, &bad).expect("corrupt");
+            assert!(
+                FlatArchive::open_sealed(&path, seal).is_err(),
+                "flipped byte {pos} of {} was accepted",
+                good.len()
+            );
+        }
+        for len in [0, 8, good.len() - 1] {
+            fs::write(&path, &good[..len]).expect("truncate");
+            assert!(FlatArchive::open_sealed(&path, seal).is_err());
+        }
+        fs::write(&path, vec![0_u8; good.len()]).expect("zero");
+        assert!(FlatArchive::open_sealed(&path, seal).is_err());
+        drop(fs::remove_file(&path));
     }
 }

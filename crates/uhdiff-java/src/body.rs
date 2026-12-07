@@ -3,7 +3,7 @@
 use alloc::borrow::Cow;
 use core::num::NonZeroU16;
 
-use uhdiff_hir::hir::{Binding, BindingSource, CallSite, TypeKind};
+use uhdiff_hir::hir::{Binding, BindingSource, CallSite, TypeKind, lambda_result_binding};
 use uhdiff_hir::language::LambdaTarget;
 use uhdiff_hir::parse::treesitter::Span;
 
@@ -14,7 +14,7 @@ use crate::ast::{
 };
 use crate::extract::{Frame, LambdaSite, Lowerer, Scope, simple_name};
 use crate::fx::{FxHashMap, FxHashSet};
-use crate::names;
+use crate::{jdk, names};
 
 impl Lowerer<'_> {
     /// Walks a statement or expression, emitting call sites and local bindings.
@@ -57,6 +57,9 @@ impl Lowerer<'_> {
             self.lower_lambda(node);
         } else if kind == ks.assignment_expression {
             self.lower_assignment(node);
+        } else if kind == ks.return_statement {
+            self.lower_lambda_return(node);
+            self.walk_children_cursor(cursor);
         } else if kind == ks.block
             || kind == ks.for_statement
             || kind == ks.switch_block
@@ -93,7 +96,11 @@ impl Lowerer<'_> {
     pub(crate) fn push_scope(&mut self, span: Span) {
         if let Some(call) = self.call.as_mut() {
             let locals = self.scope_pool.pop().unwrap_or_default();
-            call.scopes.push(Scope { span, locals });
+            call.scopes.push(Scope {
+                span,
+                locals,
+                type_params: FxHashMap::default(),
+            });
         }
     }
 
@@ -101,10 +108,14 @@ impl Lowerer<'_> {
     pub(crate) fn pop_scope(&mut self) {
         if let Some(call) = self.call.as_mut()
             && let Some(mut scope) = call.scopes.pop()
-            && scope.locals.capacity() > 0
         {
-            scope.locals.clear();
-            self.scope_pool.push(scope.locals);
+            let idx = call.idx;
+            self.local_types
+                .retain(|local| local.call != idx || local.scope != scope.span);
+            if scope.locals.capacity() > 0 {
+                scope.locals.clear();
+                self.scope_pool.push(scope.locals);
+            }
         }
     }
 
@@ -157,10 +168,23 @@ impl Lowerer<'_> {
         let mut types = Vec::new();
         for_each_named_child(list, |arg| {
             if !ks.is_comment(arg.kind_id()) {
-                types.push(self.infer_arg_type(arg));
+                let ty = self.infer_arg_type(arg).or_else(|| self.arg_expr(arg));
+                types.push(ty);
             }
         });
         types
+    }
+
+    /// An argument the extractor cannot type itself but the core can, as `#expr:<chain>`
+    /// ([`CallSite::arg_types`]): a call result (`add(Name.get(c))`) or a field chain
+    /// (`add(other.spec)`), lowered like a receiver.
+    fn arg_expr(&mut self, arg: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let kind = arg.kind_id();
+        if kind != ks.method_invocation && kind != ks.field_access {
+            return None;
+        }
+        self.lower_expr(arg).map(|chain| format!("#expr:{chain}"))
     }
 
     /// Infers the canonical Java type of a call-site argument expression, or `None` when
@@ -176,7 +200,8 @@ impl Lowerer<'_> {
         let fs = fields();
         let kind = expr.kind_id();
         if kind == ks.string_literal || kind == ks.text_block {
-            Some(names::STRING.to_owned())
+            self.use_key(names::STRING_EXPLICIT);
+            Some(names::STRING_EXPLICIT.to_owned())
         } else if kind == ks.character_literal {
             Some("char".to_owned())
         } else if ks.is_int_literal(kind) {
@@ -195,8 +220,12 @@ impl Lowerer<'_> {
             Some("boolean".to_owned())
         } else if kind == ks.null_literal {
             Some("<null>".to_owned())
+        } else if kind == ks.lambda_expression {
+            Some(names::function_arg_with_arity(lambda_arity(expr)))
+        } else if kind == ks.method_reference {
+            Some(names::function_arg_with_arity(method_ref_arity(expr)))
         } else if kind == ks.class_literal {
-            Some(names::CLASS.to_owned())
+            Some(self.class_literal_type(expr))
         } else if kind == ks.this_kw {
             self.frames.last().map(|frame| frame.key.clone())
         } else if kind == ks.cast_expression || kind == ks.object_creation_expression {
@@ -209,7 +238,9 @@ impl Lowerer<'_> {
         } else if kind == ks.field_access {
             self.infer_field_access_type(expr)
         } else if kind == ks.method_invocation {
-            self.declared_type_of(expr).map(Cow::into_owned)
+            self.declared_type_of(expr)
+                .map(Cow::into_owned)
+                .or_else(|| self.infer_jdk_call_value_type(expr))
         } else if kind == ks.array_access {
             let array = expr.child_by_field_id(fs.array)?;
             let array_ty = self.infer_arg_type(array)?;
@@ -224,6 +255,29 @@ impl Lowerer<'_> {
             self.infer_ternary_type(expr)
         } else {
             None
+        }
+    }
+
+    /// The type of the class literal `expr`: `java/lang/Class<com/acme/Pet>` for `Pet.class`
+    /// (JLS 15.8.2), and the raw `java/lang/Class` for a primitive, an array or a type
+    /// parameter's, whose type argument binds nothing a call could use.
+    fn class_literal_type(&mut self, expr: AstNode<'_>) -> String {
+        let ks = kinds();
+        let named = expr.named_child(0).filter(|ty| {
+            let kind = ty.kind_id();
+            kind == ks.type_identifier
+                || kind == ks.scoped_type_identifier
+                || kind == ks.generic_type
+        });
+        let Some(ty_node) = named else {
+            return names::CLASS.to_owned();
+        };
+        let ty = self.type_str(ty_node);
+        let bare = names::strip_generics_str(&ty);
+        if bare.contains('/') && !self.is_type_param(bare) {
+            format!("{}<{bare}>", names::CLASS)
+        } else {
+            names::CLASS.to_owned()
         }
     }
 
@@ -268,10 +322,57 @@ impl Lowerer<'_> {
             return Some("int".to_owned());
         }
         let owner = self.type_path(object)?;
-        self.declared
+        if self
+            .declared
             .get(&owner)
             .is_some_and(|members| members.enum_constants.contains(field_name))
-            .then_some(owner)
+        {
+            return Some(owner);
+        }
+        if let Some(field_ty) = self
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| frame.key == owner)
+            .and_then(|frame| frame.field_types.get(field_name))
+        {
+            return Some(field_ty.clone());
+        }
+        jdk::field(&self.jdk_view(&owner), field_name).map(|(field_ty, _is_static)| field_ty)
+    }
+
+    /// Infers the return type of a JDK `method_invocation` expression (`s.length()`,
+    /// `l.size()`, `d.toMillis()`, `Math.max(1, 2)`), keeping primitive return types for
+    /// overload selection (JAVA5-6).
+    fn infer_jdk_call_value_type(&mut self, expr: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        let (object_opt, name_opt, args_opt) = three_fields(expr, fs.object, fs.name, fs.arguments);
+        let method_name = self.text(name_opt?);
+        let raw_recv = if let Some(obj) = object_opt {
+            self.type_path(obj).or_else(|| self.infer_arg_type(obj))?
+        } else {
+            let (qual, outer) = self.bare_receiver(method_name);
+            if !outer.is_empty() || qual == "this" {
+                return None;
+            }
+            qual
+        };
+        let recv_ty = self.jdk_view(&raw_recv);
+        let arg_owned: Option<Vec<Option<String>>> = args_opt.map(|list| {
+            let mut types = Vec::new();
+            for_each_named_child(list, |arg| {
+                if !ks.is_comment(arg.kind_id()) {
+                    types.push(self.infer_arg_type(arg));
+                }
+            });
+            types
+        });
+        let arg_refs: Option<Vec<Option<&str>>> = arg_owned
+            .as_ref()
+            .map(|args| args.iter().map(Option::as_deref).collect());
+        jdk::call_value_type(&recv_ty, method_name, arg_refs.as_deref())
+            .filter(|ret| !ret.contains(['\'', '?']))
     }
 
     /// Infers the array type of `new Elem[n]...` or `new Elem[] { ... }`.
@@ -349,10 +450,15 @@ impl Lowerer<'_> {
         }
         let right_ty = self.infer_arg_type(right_node);
         if operator == "+"
-            && (left_ty.as_deref() == Some(names::STRING)
-                || right_ty.as_deref() == Some(names::STRING))
+            && (left_ty
+                .as_deref()
+                .is_some_and(|ty| matches!(ty, names::STRING | names::STRING_EXPLICIT))
+                || right_ty
+                    .as_deref()
+                    .is_some_and(|ty| matches!(ty, names::STRING | names::STRING_EXPLICIT)))
         {
-            return Some(names::STRING.to_owned());
+            self.use_key(names::STRING_EXPLICIT);
+            return Some(names::STRING_EXPLICIT.to_owned());
         }
         let (lhs, rhs) = (left_ty?, right_ty?);
         if matches!(operator, "&" | "|" | "^") && lhs == "boolean" && rhs == "boolean" {
@@ -385,7 +491,7 @@ impl Lowerer<'_> {
     /// Normalizes an inferred argument type: erases bounded type parameters and drops
     /// unbounded type parameters and union types so overload narrowing stays sound.
     fn normalize_arg_type(&self, ty: String) -> Option<String> {
-        if ty == "<null>" {
+        if ty == "<null>" || names::is_function_arg(&ty) {
             return Some(ty);
         }
         if ty.contains('|') {
@@ -449,6 +555,26 @@ impl Lowerer<'_> {
         self.text(node).split_whitespace().collect()
     }
 
+    /// Lowers the ternary `node` as a receiver: `(c ? a : b).m()` has both arms' static type
+    /// when they agree (JLS 15.25), and `c ? null : x` the type of `x` (the null type
+    /// converts to any reference).
+    fn lower_ternary(&mut self, node: AstNode<'_>) -> Option<String> {
+        if let Some(ty) = self.infer_arg_type(node).filter(|ty| ty.contains('/')) {
+            return Some(self.type_root(&ty));
+        }
+        let fs = fields();
+        let (cons, alt) = two_fields(node, fs.consequence, fs.alternative);
+        let null_kind = kinds().null_literal;
+        match (cons?, alt?) {
+            (arm, null) | (null, arm)
+                if null.kind_id() == null_kind && arm.kind_id() != null_kind =>
+            {
+                self.lower_expr(arm)
+            }
+            _ => None,
+        }
+    }
+
     /// Lowers a receiver expression into a resolvable chain (`this.store.get()`, `a/b/Foo.of()`).
     ///
     /// Returns `None` for expressions whose type cannot be expressed as a chain.
@@ -465,22 +591,7 @@ impl Lowerer<'_> {
             let key = self.super_key();
             Some(self.type_root(&key))
         } else if kind == ks.field_access {
-            let (object_opt, field_opt) = two_fields(node, fs.object, fs.field);
-            let object = object_opt?;
-            let field = field_opt?;
-            let field_kind = field.kind_id();
-            if field_kind == ks.this_kw {
-                let key = self.type_path(object)?;
-                Some(self.type_root(&key))
-            } else if field_kind == ks.identifier {
-                if let Some(key) = self.type_path(node) {
-                    return Some(self.type_root(&key));
-                }
-                let base = self.lower_expr(object)?;
-                Some(format!("{base}.{}", self.text(field)))
-            } else {
-                None
-            }
+            self.lower_field_access_expr(node)
         } else if kind == ks.method_invocation {
             let (object, name_opt, args) = three_fields(node, fs.object, fs.name, fs.arguments);
             let name = self.text(name_opt?);
@@ -491,10 +602,13 @@ impl Lowerer<'_> {
                 return Some(self.type_root(&elem));
             }
             let base = match object {
-                Some(obj) => self.lower_expr(obj)?,
+                Some(obj) => match self.intersection_receiver_for(obj, name) {
+                    Some(root) => root,
+                    None => self.lower_expr(obj)?,
+                },
                 None => self.bare_qualifier(name),
             };
-            let call_type_args = self.method_call_type_args(node, args);
+            let call_type_args = self.method_call_type_args(node);
             if call_type_args.is_empty() {
                 Some(format!("{base}.{name}()"))
             } else {
@@ -502,12 +616,18 @@ impl Lowerer<'_> {
             }
         } else if kind == ks.parenthesized_expression {
             self.lower_expr(node.named_child(0)?)
+        } else if kind == ks.ternary_expression {
+            self.lower_ternary(node)
+        } else if kind == ks.binary_expression {
+            self.infer_binary_type(node)
+                .filter(|ty| ty.contains('/'))
+                .map(|ty| self.type_root(&ty))
         } else if kind == ks.object_creation_expression || kind == ks.cast_expression {
             let ty = node.child_by_field_id(fs.type_)?;
             let key = self.type_str(ty);
             Some(self.type_root(&key))
         } else if kind == ks.string_literal || kind == ks.text_block {
-            Some(self.type_root(names::STRING))
+            Some(self.type_root(names::STRING_EXPLICIT))
         } else if kind == ks.class_literal {
             Some(self.type_root(names::CLASS))
         } else if kind == ks.array_access {
@@ -516,6 +636,42 @@ impl Lowerer<'_> {
         } else {
             None
         }
+    }
+
+    /// Lowers a `field_access` expression (`Outer.this`, `System.out`, `obj.field`) into a
+    /// receiver chain.
+    fn lower_field_access_expr(&mut self, node: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        let (object_opt, field_opt) = two_fields(node, fs.object, fs.field);
+        let object = object_opt?;
+        let field = field_opt?;
+        let field_kind = field.kind_id();
+        if field_kind == ks.this_kw {
+            let key = self.type_path(object)?;
+            return Some(self.type_root(&key));
+        }
+        if field_kind != ks.identifier {
+            return None;
+        }
+        if let Some(key) = self.type_path(node) {
+            return Some(self.type_root(&key));
+        }
+        // `System.out` / `System.err` are `PrintStream`s, `System.in` an `InputStream`.
+        let stream = match self.text(field) {
+            "out" | "err" => Some("java/io/PrintStream"),
+            "in" => Some("java/io/InputStream"),
+            _ => None,
+        };
+        if let Some(stream_key) = stream
+            && self
+                .type_path(object)
+                .is_some_and(|key| self.jdk_view(&key) == "java/lang/System")
+        {
+            return Some(self.type_root(stream_key));
+        }
+        let base = self.lower_expr(object)?;
+        Some(format!("{base}.{}", self.text(field)))
     }
 
     /// Lowers a bare identifier in expression position (local, field, or type name).
@@ -537,15 +693,37 @@ impl Lowerer<'_> {
             .find(|(_depth, frame)| frame.members.fields.contains(name))
             .map(|(depth, frame)| (depth, frame.key.clone()));
         if let Some((depth, owner)) = field_owner {
-            if depth == 0 {
+            // A nested class between here and the declaring one may inherit a field of the
+            // name from a supertype this file does not show; the core looks it up on `this`
+            // first ([`CallSite::outer_receivers`] names the enclosing classes after it).
+            let hidden = self
+                .frames
+                .iter()
+                .rev()
+                .take(depth)
+                .any(|frame| self.member_inheritance(frame, name, true) != Inherited::No);
+            if depth == 0 || hidden {
                 return format!("this.{name}");
             }
             return format!("{}.{name}", self.type_root(&owner));
         }
-        if let Some(owner) = self.static_members.get(name).cloned() {
-            return format!("{}.{name}", self.type_root(&owner));
+        if let Some(owners) = self.static_members.get(name).cloned() {
+            if let [only] = owners.as_slice() {
+                return format!("{}.{name}", self.type_root(only));
+            }
+            return format!("this.{name}");
         }
-        if self.is_type_like(name) {
+        // A capitalized name no enclosing class declares or can inherit as a field, and no
+        // static import brings in, names a type, even one not spelled like one (`B.mk()`).
+        let surely_type = || {
+            name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && self.static_globs.is_empty()
+                && self
+                    .frames
+                    .iter()
+                    .all(|frame| self.member_inheritance(frame, name, true) == Inherited::No)
+        };
+        if self.is_type_like(name) || surely_type() {
             let key = self.resolve_simple(name);
             return self.type_root(&key);
         }
@@ -566,12 +744,12 @@ impl Lowerer<'_> {
                 break;
             };
             if !nested.inner
-                || !names::is_jdk(&nested.super_key)
+                || !self.is_jdk_key(&nested.super_key)
                 || self.inherits_field(&nested.key, name)
             {
                 break;
             }
-            if !names::is_jdk(&enclosing.super_key) || self.inherits_field(&enclosing.key, name) {
+            if !self.is_jdk_key(&enclosing.super_key) || self.inherits_field(&enclosing.key, name) {
                 return Some(enclosing.key.clone());
             }
         }
@@ -634,7 +812,12 @@ impl Lowerer<'_> {
                     .declared
                     .get(&base)
                     .is_some_and(|members| members.fields.contains(field_name));
-                if is_field {
+                let jdk_base = self.jdk_view(&base);
+                let is_jdk_non_nested = names::jdk_type_has_field(&jdk_base, field_name)
+                    == Some(true)
+                    || (jdk::is_known(&jdk_base)
+                        && !jdk::is_known(&format!("{jdk_base}${field_name}")));
+                if is_field || is_jdk_non_nested {
                     return None;
                 }
                 let key = format!("{base}${field_name}");
@@ -642,7 +825,15 @@ impl Lowerer<'_> {
                 return Some(key);
             }
             let pkg = self.package_path(object)?;
-            let key = format!("{pkg}/{field_name}");
+            let key = if pkg == "java"
+                || pkg == "javax"
+                || pkg.starts_with("java/")
+                || pkg.starts_with("javax/")
+            {
+                format!("{pkg}#fqn/{field_name}")
+            } else {
+                format!("{pkg}/{field_name}")
+            };
             self.use_key(&key);
             Some(key)
         } else {
@@ -678,76 +869,170 @@ impl Lowerer<'_> {
     }
 
     /// Returns the receiver of an unqualified call `name(...)`.
-    ///
-    /// The innermost lexically enclosing class declaring `name` wins; otherwise a static
-    /// import; otherwise `this` (a method inherited from a supertype). A class that inherits
-    /// `name` from a supertype this file shows declaring it (or from `java.lang.Object`)
-    /// holds it as a member too, so a class enclosing it, or a static import, never does
-    /// (JLS 15.12.1).
     pub(crate) fn bare_qualifier(&mut self, name: &str) -> String {
+        self.bare_receiver(name).0
+    }
+
+    /// Returns the receiver of an unqualified call `name(...)` and, when it is left on `this`
+    /// for the core to decide, the types to search after `this`'s own hierarchy
+    /// ([`CallSite::outer_receivers`]), innermost first.
+    ///
+    /// JLS 15.12.1 searches the innermost class with all its supertypes, then each
+    /// enclosing class outward the same way, then a single static import, then the static
+    /// imports on demand. Where this file shows every supertype on the way, the receiver is
+    /// decided here; where a supertype declared elsewhere may hold the name, the call stays
+    /// on `this` and lists the enclosing classes and imports for the core, which sees every
+    /// workspace supertype.
+    pub(crate) fn bare_receiver(&mut self, name: &str) -> (String, Vec<String>) {
         let owner = self
             .frames
             .iter()
             .rev()
-            .enumerate()
-            .find(|(_depth, frame)| frame.members.methods.contains(name))
-            .map(|(depth, frame)| (depth, frame.key.clone()));
-        let inherited_within = |depth: usize| {
-            self.frames
-                .iter()
-                .rev()
-                .take(depth)
-                .any(|frame| self.inherits_method(&frame.key, name))
-        };
-        if let Some((depth, key)) = owner {
-            if depth == 0 || inherited_within(depth) {
-                return "this".to_owned();
+            .position(|frame| frame.members.methods.contains(name));
+        let searched = owner.unwrap_or(self.frames.len());
+        let mut unknown = false;
+        for frame in self.frames.iter().rev().take(searched) {
+            match self.member_inheritance(frame, name, false) {
+                Inherited::Yes => return ("this".to_owned(), Vec::new()),
+                Inherited::Unknown => unknown = true,
+                Inherited::No => {}
             }
-            return self.type_root(&key);
         }
-        if inherited_within(self.frames.len()) {
-            return "this".to_owned();
+        if let Some(depth) = owner {
+            if depth == 0 {
+                return ("this".to_owned(), Vec::new());
+            }
+            if !unknown {
+                let key = self
+                    .frames
+                    .iter()
+                    .rev()
+                    .nth(depth)
+                    .map_or_else(String::new, |frame| frame.key.clone());
+                return (self.type_root(&key), Vec::new());
+            }
+            let enclosing = self.enclosing_keys(depth);
+            return ("this".to_owned(), enclosing);
         }
-        if let Some(key) = self.static_members.get(name).cloned() {
-            return self.type_root(&key);
+        // A single static import shadows the imports on demand (JLS 6.4.1).
+        let imports = self
+            .static_members
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.static_globs.clone());
+        if !unknown && let [only] = imports.as_slice() {
+            let key = only.clone();
+            return (self.type_root(&key), Vec::new());
         }
-        if let Some(key) = self.static_globs.first().cloned()
-            && self.super_key() == names::OBJECT
-        {
-            return self.type_root(&key);
+        if imports.is_empty() {
+            return ("this".to_owned(), Vec::new());
         }
-        "this".to_owned()
+        let mut receivers = if unknown {
+            self.enclosing_keys(self.frames.len().saturating_sub(1))
+        } else {
+            Vec::new()
+        };
+        for key in &imports {
+            self.use_key(key);
+        }
+        receivers.extend(imports);
+        ("this".to_owned(), receivers)
     }
 
-    /// Whether class `key` inherits a method named `name`: from `java.lang.Object`, or from a
-    /// supertype declared in this file that declares or inherits it. A supertype declared in
-    /// another file is not looked into, so `false` does not rule the method out.
-    pub(crate) fn inherits_method(&self, key: &str, name: &str) -> bool {
-        if names::OBJECT_METHODS.contains(&name) {
-            return true;
+    /// The keys of the classes enclosing the innermost one, innermost first, up to `depth`
+    /// frames out.
+    fn enclosing_keys(&self, depth: usize) -> Vec<String> {
+        self.frames
+            .iter()
+            .rev()
+            .skip(1)
+            .take(depth)
+            .map(|frame| names::strip_generics(&frame.key))
+            .collect()
+    }
+
+    /// Whether `frame`'s class inherits a member named `name` (a method, or a field when
+    /// `field`): [`Inherited::Yes`] from `java.lang.Object` or a supertype whose declaration
+    /// this file holds, or a JDK supertype that has it ([`names::jdk_type_declares`]: the
+    /// JDK's API is fixed); [`Inherited::No`] when every supertype, transitively, is one of
+    /// those and none declares it; otherwise
+    /// [`Inherited::Unknown`]. A JDK supertype's fields are read from the same table
+    /// ([`names::jdk_type_has_field`]: `out` of a `FilterWriter`, `lock` of a `Reader`).
+    pub(crate) fn member_inheritance(&self, frame: &Frame, name: &str, field: bool) -> Inherited {
+        if !field && names::OBJECT_METHODS.contains(&name) {
+            return Inherited::Yes;
         }
-        let Some(initial_bases) = self.supers.get(key) else {
-            return false;
-        };
-        if initial_bases.is_empty() {
-            return false;
+        let mut pending: Vec<&str> = self
+            .supers
+            .get(&frame.key)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        if matches!(frame.super_key.as_str(), names::ENUM | names::RECORD) {
+            pending.push(frame.super_key.as_str());
         }
         let mut seen: FxHashSet<&str> = FxHashSet::default();
-        let mut pending: Vec<&str> = vec![key];
-        while let Some(current) = pending.pop() {
-            for base in self.supers.get(current).into_iter().flatten() {
-                if !seen.insert(base.as_str()) {
-                    continue;
+        let mut unknown = false;
+        while let Some(base) = pending.pop() {
+            if base == names::OBJECT || !seen.insert(base) {
+                continue;
+            }
+            if let Some(members) = self.declared.get(base) {
+                let declares = if field {
+                    members.fields.contains(name)
+                } else {
+                    members.methods.contains(name)
+                };
+                if declares {
+                    return Inherited::Yes;
                 }
-                if let Some(members) = self.declared.get(base) {
-                    if members.methods.contains(name) {
-                        return true;
-                    }
-                    pending.push(base);
+                match self.supers.get(base) {
+                    Some(next) => pending.extend(next.iter().map(String::as_str)),
+                    // Declared later in this file: its supertypes are not read yet.
+                    None => unknown = true,
                 }
+                continue;
+            }
+            let jdk = self.jdk_view(base);
+            let declares = if field {
+                names::jdk_type_has_field(&jdk, name)
+            } else {
+                names::jdk_type_declares(&jdk, name)
+            };
+            match declares {
+                Some(true) => return Inherited::Yes,
+                Some(false) => {}
+                None => unknown = true,
             }
         }
-        false
+        if unknown {
+            Inherited::Unknown
+        } else {
+            Inherited::No
+        }
+    }
+
+    /// The chain root of `X.super.m()` (JLS 15.12.1): with `X` an enclosing class, its
+    /// superclass, whose `m` runs; otherwise `X` names an interface, whose own `m` runs
+    /// (`X` is a type name, never a field of `this`).
+    fn qualified_super_root(&mut self, obj: AstNode<'_>) -> Option<String> {
+        let written = self.text(obj);
+        let enclosing_super = self
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| {
+                frame.key.rsplit(['/', '$']).next() == Some(written)
+                    && frame.super_key != names::OBJECT
+            })
+            .map(|frame| frame.super_key.clone());
+        let key = match enclosing_super {
+            Some(key) => key,
+            None if !written.contains('.') => self.resolve_simple(written),
+            None => return None,
+        };
+        Some(self.type_root(&key))
     }
 
     /// Emits a call site for `recv.name(...)` or `name(...)` and walks its receiver and arguments.
@@ -781,22 +1066,24 @@ impl Lowerer<'_> {
             return;
         }
         let name = self.text(name_node);
-        // `super.m()` and `Iface.super.m()` name the inherited method statically.
-        let non_virtual = object.is_some_and(|obj| {
-            let kind = obj.kind_id();
-            kind == ks.super_kw
-                || (kind == ks.field_access
-                    && obj
-                        .child_by_field_id(fs.field)
-                        .is_some_and(|field| field.kind_id() == ks.super_kw))
-        });
-        let qualifier = match object {
-            Some(obj) => self.lower_expr(obj).unwrap_or_else(|| self.raw(obj)),
-            None => self.bare_qualifier(name),
+        let (interface_super, non_virtual) = super_call_kind(node, object);
+        let (mut qualifier, mut outer) = match object {
+            Some(obj) => (
+                self.intersection_receiver_for(obj, name)
+                    .or_else(|| self.lower_expr(obj))
+                    .unwrap_or_else(|| self.raw(obj)),
+                Vec::new(),
+            ),
+            None => self.bare_receiver(name),
         };
+        if interface_super
+            && let Some(obj) = object
+            && let Some(root) = self.qualified_super_root(obj)
+        {
+            qualifier = root;
+        }
         // A bare call left on `this` may run a method an enclosing instance's class inherits.
-        let mut outer = Vec::new();
-        if object.is_none() && qualifier == "this" {
+        if object.is_none() && qualifier == "this" && outer.is_empty() {
             for pair in self.frames.windows(2).rev() {
                 if let [enclosing, nested] = pair
                     && nested.inner
@@ -805,6 +1092,27 @@ impl Lowerer<'_> {
                 } else {
                     break;
                 }
+            }
+        }
+        // A chain on a member of the implicit `this` (`repo.save()`, `getRepo().save()`) that
+        // `this`'s own hierarchy turns out not to have is an enclosing instance's, or (for a
+        // method) a statically imported one's: the same search as for a bare call.
+        if object.is_some()
+            && let Some(rest) = qualifier.strip_prefix("this.")
+        {
+            let root = rest.split(['.', '(', '<']).next().unwrap_or(rest);
+            let is_call = rest
+                .get(root.len()..)
+                .is_some_and(|after| after.starts_with(['(', '<']));
+            let receivers = if is_call {
+                let method = root.to_owned();
+                self.bare_receiver(&method).1
+            } else {
+                self.enclosing_keys(self.frames.len())
+            };
+            for key in receivers {
+                let typed = self.type_root(&key);
+                outer.push(typed);
             }
         }
         let span = node.span();
@@ -848,10 +1156,266 @@ impl Lowerer<'_> {
                 let _previous = self
                     .lambda_sites
                     .insert(arg.start_byte(), LambdaSite::Arg { call, arg_index });
+            } else if kind == ks.method_reference {
+                let result = self
+                    .unbound_ref_result(call, arg_index, arg)
+                    .or_else(|| self.method_ref_result(arg));
+                if let Some(source) = result {
+                    let name = lambda_result_binding(call, arg_index);
+                    self.bind_lambda_result(name, source, arg.span());
+                }
+            } else {
+                // Any other argument has a type of its own.
             }
             arg_index = arg_index.saturating_add(1);
         });
         has_lambda
+    }
+
+    /// What the method reference `node` (argument `arg_index` of the call at `call`) returns
+    /// when it names an instance method of a generic JDK type by the type alone
+    /// (`Map.Entry::getValue`, `List::stream`): the reference is `x -> x.getValue()` for the
+    /// value the functional interface it is passed for hands it (JLS 15.13.1), so the result
+    /// is that method's on a hidden parameter the core types like a lambda's
+    /// ([`UNBOUND_RECEIVER`]), type arguments included. `None` for any other reference.
+    fn unbound_ref_result(
+        &mut self,
+        call: Span,
+        arg_index: u32,
+        node: AstNode<'_>,
+    ) -> Option<BindingSource> {
+        let ks = kinds();
+        if node.named_child_count() != 2 {
+            return None;
+        }
+        let first = node.named_child(0)?;
+        let method = node.named_child(1)?;
+        if method.kind_id() != ks.identifier {
+            return None;
+        }
+        let first_kind = first.kind_id();
+        let key = if first_kind == ks.type_identifier || first_kind == ks.scoped_type_identifier {
+            self.type_str(first)
+        } else {
+            self.type_path(first)?
+        };
+        let name = self.text(method);
+        if !jdk::unbound_ref_reads_receiver(&self.jdk_view(&key), name) {
+            return None;
+        }
+        let idx = self.call.as_ref()?.idx;
+        let span = node.span();
+        self.hir.bindings.push(Binding::new(
+            UNBOUND_RECEIVER.to_owned(),
+            BindingSource::LambdaParam {
+                call: Some(call),
+                arg_index,
+                param_index: 0,
+                declared: None,
+            },
+            Some(idx),
+            span,
+            span,
+        ));
+        Some(BindingSource::FieldAccess {
+            expr: format!("{UNBOUND_RECEIVER}.{name}()"),
+        })
+    }
+
+    /// What invoking the method reference `node` returns, as a binding source: the type a
+    /// constructor reference creates (`Pet::new`, `Pet[]::new`), else the referenced method's
+    /// result as a chain the core types (`com/acme/Pet.getOwner()` for `Pet::getOwner`,
+    /// `this.convert()` for `this::convert`).
+    fn method_ref_result(&mut self, node: AstNode<'_>) -> Option<BindingSource> {
+        let ks = kinds();
+        let count = node.named_child_count();
+        let first = node.named_child(0)?;
+        let first_kind = first.kind_id();
+        let is_type = first_kind == ks.type_identifier
+            || first_kind == ks.scoped_type_identifier
+            || first_kind == ks.generic_type;
+        if count == 1 {
+            // `Type::new`: the grammar keeps only the type as a named child.
+            let type_name = if is_type || first_kind == ks.array_type {
+                self.type_str(first)
+            } else {
+                self.type_path(first)?
+            };
+            return Some(BindingSource::ExplicitType { type_name });
+        }
+        let method = node.named_child(count.saturating_sub(1))?;
+        if method.kind_id() != ks.identifier {
+            return None;
+        }
+        let qualifier = if is_type {
+            let key = self.type_str(first);
+            self.type_root(&key)
+        } else {
+            self.lower_expr(first)?
+        };
+        Some(BindingSource::FieldAccess {
+            expr: format!("{qualifier}.{}()", self.text(method)),
+        })
+    }
+
+    /// Binds what a lambda or method reference returns under `name`
+    /// ([`lambda_result_binding`]), typed where `span` is.
+    fn bind_lambda_result(&mut self, name: String, source: BindingSource, span: Span) {
+        if let Some(call) = self.call.as_ref() {
+            self.hir
+                .bindings
+                .push(Binding::new(name, source, Some(call.idx), span, span));
+        }
+    }
+
+    /// Binds the value of `expr`, which the lambda whose results are bound under `name`
+    /// returns: its type where the extractor knows it, else its chain for the core, else the
+    /// unknown type `?`. A `null` says nothing of the type.
+    fn bind_lambda_value(&mut self, name: &str, expr: AstNode<'_>) {
+        let source = match self.infer_arg_type(expr) {
+            Some(ty) if ty == "<null>" => return,
+            Some(ty) if !names::is_function_arg(&ty) => {
+                BindingSource::ExplicitType { type_name: ty }
+            }
+            Some(_) | None => self.lower_expr(expr).map_or_else(
+                || BindingSource::ExplicitType {
+                    type_name: "?".to_owned(),
+                },
+                |chain| BindingSource::FieldAccess { expr: chain },
+            ),
+        };
+        self.bind_lambda_result(name.to_owned(), source, expr.span());
+    }
+
+    /// Handles a `return` statement: binds the return value for an enclosing call-argument
+    /// lambda, or hints lambda parameter types from the enclosing method's return type when
+    /// returning a lambda directly (JAVA5-9).
+    fn lower_lambda_return(&mut self, node: AstNode<'_>) {
+        let Some((in_lambda, lambda_name, return_type)) = self.call.as_ref().map(|call| {
+            (
+                !call.lambda_results.is_empty(),
+                call.lambda_results.last().cloned().flatten(),
+                call.return_type.clone(),
+            )
+        }) else {
+            return;
+        };
+        let ks = kinds();
+        let mut value = None;
+        for_each_named_child(node, |child| {
+            if value.is_none() && !ks.is_comment(child.kind_id()) {
+                value = Some(child);
+            }
+        });
+        let Some(expr) = value else {
+            return;
+        };
+        if let Some(name) = lambda_name {
+            self.bind_lambda_value(&name, expr);
+        } else if !in_lambda && let Some(ret_ty) = return_type {
+            self.hint_lambda_target(&ret_ty, expr);
+        } else {
+            // Inside a non-argument lambda block, or a void/constructor return.
+        }
+    }
+
+    /// If `obj` is a local, parameter, or field whose declared type is an intersection-bounded
+    /// type parameter (`<M extends AccessibleObject & Member>`), returns the `type_root` of the
+    /// first bound declaring or inheriting `method` (falling back to the first bound).
+    fn intersection_receiver_for(&mut self, obj: AstNode<'_>, method: &str) -> Option<String> {
+        let tp = self.receiver_type_param(obj)?;
+        let bounds = self.intersection_bounds(&tp)?.to_vec();
+        let chosen = bounds
+            .iter()
+            .find(|bound| {
+                let bare = names::strip_generics_str(bound);
+                self.same_file_declares_method(bare, method)
+                    || names::jdk_type_declares(&self.jdk_view(bare), method) == Some(true)
+            })
+            .or_else(|| bounds.first())?;
+        Some(self.type_root(chosen))
+    }
+
+    /// Returns the declared type-parameter name of `obj` if `obj` is a local, parameter, or
+    /// field typed by an intersection-bounded type parameter.
+    fn receiver_type_param(&self, mut obj: AstNode<'_>) -> Option<String> {
+        let ks = kinds();
+        let fs = fields();
+        while obj.kind_id() == ks.parenthesized_expression {
+            obj = obj.named_child(0)?;
+        }
+        let kind = obj.kind_id();
+        if kind == ks.identifier {
+            let name = self.text(obj);
+            if let Some(call) = self.call.as_ref() {
+                for scope in call.scopes.iter().rev() {
+                    if let Some(tp) = scope.type_params.get(name) {
+                        return Some(tp.clone());
+                    }
+                    if scope.locals.contains_key(name) {
+                        return None;
+                    }
+                }
+            }
+            if let Some(innermost) = self.frames.last() {
+                if let Some(ty) = innermost.field_types.get(name) {
+                    return Some(ty.clone());
+                }
+                if innermost.members.fields.contains(name) || innermost.super_key != names::OBJECT {
+                    return None;
+                }
+            }
+            for frame in self.frames.iter().rev().skip(1) {
+                if let Some(ty) = frame.field_types.get(name) {
+                    return Some(ty.clone());
+                }
+                if frame.members.fields.contains(name) || frame.super_key != names::OBJECT {
+                    return None;
+                }
+            }
+        } else if kind == ks.field_access {
+            let (object_opt, field_opt) = two_fields(obj, fs.object, fs.field);
+            let recv = object_opt?;
+            let field_name = self.text(field_opt?);
+            if recv.kind_id() == ks.this_kw {
+                return self.frames.last()?.field_types.get(field_name).cloned();
+            }
+            if recv.kind_id() == ks.identifier {
+                let recv_name = self.text(recv);
+                return self
+                    .frames
+                    .iter()
+                    .rev()
+                    .find(|frame| simple_name(&frame.key) == recv_name)
+                    .and_then(|frame| frame.field_types.get(field_name))
+                    .cloned();
+            }
+        } else {
+            // Other expressions do not denote a declared variable or field.
+        }
+        None
+    }
+
+    /// Returns `true` if `key` or any supertype declared in this file declares `method`.
+    fn same_file_declares_method(&self, key: &str, method: &str) -> bool {
+        let mut pending = vec![key];
+        let mut seen = FxHashSet::default();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if let Some(members) = self.declared.get(current)
+                && members.methods.contains(method)
+            {
+                return true;
+            }
+            if let Some(bases) = self.supers.get(current) {
+                for base in bases {
+                    pending.push(names::strip_generics_str(base));
+                }
+            }
+        }
+        false
     }
 
     /// Records the parameter types of a lambda initializing (or assigned to) a value of a
@@ -1047,10 +1611,7 @@ impl Lowerer<'_> {
                 && self.declared_name_type_ref(name).is_none()
                 && !self.is_local(name)
                 && self.imports.get(name).map_or_else(
-                    || {
-                        self.jdk_glob_package(name)
-                            .is_some_and(|pkg| names::fqn_to_key(&format!("{pkg}.{name}")) == key)
-                    },
+                    || self.jdk_glob_key(name).is_some_and(|found| found == key),
                     |import| import == key,
                 )
         } else if kind == ks.field_access || kind == ks.scoped_identifier {
@@ -1141,7 +1702,8 @@ impl Lowerer<'_> {
             return None;
         }
         let ty = self.declared_type_of(object)?;
-        let head = names::strip_generics_str(&ty);
+        let head_norm = names::strip_fqn_marker(names::strip_generics_str(&ty));
+        let head = head_norm.as_ref();
         let elem = match (
             cursor_types(&ty).or_else(|| element_types(&ty))?,
             name,
@@ -1186,8 +1748,17 @@ impl Lowerer<'_> {
         };
         let bound = elem.strip_prefix("? extends ").unwrap_or(elem);
         let bare = names::strip_generics_str(bound);
-        (!bound.starts_with('?') && !self.is_type_param(bare) && !bare.ends_with("[]"))
-            .then(|| bound.to_owned())
+        if bound.starts_with('?') || bare.ends_with("[]") {
+            return None;
+        }
+        if self.is_type_param(bare) {
+            // An element of a bounded type parameter `T extends Shape` is a `Shape`.
+            return (bare == bound)
+                .then(|| self.erase_type_param_ref(bare))
+                .flatten()
+                .map(str::to_owned);
+        }
+        Some(bound.to_owned())
     }
 
     /// Borrowed version of [`Self::declared_name_type`].
@@ -1421,7 +1992,7 @@ impl Lowerer<'_> {
     /// their constructors are external and the call says nothing about the repository.
     pub(crate) fn emit_implicit_super(&mut self, span: Span) {
         let key = self.super_key();
-        if !names::is_jdk(&key) {
+        if !self.is_jdk_key(&key) {
             self.emit_ctor_call(&key, span, 0);
         }
     }
@@ -1462,7 +2033,9 @@ impl Lowerer<'_> {
             };
             let root = self.type_root(&key);
             let callee = simple_name(&root).to_owned();
+            let first_site = self.hir.calls.len();
             self.emit_call(&callee, root, node.span(), None);
+            self.mark_function_references(first_site);
             return;
         }
         let Some(method) = node.named_child(count.saturating_sub(1)) else {
@@ -1478,7 +2051,18 @@ impl Lowerer<'_> {
             self.lower_expr(first).unwrap_or_else(|| self.raw(first))
         };
         let name = self.text(method);
+        let first_site = self.hir.calls.len();
         self.emit_call(name, qualifier, node.span(), None);
+        self.mark_function_references(first_site);
+    }
+
+    /// Marks the call sites emitted from `first` on as function references: a method
+    /// reference (`this::work`, `Foo::new`) names the method as a value at its line and does
+    /// not call it there (a `function_ref` edge).
+    fn mark_function_references(&mut self, first: usize) {
+        for site in self.hir.calls.get_mut(first..).into_iter().flatten() {
+            site.function_reference = true;
+        }
     }
 
     /// Declares the variables of a `local_variable_declaration`.
@@ -1545,8 +2129,51 @@ impl Lowerer<'_> {
         if kind == ks.lambda_expression || kind == ks.method_reference {
             return None;
         }
+        // `var list = new ArrayList<Handler>()` holds an `ArrayList<Handler>`: keep the
+        // written type arguments, which give `list.get(0)` and `for (var h : list)` their
+        // element type (an anonymous class body or a diamond `<>` has none to keep).
+        if kind == ks.object_creation_expression
+            && value.child_by_field_id(fields().body).is_none()
+            && let Some(ty) = value.child_by_field_id(fields().type_)
+            && ty.kind_id() == ks.generic_type
+        {
+            let type_name = self.type_str(ty);
+            if type_name.contains('<') {
+                return Some(BindingSource::ExplicitType { type_name });
+            }
+        }
+        // `var o = Optional.of(new Handler())`, `var l = List.of(h1, h2)`: a JDK factory
+        // whose element type is its first argument's.
+        if kind == ks.method_invocation
+            && let Some(type_name) = self.factory_value_type(value)
+        {
+            return Some(BindingSource::ExplicitType { type_name });
+        }
         self.lower_expr(value)
             .map(|expr| BindingSource::FieldAccess { expr })
+    }
+
+    /// The type `Optional<T>` / `List<T>` / `Set<T>` of a JDK factory call
+    /// (`Optional.of(x)`, `Optional.ofNullable(x)`, `List.of(x, ..)`, `Set.of(x, ..)`,
+    /// `Arrays.asList(x, ..)`) whose first argument the extractor types as a class.
+    fn factory_value_type(&mut self, call: AstNode<'_>) -> Option<String> {
+        let fs = fields();
+        let (object, name, args) = three_fields(call, fs.object, fs.name, fs.arguments);
+        let written = self.type_path(object?)?;
+        let owner = self.jdk_view(&written);
+        let container = match (owner.as_str(), self.text(name?)) {
+            ("java/util/Optional", "of" | "ofNullable") => "java/util/Optional",
+            ("java/util/List", "of") | ("java/util/Arrays", "asList") => "java/util/List",
+            ("java/util/Set", "of") => "java/util/Set",
+            _ => return None,
+        };
+        let first = args?.named_child(0)?;
+        let elem = self.infer_arg_type(first)?;
+        let simple = elem.rsplit('/').next().unwrap_or(&elem);
+        let is_class = elem.contains('/')
+            && simple.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && !elem.ends_with("[]");
+        is_class.then(|| format!("{container}<{elem}>"))
     }
 
     /// Declares the loop variable of an enhanced `for` and walks the loop.
@@ -1601,7 +2228,7 @@ impl Lowerer<'_> {
                 // them are JDK types, the first one resolves shared `Throwable` members to
                 // the same external declaration; otherwise emit a union (`A | B`) so every
                 // workspace alternative participates.
-                let all_jdk = alternatives.iter().all(|ty| names::is_jdk(ty));
+                let all_jdk = alternatives.iter().all(|ty| self.is_jdk_key(ty));
                 let ty = if alternatives.is_empty() {
                     None
                 } else if alternatives.len() == 1 || all_jdk {
@@ -1630,6 +2257,12 @@ impl Lowerer<'_> {
         let Some(name_node) = name_opt else {
             if value.is_none() {
                 self.walk_children(node);
+                // `try (existing)`: an effectively final variable or field as the resource.
+                if let Some(resource) = node.named_child(0)
+                    && let Some(qualifier) = self.lower_expr(resource)
+                {
+                    self.emit_implicit_close(qualifier, node.span());
+                }
             }
             return;
         };
@@ -1638,10 +2271,28 @@ impl Lowerer<'_> {
             .filter(|ty| self.text(*ty) != "var")
             .map(|ty| self.type_str(ty));
         if let Some(ty) = declared {
-            self.declare_local(name, Some(ty), node.span());
+            self.declare_local(name.clone(), Some(ty), node.span());
         } else {
             let source = value.and_then(|val| self.value_source(val));
-            self.declare_local_source(name, source, node.span());
+            self.declare_local_source(name.clone(), source, node.span());
+        }
+        self.emit_implicit_close(name, node.span());
+    }
+
+    /// Emits the `close()` call a `try`-with-resources statement makes on each resource when
+    /// it ends (JLS 14.20.3), attributed to the resource's declaration.
+    fn emit_implicit_close(&mut self, qualifier: String, span: Span) {
+        if let Some(call) = self.call.as_ref() {
+            self.hir.calls.push(
+                CallSite::new(
+                    "close".to_owned(),
+                    Some(qualifier),
+                    Vec::new(),
+                    Some(call.idx),
+                    span,
+                )
+                .with_arg_count(0),
+            );
         }
     }
 
@@ -1795,8 +2446,28 @@ impl Lowerer<'_> {
                 }
             }
         }
+        // What the lambda returns types the method type parameters of the call it goes to.
+        let result_name = match site.as_ref() {
+            Some(LambdaSite::Arg { call, arg_index }) => {
+                Some(lambda_result_binding(*call, *arg_index))
+            }
+            Some(LambdaSite::Declared(_) | LambdaSite::InferredElement(_)) | None => None,
+        };
         if let Some(body) = body_opt {
-            self.walk(body);
+            if body.kind_id() == ks.block {
+                if let Some(call) = self.call.as_mut() {
+                    call.lambda_results.push(result_name);
+                }
+                self.walk(body);
+                if let Some(call) = self.call.as_mut() {
+                    let _popped = call.lambda_results.pop();
+                }
+            } else {
+                if let Some(name) = result_name {
+                    self.bind_lambda_value(&name, body);
+                }
+                self.walk(body);
+            }
         }
         self.pop_scope();
     }
@@ -1841,14 +2512,11 @@ impl Lowerer<'_> {
         self.declare_local_source(name, Some(source), span);
     }
 
-    /// Returns explicit type arguments on a `method_invocation` (`obj.<Foo>get(x)`), or the
-    /// type of a unique reference class-literal argument (`get(id, Foo.class)`), so generic
-    /// return types (`<T> T get(int, Class<T>)`) can be specialized at the call site.
-    fn method_call_type_args(
-        &mut self,
-        node: AstNode<'_>,
-        args: Option<AstNode<'_>>,
-    ) -> Vec<String> {
+    /// Returns the explicit type arguments on a `method_invocation` (`obj.<Foo>get(x)`).
+    /// A class-literal argument (`get(id, Foo.class)`) implies none here: it binds a type
+    /// parameter only where the method's parameter is a `Class<T>`, which the resolver
+    /// infers from the argument's type (`java/lang/Class<Foo>`) and the declared signature.
+    fn method_call_type_args(&mut self, node: AstNode<'_>) -> Vec<String> {
         let ks = kinds();
         let mut out = Vec::new();
         for_each_named_child(node, |child| {
@@ -1861,39 +2529,6 @@ impl Lowerer<'_> {
                 });
             }
         });
-        if !out.is_empty() {
-            return out;
-        }
-        let Some(arg_list) = args else {
-            return out;
-        };
-        let mut class_lit_type: Option<String> = None;
-        let mut class_lit_count = 0_u32;
-        for_each_named_child(arg_list, |arg| {
-            if arg.kind_id() == ks.class_literal {
-                class_lit_count = class_lit_count.saturating_add(1);
-                if class_lit_count == 1
-                    && let Some(ty_node) = arg.named_child(0)
-                {
-                    let tk = ty_node.kind_id();
-                    if tk == ks.type_identifier
-                        || tk == ks.scoped_type_identifier
-                        || tk == ks.generic_type
-                    {
-                        let ty = self.type_str(ty_node);
-                        let bare = names::strip_generics_str(&ty);
-                        if bare.contains('/') && !self.is_type_param(bare) {
-                            class_lit_type = Some(ty);
-                        }
-                    }
-                }
-            }
-        });
-        if class_lit_count == 1
-            && let Some(ty) = class_lit_type
-        {
-            out.push(ty);
-        }
         out
     }
 }
@@ -1925,6 +2560,11 @@ fn dotted_segments<'src>(source: &'src str, node: AstNode<'_>, out: &mut Vec<&'s
         false
     }
 }
+
+/// The name of the hidden parameter an unbound receiver method reference stands for
+/// (`Map.Entry::getValue` is `x -> x.getValue()`), bound only within the reference: no source
+/// identifier can spell it.
+const UNBOUND_RECEIVER: &str = "#receiver";
 
 /// The JDK stream type, whose `of(array)` streams the array's elements.
 const STREAM: &str = "java/util/stream/Stream";
@@ -2051,6 +2691,29 @@ const MAPS: &[&str] = &[
     "com/google/common/collect/ImmutableSortedMap",
 ];
 
+/// Whether the extractor's own typing reads the JDK type `key` (its element, entry, holder,
+/// stream and functional-interface tables), so a simple name resolving to it keeps the JDK
+/// key instead of deferring to a same-package type of that name.
+pub(crate) fn is_tabled_jdk_type(key: &str) -> bool {
+    [
+        ITERABLES,
+        MAPS,
+        ITERATORS,
+        ENTRIES,
+        VALUE_HOLDERS,
+        FUTURES,
+        LISTS,
+    ]
+    .iter()
+    .any(|table| table.contains(&key))
+        || matches!(
+            key,
+            "java/util/Optional" | "java/util/Arrays" | "java/util/Comparator"
+        )
+        || key.starts_with("java/util/function/")
+        || key.starts_with("java/util/stream/")
+}
+
 /// Returns `true` if `name` is one of the library container accessor methods handled by
 /// [`Lowerer::accessed_element_with`].
 fn is_accessor_method(name: &str) -> bool {
@@ -2143,7 +2806,8 @@ enum Elements<'ty> {
 /// Returns the element types of a declared container type such as
 /// `java/util/List<a/B>`; wildcards without a bound and raw types yield nothing.
 fn element_types(ty: &str) -> Option<Elements<'_>> {
-    let (head, args) = type_args(ty)?;
+    let (head_cow, args) = type_args(ty)?;
+    let head = head_cow.as_ref();
     match args.as_slice() {
         [elem] if head == "java/util/Optional" => Some(Elements::Optional(elem)),
         [elem] if ITERABLES.contains(&head) => Some(Elements::Single(elem)),
@@ -2154,7 +2818,8 @@ fn element_types(ty: &str) -> Option<Elements<'_>> {
 
 /// Returns the element types of a declared iterator, entry, or single-value holder type.
 fn cursor_types(ty: &str) -> Option<Elements<'_>> {
-    let (head, args) = type_args(ty)?;
+    let (head_cow, args) = type_args(ty)?;
+    let head = head_cow.as_ref();
     match args.as_slice() {
         [elem] if ITERATORS.contains(&head) => Some(Elements::Single(elem)),
         [elem] if VALUE_HOLDERS.contains(&head) => Some(Elements::Holder(elem)),
@@ -2166,7 +2831,8 @@ fn cursor_types(ty: &str) -> Option<Elements<'_>> {
 /// Returns the lambda parameter types of a declared JDK functional interface type such
 /// as `java/util/function/Function<a/B, a/C>` (`[a/B]`).
 fn functional_params(ty: &str) -> Option<Vec<String>> {
-    let (head, args) = type_args(ty)?;
+    let (head_cow, args) = type_args(ty)?;
+    let head = head_cow.as_ref();
     let iface = head
         .strip_prefix("java/util/function/")
         .or_else(|| (head == "java/util/Comparator").then_some("Comparator"))?;
@@ -2191,7 +2857,11 @@ pub(crate) fn library_lambda_param(target: LambdaTarget<'_>, param_index: u32) -
     let index = usize::try_from(param_index).ok()?;
     let found = match target {
         LambdaTarget::Functional { type_text } => {
-            // The function type of `Consumer<? super X>` takes an `X` (JLS 9.9).
+            // The function type of `Consumer<? super X>` takes an `X` (JLS 9.9): read from
+            // the JDK's API table, which has every JDK functional interface.
+            if let Some(param) = jdk::function_param(type_text, index) {
+                return Some(param);
+            }
             let param = functional_params(type_text)?.into_iter().nth(index)?;
             strip_wildcard(&param)?.to_owned()
         }
@@ -2256,9 +2926,9 @@ fn library_call_params(
     arg_count: u32,
     arg_index: u32,
 ) -> Option<Vec<String>> {
-    if let Some((STREAM, [elem])) = type_args(receiver_type)
-        .as_ref()
-        .map(|(head, args)| (*head, args.as_slice()))
+    if let Some((head, args)) = type_args(receiver_type)
+        && head.as_ref() == STREAM
+        && let [elem] = args.as_slice()
     {
         // A declared `Stream<X>`, then element-preserving stages.
         for step in steps {
@@ -2312,10 +2982,10 @@ fn library_call_params(
 
 /// Splits a generic type string into its head and top-level type arguments; raw types and
 /// unbounded wildcards yield nothing.
-fn type_args(ty: &str) -> Option<(&str, Vec<&str>)> {
+fn type_args(ty: &str) -> Option<(Cow<'_, str>, Vec<&str>)> {
     let open = ty.find('<')?;
     let inner = ty.get(open.saturating_add(1)..)?.strip_suffix('>')?;
-    let head = ty.get(..open)?;
+    let head = names::strip_fqn_marker(ty.get(..open)?);
     let mut args = Vec::new();
     let mut depth = 0_i32;
     let mut start = 0_usize;
@@ -2380,4 +3050,77 @@ fn binary_numeric_promote(lhs: &str, rhs: &str) -> Option<&'static str> {
     } else {
         Some("int")
     }
+}
+
+/// Whether a class inherits a member of some name ([`Lowerer::member_inheritance`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Inherited {
+    /// A supertype this file shows declares it.
+    Yes,
+    /// No supertype declares it: each one, transitively, is shown here and lacks it.
+    No,
+    /// A supertype declared elsewhere may declare it.
+    Unknown,
+}
+
+/// Whether the invocation `node` on `object` is `X.super.m()` (`super` beside the `X`
+/// object, as the grammar puts it), and whether it names the inherited method statically
+/// (JLS 15.12.4.4): `super.m()`, `X.super.m()`, or a `super` field access.
+fn super_call_kind(node: AstNode<'_>, object: Option<AstNode<'_>>) -> (bool, bool) {
+    let ks = kinds();
+    let fs = fields();
+    let mut qualified_super = false;
+    if object.is_some_and(|obj| obj.kind_id() != ks.super_kw) {
+        for_each_named_child(node, |child| {
+            qualified_super |= child.kind_id() == ks.super_kw;
+        });
+    }
+    let non_virtual = qualified_super
+        || object.is_some_and(|obj| {
+            let kind = obj.kind_id();
+            kind == ks.super_kw
+                || (kind == ks.field_access
+                    && obj
+                        .child_by_field_id(fs.field)
+                        .is_some_and(|field| field.kind_id() == ks.super_kw))
+        });
+    (qualified_super, non_virtual)
+}
+
+/// Parameter count of a lambda expression (`() -> {}` -> `Some(0)`, `x -> x` -> `Some(1)`,
+/// `(a, b) -> a` -> `Some(2)`, `(int a, String... b) -> a` -> `Some(2)`).
+fn lambda_arity(node: AstNode<'_>) -> Option<usize> {
+    let ks = kinds();
+    let params = node.child_by_field_id(fields().parameters)?;
+    let params_kind = params.kind_id();
+    if params_kind == ks.identifier {
+        return Some(1);
+    }
+    let mut count = 0_usize;
+    if params_kind == ks.formal_parameters {
+        for_each_named_child(params, |child| {
+            let kind = child.kind_id();
+            if kind == ks.formal_parameter || kind == ks.spread_parameter || child.is_error() {
+                count = count.saturating_add(1);
+            }
+        });
+    } else {
+        for_each_named_child(params, |child| {
+            if child.kind_id() == ks.identifier {
+                count = count.saturating_add(1);
+            }
+        });
+    }
+    Some(count)
+}
+
+/// Arity of a method reference when syntactically fixed (`Type[]::new` always takes 1 `int`
+/// size parameter); `None` when overload or bound-vs-unbound disambiguation is deferred.
+fn method_ref_arity(node: AstNode<'_>) -> Option<usize> {
+    let ks = kinds();
+    (node.named_child_count() == 1
+        && node
+            .named_child(0)
+            .is_some_and(|first| first.kind_id() == ks.array_type))
+    .then_some(1)
 }

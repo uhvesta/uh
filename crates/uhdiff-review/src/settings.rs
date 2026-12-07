@@ -36,6 +36,9 @@ pub(crate) struct UiSettings {
     /// Whether opt-in inline LSP-style type/call diff inlays are enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inlay_diffs: Option<bool>,
+    /// Screen a review opens on: `"advanced"` or `"classic"` (unset opens the simple screen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_view: Option<String>,
 }
 
 impl UiSettings {
@@ -49,6 +52,7 @@ impl UiSettings {
             && self.ast_diff.is_none()
             && self.classic.is_none()
             && self.inlay_diffs.is_none()
+            && self.default_view.is_none()
     }
 
     /// Merges any `Some(...)` fields from `update` into `self`, normalizing untouched defaults
@@ -81,6 +85,10 @@ impl UiSettings {
         }
         if let Some(val) = update.inlay_diffs {
             self.inlay_diffs = (!val).then_some(false);
+        }
+        if let Some(val) = update.default_view {
+            self.default_view = matches!(val.as_str(), "advanced" | "classic").then_some(val);
+            self.classic = None;
         }
     }
 }
@@ -178,12 +186,35 @@ mod tests {
                 ast_diff: Some(true),
                 classic: None,
                 inlay_diffs: None,
+                default_view: Some("advanced".to_owned()),
             },
         };
         save_settings(&path, &updated).expect("save settings");
 
         let reloaded = load_settings(&path).expect("reload settings");
         assert_eq!(reloaded, updated);
+
+        let mut merged = super::UiSettings {
+            classic: Some(true),
+            ..super::UiSettings::default()
+        };
+        merged.merge_from(super::UiSettings {
+            default_view: Some("advanced".to_owned()),
+            ..super::UiSettings::default()
+        });
+        assert_eq!(merged.default_view.as_deref(), Some("advanced"));
+        assert_eq!(
+            merged.classic, None,
+            "default_view replaces the legacy flag"
+        );
+        merged.merge_from(super::UiSettings {
+            default_view: Some("simple".to_owned()),
+            ..super::UiSettings::default()
+        });
+        assert!(
+            merged.is_empty(),
+            "the default simple screen is stored as nothing"
+        );
 
         let resolved = resolve_settings_path(Some(&path)).expect("override resolves");
         assert_eq!(resolved, path);

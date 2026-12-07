@@ -113,10 +113,12 @@ pub(crate) struct Frame {
     /// The body class of each enum constant declared with a body (`A { .. }` maps `A` to
     /// `E$A`): the constant is that class's only instance.
     pub constant_bodies: FxHashMap<String, String>,
-    /// Upper bound of each bounded class type parameter (`T extends Node` maps `T` to `Node`).
-    pub type_bounds: FxHashMap<String, String>,
-    /// The `static_init` context running static field initializers and creating enum
-    /// constants, while lowering them (`None` when none of them calls anything).
+    /// Upper bound of each bounded class type parameter (`T extends Node` maps `T` to
+    /// `[Node]`; `M extends A & B` maps `M` to `[A, B]`).
+    pub type_bounds: FxHashMap<String, Vec<String>>,
+    /// The `static_init` context running static field initializers and `static { }` blocks
+    /// and creating enum constants, while lowering them (`None` when none of them calls
+    /// anything).
     pub static_init: Option<CallCtx>,
     /// The `instance_init` context running instance field initializers and `{ }` blocks,
     /// which every constructor not delegating to `this(...)` calls.
@@ -126,6 +128,20 @@ pub(crate) struct Frame {
     pub inner: bool,
 }
 
+/// A local class declared in a callable body, visible by its simple name to the end of the
+/// block declaring it (JLS 6.3), its own body included.
+#[derive(Debug)]
+pub(crate) struct LocalType {
+    /// The simple name the source uses.
+    pub name: String,
+    /// Its key, in javac's binary-name form (`a/b/Outer$1Local`).
+    pub key: String,
+    /// The callable declaring it, as an index into [`hir::File::callables`].
+    pub call: usize,
+    /// The span of the scope declaring it.
+    pub scope: Span,
+}
+
 /// One local scope (block, lambda, loop, catch, ...) inside a callable body.
 #[derive(Debug)]
 pub(crate) struct Scope {
@@ -133,6 +149,8 @@ pub(crate) struct Scope {
     pub span: Span,
     /// Locals declared in this scope, with their explicit type when known.
     pub locals: FxHashMap<String, Option<String>>,
+    /// Raw intersection-bounded type parameter names for locals in this scope.
+    pub type_params: FxHashMap<String, String>,
 }
 
 /// The callable whose body is currently being lowered.
@@ -142,14 +160,20 @@ pub(crate) struct CallCtx {
     pub idx: usize,
     /// Span of the whole callable declaration.
     pub span: Span,
+    /// Declared return type of this callable, when non-`void`.
+    pub return_type: Option<String>,
     /// Generic type parameters declared on the callable.
     pub type_params: Vec<String>,
-    /// Upper bound of each bounded callable type parameter.
-    pub type_bounds: FxHashMap<String, String>,
+    /// Upper bounds of each bounded callable type parameter (`M extends A & B` -> `[A, B]`).
+    pub type_bounds: FxHashMap<String, Vec<String>>,
     /// Stack of local scopes, innermost last.
     pub scopes: Vec<Scope>,
     /// Type keys for which a self-typed shadow binding was already emitted.
     pub shadowed: FxHashSet<String>,
+    /// The lambdas whose block bodies enclose the code being lowered, innermost last: the
+    /// name its returned values are bound under ([`hir::lambda_result_binding`]), or `None`
+    /// for a lambda that is no call argument.
+    pub lambda_results: Vec<Option<String>>,
 }
 
 /// Per-file lowering state.
@@ -161,12 +185,13 @@ pub(crate) struct Lowerer<'src> {
     pub package: String,
     /// Simple name to type key, from single-type imports.
     pub imports: FxHashMap<String, String>,
-    /// Statically imported member name to the key of its declaring class.
-    pub static_members: FxHashMap<String, String>,
+    /// Statically imported member name to the keys of its declaring classes (in import order).
+    pub static_members: FxHashMap<String, Vec<String>>,
     /// Keys of classes whose static members are imported on demand.
     pub static_globs: Vec<String>,
-    /// Indices into [`names::JDK_GLOB_PACKAGES`] imported on demand in this file.
-    pub jdk_glob_imports: Vec<usize>,
+    /// The packages (or classes, for their member types) this file imports on demand, as
+    /// written (`java.util`), in order.
+    pub glob_imports: Vec<String>,
     /// Every named type declared in this file, by key.
     pub declared: FxHashMap<String, Members>,
     /// Simple names of all non-constant-body types declared in this file (fast-reject for `declared_key`).
@@ -175,19 +200,34 @@ pub(crate) struct Lowerer<'src> {
     pub supers: FxHashMap<String, Vec<String>>,
     /// Every external-candidate type key referenced.
     pub used: FxHashSet<String>,
-    /// Package-qualified keys for implicitly imported `java.lang` names that may be shadowed
-    /// by a same-package declaration, mapped to their simple `java.lang` name.
-    pub java_lang_fallbacks: FxHashMap<String, String>,
+    /// Package-qualified keys for JDK type names a same-package declaration may shadow
+    /// (implicitly imported `java.lang` names and names from on-demand JDK imports), mapped
+    /// to the dotted JDK name they denote when the package declares no such type.
+    pub jdk_fallbacks: FxHashMap<String, String>,
+    /// The dotted name each package-keyed type denotes through the file's one on-demand
+    /// import of an unlisted package, when the package declares no type of its name.
+    pub import_fallbacks: FxHashMap<String, String>,
+    /// JDK keys the file reaches by simple name through `java.lang.*` or an on-demand
+    /// import: a type of the file's package with that name shadows them (JLS 6.4.1), which
+    /// only the core can tell ([`Import::yields_to_package`]).
+    pub yielding: FxHashSet<String>,
     /// Lexically enclosing classes, innermost last.
     pub frames: Vec<Frame>,
     /// Callable currently being lowered, if any.
     pub call: Option<CallCtx>,
     /// Locals of enclosing callables visible from anonymous and local class bodies.
     pub captured: Vec<FxHashMap<String, Option<String>>>,
+    /// Intersection-bounded type parameters of captured locals from enclosing callables.
+    pub captured_type_params: Vec<FxHashMap<String, String>>,
     /// Reusable pool of cleared local-scope maps.
     pub scope_pool: Vec<FxHashMap<String, Option<String>>>,
     /// Next anonymous-class number per enclosing class key.
     pub anon_counters: FxHashMap<String, u32>,
+    /// Last number given to a local class, by `Outer$Name` (javac's `Outer$1Name`,
+    /// `Outer$2Name`, ...).
+    pub local_counters: FxHashMap<String, u32>,
+    /// Local classes in scope, innermost last: a simple name means the latest of them.
+    pub local_types: Vec<LocalType>,
     /// Parameter types inferred for lambda arguments, by the lambda's start byte.
     pub lambda_hints: FxHashMap<u32, Vec<String>>,
     /// Where each lambda goes (a call argument or a declared functional type), by the
@@ -407,9 +447,12 @@ fn body_members(body: AstNode<'_>) -> Vec<AstNode<'_>> {
     out
 }
 
-/// Returns the simple name of a class key (`a/b/Outer$Inner` to `Inner`).
+/// Returns the simple name of a class key (`a/b/Outer$Inner` to `Inner`, a local class's
+/// `a/b/Outer$1Local` to `Local`; an anonymous class's `a/b/Outer$1` stays `1`).
 pub(crate) fn simple_name(key: &str) -> &str {
-    key.rsplit(['/', '$']).next().unwrap_or(key)
+    let last = key.rsplit(['/', '$']).next().unwrap_or(key);
+    let named = last.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if named.is_empty() { last } else { named }
 }
 
 impl<'src> Lowerer<'src> {
@@ -421,17 +464,22 @@ impl<'src> Lowerer<'src> {
             imports: FxHashMap::default(),
             static_members: FxHashMap::default(),
             static_globs: Vec::new(),
-            jdk_glob_imports: Vec::new(),
+            glob_imports: Vec::new(),
             declared: FxHashMap::default(),
             declared_simple_names: FxHashSet::default(),
             supers: FxHashMap::default(),
             used: FxHashSet::default(),
-            java_lang_fallbacks: FxHashMap::default(),
+            jdk_fallbacks: FxHashMap::default(),
+            import_fallbacks: FxHashMap::default(),
+            yielding: FxHashSet::default(),
             frames: Vec::new(),
             call: None,
             captured: Vec::new(),
+            captured_type_params: Vec::new(),
             scope_pool: Vec::new(),
             anon_counters: FxHashMap::default(),
+            local_counters: FxHashMap::default(),
+            local_types: Vec::new(),
             lambda_hints: FxHashMap::default(),
             lambda_sites: FxHashMap::default(),
             hir: hir::File::default(),
@@ -502,10 +550,8 @@ impl<'src> Lowerer<'src> {
                 let _previous = self.imports.insert(simple_name(&key).to_owned(), key);
             }
             (false, true) => {
-                if let Some(pkg_idx) = names::jdk_glob_package_index(dotted)
-                    && !self.jdk_glob_imports.contains(&pkg_idx)
-                {
-                    self.jdk_glob_imports.push(pkg_idx);
+                if !self.glob_imports.iter().any(|known| known == dotted) {
+                    self.glob_imports.push(dotted.to_owned());
                 }
                 self.hir.imports.push(Import::new(
                     dotted.to_owned(),
@@ -517,9 +563,11 @@ impl<'src> Lowerer<'src> {
             }
             (true, false) => {
                 if let Some((class, member)) = dotted.rsplit_once('.') {
-                    let _previous = self
-                        .static_members
-                        .insert(member.to_owned(), names::fqn_to_key(class));
+                    let key = names::fqn_to_key(class);
+                    let owners = self.static_members.entry(member.to_owned()).or_default();
+                    if !owners.contains(&key) {
+                        owners.push(key);
+                    }
                 }
             }
             (true, true) => self.static_globs.push(names::fqn_to_key(dotted)),
@@ -840,7 +888,24 @@ impl<'src> Lowerer<'src> {
             .frames
             .last()
             .map_or_else(|| self.package.clone(), |frame| frame.key.clone());
-        let key = format!("{outer}${}", self.text(name));
+        // javac's binary name: two local classes of one name in one class (in different
+        // methods or blocks) are `Outer$1Local` and `Outer$2Local`.
+        let simple = self.text(name);
+        let counter = self
+            .local_counters
+            .entry(format!("{outer}${simple}"))
+            .or_insert(0);
+        *counter = counter.saturating_add(1);
+        let key = format!("{outer}${counter}{simple}");
+        if let Some(call) = self.call.as_ref() {
+            let scope = call.scopes.last().map_or(call.span, |scope| scope.span);
+            self.local_types.push(LocalType {
+                name: simple.to_owned(),
+                key: key.clone(),
+                call: call.idx,
+                scope,
+            });
+        }
         self.collect_type(node, key.clone());
         // A local class is inner unless declared in a static context; local records, enums
         // and interfaces are implicitly static.
@@ -921,7 +986,7 @@ impl<'src> Lowerer<'src> {
     /// as an on-demand import of `key`'s members (`new View()` in `class Impl implements Base`
     /// names `Base.View`). The import only fills names that no file declares in this package.
     fn import_inherited_members(&mut self, key: &str, span: Span) {
-        if names::is_jdk(key) || !key.contains('/') {
+        if self.is_jdk_key(key) || !key.contains('/') {
             return;
         }
         let dotted = names::key_to_dotted(key);
@@ -997,7 +1062,7 @@ impl<'src> Lowerer<'src> {
                     mods,
                 );
             } else if kind == ks.static_initializer {
-                self.lower_static_init(member, key);
+                self.lower_static_init(member);
             } else if kind == ks.enum_constant {
                 self.lower_enum_constant(member, key, fields_out);
             } else if kind == ks.enum_body_declarations {
@@ -1067,7 +1132,7 @@ impl<'src> Lowerer<'src> {
             Some(elem) if !elem.ends_with("[]") => {
                 format!("{}[]", self.erase_type_param(elem.to_owned()))
             }
-            _ => self.erase_type_param(declared),
+            _ => self.erase_type_param(declared.clone()),
         };
         let mut components = Vec::new();
         self.type_arg_components(ty, &mut components);
@@ -1091,6 +1156,16 @@ impl<'src> Lowerer<'src> {
                     fields_out.push(Field::new(
                         Some(format!("{field_name}#{}", ordinal.saturating_add(1))),
                         component.clone(),
+                        decl_span,
+                    ));
+                }
+                // A field of a bounded class type parameter is typed by the bound above; the
+                // parameter itself is kept as `<name>#param`, so a subclass binding it
+                // (`Repo extends Base<User>`) or a `Base<Order>` receiver reads the argument.
+                if !parts.has_dimensions && !declared.ends_with("[]") && ty_str != declared {
+                    fields_out.push(Field::new(
+                        Some(format!("{field_name}#param")),
+                        declared.clone(),
                         decl_span,
                     ));
                 }
@@ -1165,6 +1240,10 @@ impl<'src> Lowerer<'src> {
                 }
             } else if kind == ks.block && has_calls(member) {
                 instance.push(member.span());
+            } else if kind == ks.static_initializer && has_calls(member) {
+                // Static blocks run in the one class initializer, in textual order with the
+                // static field initializers (JLS 12.4.2).
+                statics.push(member.span());
             } else {
                 // Non-initializer member.
             }
@@ -1199,7 +1278,8 @@ impl<'src> Lowerer<'src> {
                 span,
             )
             .with_static(is_static)
-            .with_visibility(Visibility::File),
+            .with_visibility(Visibility::File)
+            .with_initializer(true),
         );
         let ctx = CallCtx::new(idx, span, Vec::new());
         if is_static {
@@ -1256,33 +1336,18 @@ impl<'src> Lowerer<'src> {
                 Some(call.idx),
                 call.span,
             )
-            .with_arg_count(0);
+            .with_arg_count(0)
+            .with_runs_initializer(true);
             site.non_virtual = true;
             self.hir.calls.push(site);
         }
     }
 
-    /// Lowers a `static { ... }` block into a `static_init` callable.
-    pub(crate) fn lower_static_init(&mut self, node: AstNode<'_>, key: &str) {
-        let span = node.span();
-        let idx = self.hir.callables.len();
-        self.hir.callables.push(
-            Callable::new(
-                "static_init".to_owned(),
-                CallableKind::Method,
-                Some(key.to_owned()),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                span,
-            )
-            .with_static(true)
-            .with_visibility(Visibility::File),
-        );
-        let saved = self.call.replace(CallCtx::new(idx, span, Vec::new()));
-        self.seed_captured(span);
+    /// Lowers a `static { ... }` block inside the class's `static_init` callable.
+    pub(crate) fn lower_static_init(&mut self, node: AstNode<'_>) {
+        let saved = self.enter_init(true);
         for_each_named_child(node, |child| self.walk(child));
-        self.recycle_call(saved);
+        self.leave_init(true, saved);
     }
 
     /// Lowers a method or constructor declaration with a body and walks the body.
@@ -1307,9 +1372,9 @@ impl<'src> Lowerer<'src> {
         let span = node.span();
         let params_node = parts.parameters;
         let body_node = parts.body;
-        let type_params = self.type_params_from(parts.type_parameters);
+        let type_names = self.type_params_from(parts.type_parameters);
         let idx = self.hir.callables.len();
-        let mut ctx = CallCtx::new(idx, span, type_params.clone());
+        let mut ctx = CallCtx::new(idx, span, type_names.clone());
         if let Some(locals) = self.scope_pool.pop()
             && let Some(scope) = ctx.scopes.first_mut()
         {
@@ -1317,6 +1382,17 @@ impl<'src> Lowerer<'src> {
         }
         let saved = self.call.replace(ctx);
         let type_bounds = self.type_bounds_from(parts.type_parameters);
+        // A bounded type parameter is recorded with its bound (`T: java/lang/Number`), which
+        // decides what the method accepts where a parameter is typed by it.
+        let type_params: Vec<String> = type_names
+            .into_iter()
+            .map(
+                |param| match type_bounds.get(&param).and_then(|bounds| bounds.first()) {
+                    Some(bound) => format!("{param}: {bound}"),
+                    None => param,
+                },
+            )
+            .collect();
         if let Some(call) = self.call.as_mut() {
             call.type_bounds = type_bounds;
         }
@@ -1337,19 +1413,11 @@ impl<'src> Lowerer<'src> {
                     vec![ret_str]
                 }
             });
+        if let Some(call) = self.call.as_mut() {
+            call.return_type = return_types.first().cloned();
+        }
 
-        let is_variadic = params_node.is_some_and(|list| {
-            let mut found = false;
-            for_each_named_child(list, |param| {
-                if !found
-                    && (param.kind_id() == ks.spread_parameter
-                        || misparsed_spread(param, self.source).is_some())
-                {
-                    found = true;
-                }
-            });
-            found
-        });
+        let is_variadic = is_variadic_params(params_node, self.source);
         let visibility = mods.visibility(in_interface);
         self.hir.callables.push(
             Callable::new(
@@ -1392,6 +1460,7 @@ impl<'src> Lowerer<'src> {
     /// Restores `saved` as the current callable context and recycles the finished one's scopes.
     fn recycle_call(&mut self, saved: Option<CallCtx>) {
         if let Some(finished) = mem::replace(&mut self.call, saved) {
+            self.local_types.retain(|local| local.call != finished.idx);
             for mut scope in finished.scopes {
                 if scope.locals.capacity() > 0 {
                     scope.locals.clear();
@@ -1413,7 +1482,7 @@ impl<'src> Lowerer<'src> {
             return;
         };
         if frame.members.lombok.any()
-            || ((node.kind_id() == ks.enum_declaration || names::is_jdk(&frame.super_key))
+            || ((node.kind_id() == ks.enum_declaration || self.is_jdk_key(&frame.super_key))
                 && frame.instance_init.is_none())
         {
             return;
@@ -1475,6 +1544,7 @@ impl<'src> Lowerer<'src> {
         let saved = self.call.take();
         if let Some(call) = saved.as_ref() {
             let mut locals = FxHashMap::default();
+            let mut type_params = FxHashMap::default();
             for scope in &call.scopes {
                 #[expect(
                     clippy::iter_over_hash_type,
@@ -1483,8 +1553,16 @@ impl<'src> Lowerer<'src> {
                 for (name, ty) in &scope.locals {
                     let _previous = locals.insert(name.clone(), ty.clone());
                 }
+                #[expect(
+                    clippy::iter_over_hash_type,
+                    reason = "copied into a hash map keyed by local name"
+                )]
+                for (name, tp) in &scope.type_params {
+                    let _previous = type_params.insert(name.clone(), tp.clone());
+                }
             }
             self.captured.push(locals);
+            self.captured_type_params.push(type_params);
         }
         saved
     }
@@ -1493,6 +1571,7 @@ impl<'src> Lowerer<'src> {
     pub(crate) fn restore_call(&mut self, saved: Option<CallCtx>) {
         if saved.is_some() {
             let _locals = self.captured.pop();
+            let _type_params = self.captured_type_params.pop();
         }
         self.call = saved;
     }
@@ -1513,6 +1592,17 @@ impl<'src> Lowerer<'src> {
         for (name, ty) in captured {
             self.declare_local(name, ty, decl_span);
         }
+        if let Some(scope) = self.call.as_mut().and_then(|call| call.scopes.last_mut()) {
+            for type_params in &self.captured_type_params {
+                #[expect(
+                    clippy::iter_over_hash_type,
+                    reason = "copied into a hash map keyed by local name"
+                )]
+                for (name, tp) in type_params {
+                    let _previous = scope.type_params.insert(name.clone(), tp.clone());
+                }
+            }
+        }
     }
 
     /// Declares a local variable in the innermost scope, emitting a binding if its type is known.
@@ -1522,12 +1612,21 @@ impl<'src> Lowerer<'src> {
         type_name: Option<String>,
         decl_span: Span,
     ) {
+        let intersection_tp = type_name
+            .as_deref()
+            .filter(|ty| self.intersection_bounds(ty).is_some())
+            .map(str::to_owned);
         let erased = type_name.map(|ty| self.erase_type_param(ty));
         self.declare_local_source(
-            name,
+            name.clone(),
             erased.map(|ty| BindingSource::ExplicitType { type_name: ty }),
             decl_span,
         );
+        if let Some(tp) = intersection_tp
+            && let Some(scope) = self.call.as_mut().and_then(|call| call.scopes.last_mut())
+        {
+            let _previous = scope.type_params.insert(name, tp);
+        }
     }
 
     /// Declares a local variable in the innermost scope with an optional binding source.
@@ -1587,15 +1686,18 @@ impl<'src> Lowerer<'src> {
         params
     }
 
-    /// Extracts the first upper bound of each bounded generic type parameter (`T extends A & B`
-    /// maps `T` to `A`, its erasure).
-    pub(crate) fn type_bounds(&mut self, node: AstNode<'_>) -> FxHashMap<String, String> {
+    /// Extracts all upper bounds of each bounded generic type parameter (`T extends A & B`
+    /// maps `T` to `[A, B]`).
+    pub(crate) fn type_bounds(&mut self, node: AstNode<'_>) -> FxHashMap<String, Vec<String>> {
         self.type_bounds_from(node.child_by_field_id(fields().type_parameters))
     }
 
-    /// Extracts the first upper bound of each bounded generic type parameter from an optional
+    /// Extracts all upper bounds of each bounded generic type parameter from an optional
     /// `type_parameters` node.
-    fn type_bounds_from(&mut self, list_opt: Option<AstNode<'_>>) -> FxHashMap<String, String> {
+    fn type_bounds_from(
+        &mut self,
+        list_opt: Option<AstNode<'_>>,
+    ) -> FxHashMap<String, Vec<String>> {
         let ks = kinds();
         let mut bounds = FxHashMap::default();
         let Some(list) = list_opt else {
@@ -1603,24 +1705,58 @@ impl<'src> Lowerer<'src> {
         };
         for_each_named_child(list, |param| {
             let mut name_node = None;
-            let mut bound_node = None;
+            let mut type_bound_node = None;
             for_each_named_child(param, |child| {
                 let kind = child.kind_id();
                 if (kind == ks.type_identifier || kind == ks.identifier) && name_node.is_none() {
                     name_node = Some(child);
-                } else if kind == ks.type_bound && bound_node.is_none() {
-                    bound_node = child.named_child(0);
+                } else if kind == ks.type_bound && type_bound_node.is_none() {
+                    type_bound_node = Some(child);
                 } else {
                     // Annotations or other children.
                 }
             });
-            if let (Some(name), Some(bound)) = (name_node, bound_node) {
+            if let (Some(name), Some(type_bound)) = (name_node, type_bound_node) {
                 let name_text = self.text(name).to_owned();
-                let bound_ty = self.type_str(bound);
-                let _previous = bounds.insert(name_text, bound_ty);
+                let mut bound_tys = Vec::new();
+                for_each_named_child(type_bound, |bound| {
+                    if !ks.is_comment(bound.kind_id()) {
+                        let ty = self.type_str(bound);
+                        if !ty.is_empty() {
+                            bound_tys.push(ty);
+                        }
+                    }
+                });
+                if !bound_tys.is_empty() {
+                    let _previous = bounds.insert(name_text, bound_tys);
+                }
             }
         });
         bounds
+    }
+
+    /// Returns all bounds of `ty` if it is an intersection-bounded type parameter in scope
+    /// (`bounds.len() > 1`).
+    pub(crate) fn intersection_bounds(&self, ty: &str) -> Option<&[String]> {
+        if let Some(call) = self.call.as_ref()
+            && call.type_params.iter().any(|param| param == ty)
+        {
+            return call
+                .type_bounds
+                .get(ty)
+                .filter(|bounds| bounds.len() > 1)
+                .map(Vec::as_slice);
+        }
+        for frame in self.frames.iter().rev() {
+            if frame.type_params.iter().any(|param| param == ty) {
+                return frame
+                    .type_bounds
+                    .get(ty)
+                    .filter(|bounds| bounds.len() > 1)
+                    .map(Vec::as_slice);
+            }
+        }
+        None
     }
 
     /// Returns the borrowed upper bound of `ty` if it is a bounded type parameter in scope.
@@ -1628,11 +1764,19 @@ impl<'src> Lowerer<'src> {
         if let Some(call) = self.call.as_ref()
             && call.type_params.iter().any(|param| param == ty)
         {
-            return call.type_bounds.get(ty).map(String::as_str);
+            return call
+                .type_bounds
+                .get(ty)
+                .and_then(|bounds| bounds.first())
+                .map(String::as_str);
         }
         for frame in self.frames.iter().rev() {
             if frame.type_params.iter().any(|param| param == ty) {
-                return frame.type_bounds.get(ty).map(String::as_str);
+                return frame
+                    .type_bounds
+                    .get(ty)
+                    .and_then(|bounds| bounds.first())
+                    .map(String::as_str);
             }
         }
         None
@@ -1696,23 +1840,45 @@ impl<'src> Lowerer<'src> {
 
     /// Finalizes the file: emits synthetic alias imports for every referenced type key.
     pub(crate) fn finish(mut self, span: Span) -> hir::File {
-        let mut external: Vec<String> = self
-            .used
+        let mut external: Vec<String> = mem::take(&mut self.used)
             .into_iter()
             .filter(|key| !self.declared.contains_key(key))
             .collect();
         external.sort_unstable();
         for key in external {
-            let dotted = self.java_lang_fallbacks.get(&key).map_or_else(
-                || names::key_to_dotted(&key),
-                |name| format!("java.lang.{name}"),
-            );
+            let dotted = self.fallback_name(&key);
+            // A member type named through an on-demand outer type (`Map.Entry`) yields with it.
+            let outer = key.split_once('$').map_or(key.as_str(), |(outer, _)| outer);
+            let yields = self.yielding.contains(outer);
             self.hir
                 .imports
-                .push(Import::new(dotted, None, Some(key), false, span));
+                .push(Import::new(dotted, None, Some(key), false, span).with_yielding(yields));
         }
         self.hir.package = None;
         self.hir
+    }
+}
+
+impl Lowerer<'_> {
+    /// The dotted name the external type `key` is imported as: the JDK or on-demand-imported
+    /// type a package-keyed name falls back to (a member type of one through its outer
+    /// type), else the key's own name.
+    fn fallback_name(&self, key: &str) -> String {
+        let mut outer = key;
+        loop {
+            if let Some(dotted) = self
+                .jdk_fallbacks
+                .get(outer)
+                .or_else(|| self.import_fallbacks.get(outer))
+            {
+                let nested = key.get(outer.len()..).unwrap_or_default();
+                return format!("{dotted}{}", nested.replace('$', "."));
+            }
+            match outer.rsplit_once('$') {
+                Some((enclosing, _nested)) => outer = enclosing,
+                None => return names::key_to_dotted(key),
+            }
+        }
     }
 }
 
@@ -1722,15 +1888,35 @@ impl CallCtx {
         Self {
             idx,
             span,
+            return_type: None,
             type_params,
             type_bounds: FxHashMap::default(),
             scopes: vec![Scope {
                 span,
                 locals: FxHashMap::default(),
+                type_params: FxHashMap::default(),
             }],
             shadowed: FxHashSet::default(),
+            lambda_results: Vec::new(),
         }
     }
+}
+
+/// Returns `true` if `params_node` declares a varargs parameter (including tree-sitter's
+/// misparsed annotated spread parameter).
+fn is_variadic_params(params_node: Option<AstNode<'_>>, source: &str) -> bool {
+    let spread_kind = kinds().spread_parameter;
+    params_node.is_some_and(|list| {
+        let mut found = false;
+        for_each_named_child(list, |param| {
+            if !found
+                && (param.kind_id() == spread_kind || misparsed_spread(param, source).is_some())
+            {
+                found = true;
+            }
+        });
+        found
+    })
 }
 
 /// The type node and name of an annotated varargs parameter (`Object @Nullable ... args`)

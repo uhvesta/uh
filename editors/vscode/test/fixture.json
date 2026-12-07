@@ -1,0 +1,205 @@
+{
+  "nodes": [
+    {
+      "id": "app/main.go::main",
+      "kind": "callable",
+      "name": "main",
+      "qualified_name": "app/main.go::main",
+      "file": "app/main.go",
+      "start_line": 3,
+      "end_line": 9,
+      "topo_layer": 3,
+      "is_test": false,
+      "members": ["app/main.go::main"]
+    },
+    {
+      "id": "app/svc.go::svc.Service.Run",
+      "kind": "callable",
+      "name": "Run",
+      "qualified_name": "app/svc.go::svc.Service.Run",
+      "file": "app/svc.go",
+      "start_line": 10,
+      "end_line": 30,
+      "topo_layer": 2,
+      "is_test": false,
+      "members": ["app/svc.go::svc.Service.Run"]
+    },
+    {
+      "id": "app/svc.go::svc.helper",
+      "kind": "callable",
+      "name": "helper",
+      "qualified_name": "app/svc.go::svc.helper",
+      "file": "app/svc.go",
+      "start_line": 14,
+      "end_line": 18,
+      "topo_layer": 0,
+      "is_test": false,
+      "members": ["app/svc.go::svc.helper"]
+    },
+    {
+      "id": "app/svc.go::svc.Store.Load",
+      "kind": "declaration",
+      "name": "Load",
+      "qualified_name": "app/svc.go::svc.Store.Load",
+      "file": "app/svc.go",
+      "start_line": 40,
+      "end_line": 40,
+      "topo_layer": 1,
+      "is_test": false,
+      "members": ["app/svc.go::svc.Store.Load"]
+    },
+    {
+      "id": "app/sql.go::svc.SqlStore.Load",
+      "kind": "callable",
+      "name": "Load",
+      "qualified_name": "app/sql.go::svc.SqlStore.Load",
+      "file": "app/sql.go",
+      "start_line": 5,
+      "end_line": 12,
+      "topo_layer": 0,
+      "is_test": false,
+      "members": ["app/sql.go::svc.SqlStore.Load"]
+    },
+    {
+      "id": "scc::app/rec.go::ping",
+      "kind": "recursive_group",
+      "name": "recursive(2)",
+      "qualified_name": "scc::app/rec.go::ping",
+      "file": "app/rec.go",
+      "start_line": 1,
+      "end_line": 20,
+      "topo_layer": 1,
+      "is_test": false,
+      "members": ["app/rec.go::ping", "app/rec.go::pong"],
+      "member_spans": [
+        {
+          "id": "app/rec.go::ping",
+          "kind": "callable",
+          "file": "app/rec.go",
+          "start_line": 1,
+          "end_line": 20
+        },
+        {
+          "id": "app/rec.go::pong",
+          "kind": "callable",
+          "file": "app/rec.go",
+          "start_line": 22,
+          "end_line": 30
+        }
+      ]
+    },
+    {
+      "id": "app/svc_test.go::svc.TestRun",
+      "kind": "callable",
+      "name": "TestRun",
+      "qualified_name": "app/svc_test.go::svc.TestRun",
+      "file": "app/svc_test.go",
+      "start_line": 5,
+      "end_line": 12,
+      "topo_layer": 3,
+      "is_test": true,
+      "members": ["app/svc_test.go::svc.TestRun"]
+    }
+  ],
+  "edges": [
+    {
+      "from": "app/main.go::main",
+      "to": "app/svc.go::svc.Service.Run",
+      "dispatch": "direct",
+      "call_lines": [5]
+    },
+    {
+      "from": "app/main.go::main",
+      "to": "app/svc.go::svc.helper",
+      "dispatch": "direct",
+      "call_lines": [7, 8]
+    },
+    {
+      "from": "app/svc_test.go::svc.TestRun",
+      "to": "app/svc.go::svc.Service.Run",
+      "dispatch": "direct",
+      "call_lines": [7]
+    },
+    {
+      "from": "app/svc.go::svc.Service.Run",
+      "to": "app/svc.go::svc.Store.Load",
+      "dispatch": "direct",
+      "call_lines": [20]
+    },
+    {
+      "from": "app/svc.go::svc.Service.Run",
+      "to": "scc::app/rec.go::ping",
+      "dispatch": "direct",
+      "call_lines": [22],
+      "to_member": "app/rec.go::ping"
+    },
+    {
+      "from": "app/svc.go::svc.Service.Run",
+      "to": "app/svc.go::svc.helper",
+      "dispatch": "direct",
+      "call_lines": [25],
+      "confidence": "possible",
+      "reason": "fallback-name-match"
+    },
+    {
+      "from": "app/svc.go::svc.Store.Load",
+      "to": "app/sql.go::svc.SqlStore.Load",
+      "dispatch": "override",
+      "call_lines": [40]
+    },
+    {
+      "from": "app/svc.go::svc.Service.Run",
+      "to": "ext::fmt.Println",
+      "dispatch": "direct",
+      "call_lines": [12]
+    },
+    {
+      "from": "app/sql.go::svc.SqlStore.Load",
+      "to": "ext::database/sql.DB.Query",
+      "dispatch": "direct",
+      "call_lines": [8]
+    },
+    {
+      "from": "app/main.go::main",
+      "to": "ext::missing.Boundary",
+      "dispatch": "direct",
+      "call_lines": [4]
+    }
+  ],
+  "external_boundaries": [
+    {
+      "id": "ext::fmt.Println",
+      "kind": "stdlib",
+      "origin": "fmt",
+      "target": "fmt.Println",
+      "topo_layer": 0
+    },
+    {
+      "id": "ext::database/sql.DB.Query",
+      "kind": "stdlib",
+      "origin": "database/sql",
+      "target": "database/sql.DB.Query",
+      "topo_layer": 0
+    }
+  ],
+  "unresolved_internal": [
+    {
+      "file": "app/svc.go",
+      "line": 21,
+      "expression": "s.cache.Get()",
+      "reason": "unknown receiver type"
+    },
+    {
+      "file": "app/main.go",
+      "line": 4,
+      "expression": "boot()",
+      "reason": "unresolved bare call"
+    }
+  ],
+  "stats": {
+    "files_indexed": 5,
+    "callables": 8,
+    "edges": 10,
+    "unresolved": 2
+  }
+}

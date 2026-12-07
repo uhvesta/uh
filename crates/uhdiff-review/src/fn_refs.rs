@@ -64,6 +64,51 @@ struct CallableEntry<'dag> {
     end_line: u32,
 }
 
+/// One callable a DAG node stands for, located on its own: the node itself, or one member of a
+/// recursive group (whose refs and calls belong to the group node).
+struct LocatedCallable<'dag> {
+    /// The DAG node edges are attributed to.
+    node_id: &'dag str,
+    /// The callable's own qualified name (the node id, or the member's qualified name).
+    symbol: &'dag str,
+    /// Display/symbol name: the node's short name, or the member's name after its `file::`.
+    name: &'dag str,
+    /// The callable's file.
+    file: &'dag str,
+    /// 1-based start line.
+    start_line: u32,
+    /// 1-based end line.
+    end_line: u32,
+}
+
+/// Every callable `node` stands for, each with its own file and lines.
+fn located_callables(node: &DagNode) -> Vec<LocatedCallable<'_>> {
+    if node.member_spans.is_empty() {
+        return vec![LocatedCallable {
+            node_id: node.id.as_str(),
+            symbol: node.id.as_str(),
+            name: node.name.as_str(),
+            file: node.file.as_str(),
+            start_line: node.start_line,
+            end_line: node.end_line,
+        }];
+    }
+    node.member_spans
+        .iter()
+        .map(|member| LocatedCallable {
+            node_id: node.id.as_str(),
+            symbol: member.id.as_str(),
+            name: member
+                .id
+                .split_once("::")
+                .map_or(member.id.as_str(), |(_, rest)| rest),
+            file: member.file.as_str(),
+            start_line: member.start_line,
+            end_line: member.end_line,
+        })
+        .collect()
+}
+
 /// A top-level or class/impl-level binding table (e.g. `WAKER_VTABLE`, `ROUTES`, `routeMap`,
 /// `my_ops`, `TASKS`) that holds references to workspace callables.
 struct TableBinding<'dag> {
@@ -108,11 +153,12 @@ impl<'dag> FnRefResolver<'dag> {
         let mut module_files: HashMap<String, Vec<&'dag str>> = HashMap::new();
         let mut seen_file_modules: HashSet<(String, &'dag str)> = HashSet::new();
 
-        for node in &dag.nodes {
-            if node.id.starts_with("ext::") || node.file.is_empty() {
+        for located in dag.nodes.iter().flat_map(located_callables) {
+            if located.node_id.starts_with("ext::") || located.file.is_empty() {
                 continue;
             }
-            let file = node.file.as_str();
+            let node_id = located.node_id;
+            let file = located.file;
             if let Some(stem) = Path::new(file).file_stem().and_then(|st| st.to_str())
                 && seen_file_modules.insert((stem.to_owned(), file))
             {
@@ -126,30 +172,31 @@ impl<'dag> FnRefResolver<'dag> {
                 module_files.entry(pkg.to_owned()).or_default().push(file);
             }
 
-            let (owner, bare_name) = extract_owner_and_bare(node, hir_files.get(file));
+            let (owner, bare_name) =
+                extract_owner_and_bare(located.symbol, located.name, hir_files.get(file));
             if let Some(short_owner) = owner {
                 file_owner_methods
                     .entry((file, short_owner, bare_name))
                     .or_default()
-                    .push(node.id.as_str());
+                    .push(node_id);
                 file_any_owner_methods
                     .entry((file, bare_name))
                     .or_default()
-                    .push(node.id.as_str());
+                    .push(node_id);
                 global_owner_methods
                     .entry((short_owner, bare_name))
                     .or_default()
-                    .push(node.id.as_str());
+                    .push(node_id);
             } else {
                 file_free_fns
                     .entry((file, bare_name))
                     .or_default()
-                    .push(node.id.as_str());
+                    .push(node_id);
                 let dir = parent_dir_str(file);
                 dir_free_fns
                     .entry((dir, bare_name))
                     .or_default()
-                    .push(node.id.as_str());
+                    .push(node_id);
             }
         }
 
@@ -363,20 +410,26 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
 
         // Group workspace callable nodes by file (deterministic order via BTreeMap).
         let mut nodes_by_file: BTreeMap<&str, Vec<CallableEntry<'_>>> = BTreeMap::new();
-        for node in &dag.nodes {
-            if node.id.starts_with("ext::") || node.file.is_empty() || node.start_line == 0 {
+        // A recursive group is scanned member by member, each over its own file and lines; refs
+        // found in any member are attributed to the group node.
+        for located in dag.nodes.iter().flat_map(located_callables) {
+            if located.node_id.starts_with("ext::")
+                || located.file.is_empty()
+                || located.start_line == 0
+            {
                 continue;
             }
-            let (owner, _) = extract_owner_and_bare(node, hir_files.get(node.file.as_str()));
+            let (owner, _) =
+                extract_owner_and_bare(located.symbol, located.name, hir_files.get(located.file));
             nodes_by_file
-                .entry(node.file.as_str())
+                .entry(located.file)
                 .or_default()
                 .push(CallableEntry {
-                    id: node.id.as_str(),
-                    name: node.name.as_str(),
+                    id: located.node_id,
+                    name: located.name,
                     owner,
-                    start_line: node.start_line,
-                    end_line: node.end_line.max(node.start_line),
+                    start_line: located.start_line,
+                    end_line: located.end_line.max(located.start_line),
                 });
         }
 
@@ -452,6 +505,8 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
                                         is_test,
                                         changed: false,
                                         members: vec![table_id.clone()],
+                                        is_initializer: false,
+                                        member_spans: Vec::new(),
                                     },
                                 ));
                             }
@@ -529,15 +584,13 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
 /// method owners (e.g. `Handle.on_self_wake`, `JavaApp.javaTask`) from package/namespace prefixes
 /// (e.g. Go `app.BootGo`, C++ `ns.boot_cpp`).
 fn extract_owner_and_bare<'dag>(
-    node: &'dag DagNode,
+    symbol: &'dag str,
+    name: &'dag str,
     hir_file: Option<&ExtractedFile>,
 ) -> (Option<&'dag str>, &'dag str) {
-    let sym = node
-        .id
+    let sym = symbol
         .split_once("::")
-        .map_or(node.name.as_str(), |(_, rest)| {
-            rest.split('#').next().unwrap_or(rest)
-        });
+        .map_or(name, |(_, rest)| rest.split('#').next().unwrap_or(rest));
     let Some((raw_owner, bare)) = sym.rsplit_once('.') else {
         return (None, sym);
     };
@@ -615,7 +668,12 @@ fn extract_top_level_binding_tables<'dag>(
     // tables remain visible as intermediate dispatch-table nodes.
     let mut in_callable = vec![false; total_lines];
     for entry in file_nodes {
-        if entry.name == "static_init" || entry.id.ends_with(".static_init") {
+        if entry.name == "static_init"
+            || entry.id.ends_with(".static_init")
+            || entry.name == "module-init"
+            || entry.id.ends_with(".module-init")
+            || entry.id.ends_with("::module-init")
+        {
             continue;
         }
         let start = usize::try_from(entry.start_line.saturating_sub(1)).unwrap_or(total_lines);

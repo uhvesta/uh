@@ -135,8 +135,14 @@ it.
 | `show_place_strip` | bool | `false` | `true` |
 | `show_internals_bar` | bool | `false` | `true` |
 | `ast_diff` | bool | `false` | `true` |
-| `classic` | bool | `false` | `true` |
+| `classic` | bool | `false` | `true` (older files; `default_view = "classic"` replaces it) |
 | `inlay_diffs` | bool | `true` | `false` |
+| `default_view` | `"advanced"` or `"classic"` | unset: the simple screen | `"advanced"` or `"classic"` |
+
+`default_view` chooses the screen `uh review` starts on: unset
+is the simple screen (file and symbol picker beside the diff), `"advanced"` the flow reader with
+lenses and graph canvas, `"classic"` the flat file-order diff. No panel in the UI writes it; edit
+the file by hand. `uh review --simple`, `--advanced` and `--classic` choose the screen for one run.
 
 `uh review --ast-diff`, `--classic` and `--inlay-diffs` enable the matching setting for one run.
 They do not write to the file. See [the web UI](web-ui.md) for what each setting does.

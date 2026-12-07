@@ -5,21 +5,37 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
 use core::cell::RefCell;
 use core::cmp::Reverse;
-use core::iter;
+use core::{iter, ptr};
 
-use crate::calls::{base_overloads, fn_item_trait};
+use crate::calls::{base_overloads, fn_item_trait, supertype_args};
+use crate::generated;
 use uhdiff_hir::fx::{FxHashMap, FxHashSet};
-use uhdiff_hir::hir::{BindingSource, CallableKind, ContextualArg, Import, MethodSig, TypeKind};
+use uhdiff_hir::hir::{
+    self, BindingSource, CallableKind, ContextualArg, GeneratedRole, Import, MethodSig, TypeKind,
+};
 use uhdiff_hir::ids::{CallableId, FileId, TypeId};
 use uhdiff_hir::intern::SymId;
-use uhdiff_hir::language::{Adapter, LambdaTarget, Registry};
+use uhdiff_hir::language::{Adapter, BUILTIN_RETURN, LambdaTarget, Registry};
 use uhdiff_hir::parse::treesitter::Span;
 use uhdiff_index::dep::{self, DepSlice, TableTag};
 use uhdiff_index::{
     ImportTarget, IndexedBinding, IndexedCall, IndexedCallable, IndexedFile, MethodLookup,
-    TypeLookup, Workspace, clean_type_path, normalize_type_name, split_top_level_commas,
-    type_param_constraint, type_param_name,
+    TypeLookup, Workspace, clean_type_path, generated_face, normalize_type_name,
+    split_top_level_commas, type_param_constraint, type_param_name,
 };
+
+/// Type arguments a call infers: generic methods typed from their arguments, lambdas from
+/// where they are passed. A child module (it types through this module's private helpers)
+/// kept in a sibling file.
+#[path = "types_infer.rs"]
+mod infer;
+pub(crate) use infer::{array_chain_text, single_abstract_method};
+
+/// Globals a workspace file defines on the runtime's global object (`window.Model = ..`):
+/// a child module kept in a sibling file.
+#[path = "types_globals.rs"]
+mod globals;
+pub(crate) use globals::{defines_global, global_value_name};
 
 /// Cycle-detection / span-specific key into [`BindingMemoState`]:
 /// `(binding_idx, span_start, span_end)`.
@@ -255,6 +271,9 @@ pub struct InternalType {
     /// (e.g. `["Arc"]` for `Arc<Foo>`), so trait impls on the wrapper itself
     /// (`impl<T> Trait for Arc<T>`) remain reachable when `Foo` declares no such method.
     pub wrappers: Vec<String>,
+    /// Name of a generated stub RPC member read as a value (`stub.Get` in Python gRPC),
+    /// preserved across `.future()` / `.with_call()` calls without entering serialized HIR.
+    pub generated_member: Option<String>,
 }
 
 /// Payload of [`ResolvedType::InterfaceLiteral`], boxed to keep [`ResolvedType`] compact.
@@ -279,8 +298,14 @@ pub enum ResolvedType {
     External {
         /// Whether this is stdlib or third-party.
         is_stdlib: bool,
-        /// Import path or origin name.
+        /// Import path or origin name (the module: `"net/http"`, `"std::collections"`).
         origin: String,
+        /// The type, or the member path, inside `origin` through which the value was reached
+        /// (`"Client"` for `*http.Client`, `"HashMap"`, `"path"` for Python `os.path`,
+        /// `"ResponseWriter.Header"` for the unknown result of `rw.Header()`); `None` when the
+        /// value is the module itself or `origin` already names the type (Java
+        /// `"java.util.List"`). External boundary ids are `ext::{origin}.{member}.{callee}`.
+        member: Option<String>,
     },
     /// Several workspace types, any of which the value may hold: a union annotation whose
     /// members resolve to different types (`A | B`). Each member is [`Self::Internal`], except
@@ -307,6 +332,7 @@ impl ResolvedType {
             type_args,
             ids,
             wrappers: Vec::new(),
+            generated_member: None,
         }))
     }
 
@@ -500,6 +526,7 @@ fn associated_type_bound(
         | ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         }
         | ResolvedType::Builtin
         | ResolvedType::InterfaceLiteral(_)
@@ -542,10 +569,6 @@ fn resolve_chain(
     clippy::too_many_arguments,
     reason = "expression context, path-root flag, depth, and optional root hints"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the root, then each step, as one walk over the chain"
-)]
 fn resolve_chain_with_hints(
     index: &Workspace,
     registry: &Registry,
@@ -557,18 +580,79 @@ fn resolve_chain_with_hints(
     depth: u8,
     hints: RootHints<'_>,
 ) -> ResolvedType {
+    walk_chain(
+        index,
+        registry,
+        file_id,
+        enclosing_callable,
+        call_span,
+        expr,
+        (path_root, false),
+        depth,
+        hints,
+    )
+    .0
+}
+
+/// The walk behind [`resolve_chain_with_hints`]: the type of the chain `expr`, and, when
+/// `want_text` and the chain has several steps and ends in a library value, the declared
+/// type text of that value (its type arguments included) with the file it is written in.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "expression context, path-root and text flags, depth, and optional root hints"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the root, then each step, as one walk over the chain"
+)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "the root's shapes (index read, `#assoc`, global object) then each step, in order"
+)]
+fn walk_chain(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    enclosing_callable: Option<CallableId>,
+    call_span: Span,
+    expr: &str,
+    (path_root, want_text): (bool, bool),
+    depth: u8,
+    hints: RootHints<'_>,
+) -> (ResolvedType, Option<(FileId, String)>) {
     if depth > 12 {
-        return ResolvedType::Unknown;
+        return (ResolvedType::Unknown, None);
     }
 
     let trimmed = trim_deref_fast(expr);
     if trimmed.is_empty() {
-        return ResolvedType::Unknown;
+        return (ResolvedType::Unknown, None);
     }
     if trimmed.ends_with("#assoc")
         && let Some(bound) = associated_type_bound(index, registry, file_id, trimmed)
     {
-        return bound;
+        return (bound, None);
+    }
+    // `window.Model.build`: the workspace global `Model` reached through the global object.
+    if !path_root
+        && let Some(rest) = globals::through_global_object(
+            index,
+            registry,
+            (file_id, enclosing_callable, call_span),
+            trimmed,
+        )
+    {
+        return walk_chain(
+            index,
+            registry,
+            file_id,
+            enclosing_callable,
+            call_span,
+            rest,
+            (path_root, want_text),
+            depth.saturating_add(1),
+            RootHints::default(),
+        );
     }
 
     // Fast path for single-segment chains (`self`, `x`, `foo()`, `items[0]`): avoids splitting.
@@ -578,7 +662,7 @@ fn resolve_chain_with_hints(
         } else {
             RootHints::default()
         };
-        return resolve_root_segment(
+        let root = resolve_root_segment(
             index,
             registry,
             file_id,
@@ -588,10 +672,18 @@ fn resolve_chain_with_hints(
             depth,
             root_hints,
         );
+        return (root, None);
     }
 
     // `crate::proto::Conn.new()`: a `::` path the file imports as a whole (the adapter's
     // alias for a path call's type) is one root, not a walk from `crate`.
+    if contains_double_colon(trimmed)
+        && !trimmed.contains(['(', '['])
+        && let found @ ResolvedType::Internal(_) =
+            classify_type_expr(index, registry, file_id, trimmed)
+    {
+        return (found, None);
+    }
     let imported_path = trimmed
         .split_once('.')
         .map(|(head, _)| trim_fast(head))
@@ -613,7 +705,7 @@ fn resolve_chain_with_hints(
     );
     let steps = chain_steps.as_slice();
     let Some(first) = steps.first() else {
-        return ResolvedType::Unknown;
+        return (ResolvedType::Unknown, None);
     };
 
     let first_is_path = path_root
@@ -633,7 +725,32 @@ fn resolve_chain_with_hints(
         RootHints::default(),
     );
     let mut skip_steps: usize = 1;
+    if current == ResolvedType::Unknown && contains_double_colon(trimmed) && steps.len() >= 2 {
+        let max_prefix = steps.len().min(6);
+        for count in (2..=max_prefix).rev() {
+            let Some(prefix_steps) = steps.get(..count) else {
+                continue;
+            };
+            if prefix_steps.iter().any(|seg| seg.contains(['(', '[', '<'])) {
+                continue;
+            }
+            let joined = prefix_steps.join("::");
+            let matches_prefix = trimmed.starts_with(&joined)
+                && trimmed.get(joined.len()..).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with([':', '.', '(', '[', '<'])
+                });
+            if matches_prefix
+                && let found @ ResolvedType::Internal(_) =
+                    classify_type_expr(index, registry, file_id, &joined)
+            {
+                current = found;
+                skip_steps = count;
+                break;
+            }
+        }
+    }
     if current == ResolvedType::Unknown
+        && skip_steps == 1
         && let Some(second) = steps.get(1)
         && !first.contains(['(', '[', '<'])
         && !second.contains(['(', '[', '<'])
@@ -683,6 +800,9 @@ fn resolve_chain_with_hints(
     }
 
     let mut cursor = 0;
+    let mut stopped_at = None;
+    // The declared type text of `current` while it is a library value whose text is known.
+    let mut declared: Option<(FileId, String)> = None;
     for (step_no, step) in steps.iter().enumerate().skip(skip_steps) {
         let step_at = trimmed
             .get(cursor..)
@@ -713,15 +833,61 @@ fn resolve_chain_with_hints(
             current = found;
             let next = steps.get(step_no.saturating_add(1));
             if chain_stops(index, file_id, &current, next) {
+                stopped_at = Some(step_no);
                 break;
             }
+            continue;
+        }
+        // A `::` segment of an external path (`Error` of `io::Error::new`) names a module or
+        // type of it, never a field of a value: it stays named by its path.
+        // (A chain whose root is a path is one up to its first call; Rust writes an imported
+        // path's root as one name, `tree_sitter__Parser.new()`, and has no value fields
+        // named like a constructor.)
+        let before = trimmed.get(..step_at).unwrap_or_default();
+        let unbroken = !before.contains(['(', '[']);
+        let path_step = trim_end_fast(before).ends_with("::") || (path_root && unbroken);
+        if path_step && external_path_segment(&current, step) {
+            current = external_member(&current, step);
+            continue;
+        }
+        if (path_step || (unbroken && file_language(index, file_id) == Some("rust")))
+            && external_path_constructor(&current, step)
+        {
             continue;
         }
         // `obj.(*DirLock).refs`: a Go type assertion yields the asserted type, or panics.
         if let Some(asserted) = asserted_type(step) {
             current = classify_type_expr(index, registry, file_id, asserted);
+            declared = None;
             let next = steps.get(step_no.saturating_add(1));
             if chain_stops(index, file_id, &current, next) {
+                stopped_at = Some(step_no);
+                break;
+            }
+            continue;
+        }
+        // A member of a library value, typed by the adapter from the value's declared type
+        // arguments (Java `pets.stream().findFirst().get()` on a `List<Pet>` is a `Pet`).
+        if let Some(value) = library_value_member(
+            (index, registry),
+            (file_id, enclosing_callable, call_span),
+            (&current, &mut declared),
+            (step_no == 1 && skip_steps == 1).then_some(*first),
+            (trimmed.get(..step_at).unwrap_or_default(), step),
+            depth,
+        ) {
+            current = value;
+            let next = steps.get(step_no.saturating_add(1));
+            if chain_stops(index, file_id, &current, next)
+                && !types_next_member(
+                    (index, registry),
+                    (file_id, call_span),
+                    (&current, declared.as_ref()),
+                    (trimmed, cursor),
+                    next,
+                )
+            {
+                stopped_at = Some(step_no);
                 break;
             }
             continue;
@@ -735,6 +901,7 @@ fn resolve_chain_with_hints(
             depth,
         ) {
             current = element;
+            declared = None;
             continue;
         }
         // The written argument list counts when present; chain qualifiers drop arguments, so
@@ -755,7 +922,8 @@ fn resolve_chain_with_hints(
             current,
             ResolvedType::External {
                 is_stdlib: _,
-                origin: _
+                origin: _,
+                member: _
             }
         )
         .then(|| {
@@ -770,21 +938,96 @@ fn resolve_chain_with_hints(
             )
         })
         .flatten();
-        current = held.unwrap_or_else(|| {
-            advance_step(index, registry, file_id, &current, (step, arity), depth)
+        // A generic identity (`Util.checkNotNull(r, "r")`) has its argument's type.
+        let known = held.or_else(|| {
+            let recv = trim_end_fast(trimmed.get(..step_at)?).strip_suffix('.')?;
+            let name = trim_fast(step.split('(').next()?);
+            identity_return(
+                (index, registry),
+                (file_id, call_span),
+                &current,
+                (recv, name),
+            )
+        });
+        // A call of a generic method is read with the type arguments its arguments infer
+        // (`first(pets)` as `first<Pet>(pets)`), which the step then substitutes as written.
+        let inferred = match (&known, &current) {
+            (None, ResolvedType::Internal(inner)) => infer::inferred_call_step(
+                index,
+                registry,
+                (file_id, call_span),
+                inner,
+                (trimmed.get(..step_at).unwrap_or_default(), step),
+            ),
+            _ => None,
+        };
+        let typed_step = inferred.as_deref().unwrap_or(step);
+        let advanced = known.unwrap_or_else(|| {
+            advance_step(
+                index,
+                registry,
+                file_id,
+                &current,
+                (typed_step, arity),
+                depth,
+            )
         });
         let next = steps.get(step_no.saturating_add(1));
-        if chain_stops(index, file_id, &current, next) {
+        (current, declared) = member_of_workspace_value(
+            (index, registry),
+            (file_id, call_span),
+            (&current, advanced),
+            (
+                trimmed.get(..step_at).unwrap_or_default(),
+                typed_step,
+                arity,
+            ),
+            next.is_some() || want_text,
+        );
+        if chain_stops(index, file_id, &current, next)
+            && !types_next_member(
+                (index, registry),
+                (file_id, call_span),
+                (&current, declared.as_ref()),
+                (trimmed, cursor),
+                next,
+            )
+        {
+            stopped_at = Some(step_no);
             break;
         }
     }
+    // The rest of a chain on an external value stays that origin's, named by the steps it
+    // takes (`rw.Header().Get` -> member `ResponseWriter.Header`, [`external_member`]).
+    if let Some(stop) = stopped_at
+        && matches!(
+            current,
+            ResolvedType::External {
+                is_stdlib: _,
+                origin: _,
+                member: _
+            }
+        )
+    {
+        // As in [`advance_step`]: a step the adapter types keeps the chain typed (Go
+        // `rw.Header().Get` -> `net/http.Header`); any other method result, or field of an
+        // external value, is untyped (`items.get(0)` on a `java.util.List<T>` is not
+        // `List.get`), and only a module's member is named by its path (`os.path`).
+        for step in steps.iter().skip(stop.saturating_add(1)) {
+            current = external_step(index, registry, file_id, &current, step);
+            declared = None;
+            if current == ResolvedType::Unknown {
+                break;
+            }
+        }
+    }
 
-    current
+    (current, declared)
 }
 
 /// Walks top-level dot prefixes of `chain` in a single `O(K)` pass to find the first prefix
 /// whose resolved type is external or a generated reference, returning `(is_stdlib, origin,
-/// dot_byte_offset)` when `has_blocking_tail(&chain[dot_byte_offset..])` is `false`.
+/// member, dot_byte_offset)` when `has_blocking_tail(&chain[dot_byte_offset..])` is `false`.
 ///
 /// Only called after the root segment (`chain[..first_dot]`) has already resolved to a
 /// non-generated workspace [`ResolvedType::Internal`].
@@ -799,7 +1042,7 @@ pub(crate) fn find_external_or_generated_prefix(
     chain: &str,
     root_type: ResolvedType,
     has_blocking_tail: &dyn Fn(&str) -> bool,
-) -> Option<(bool, String, usize)> {
+) -> Option<(bool, String, Option<String>, usize)> {
     // Exotic syntax (leading whitespace, dereference, `::`, generics/index containing dots):
     // fall back to exact prefix resolution so edge cases stay 100% identical.
     if trim_fast(chain) != chain
@@ -825,14 +1068,22 @@ pub(crate) fn find_external_or_generated_prefix(
                         prefix,
                         false,
                     );
-                    if let ResolvedType::External { is_stdlib, origin } = ty {
-                        return (!has_blocking_tail(suffix)).then_some((is_stdlib, origin, idx));
+                    if let ResolvedType::External {
+                        is_stdlib,
+                        origin,
+                        member,
+                    } = ty
+                    {
+                        return (!has_blocking_tail(suffix))
+                            .then_some((is_stdlib, origin, member, idx));
                     }
                     if let ResolvedType::Internal(inner) = ty
                         && index.is_generated_reference(file_id, &inner.ids)
                     {
                         return (!has_blocking_tail(suffix))
-                            .then(|| (false, format!("generated::{}", inner.name), idx));
+                            .then(|| generated_prefix_target(&inner, suffix))
+                            .flatten()
+                            .map(|(is_stdlib, origin, member)| (is_stdlib, origin, member, idx));
                     }
                 }
                 _ => {}
@@ -903,7 +1154,8 @@ pub(crate) fn find_external_or_generated_prefix(
                 current,
                 ResolvedType::External {
                     is_stdlib: _,
-                    origin: _
+                    origin: _,
+                    member: _
                 }
             )
             .then(|| {
@@ -927,14 +1179,22 @@ pub(crate) fn find_external_or_generated_prefix(
         if let Some(dot_rel) = chain.get(cursor..).and_then(|rest| rest.find('.')) {
             let dot_idx = cursor.saturating_add(dot_rel);
             let suffix = chain.get(dot_idx..).unwrap_or_default();
-            if let ResolvedType::External { is_stdlib, origin } = current {
-                return (!has_blocking_tail(suffix)).then_some((is_stdlib, origin, dot_idx));
+            if let ResolvedType::External {
+                is_stdlib,
+                origin,
+                member,
+            } = current
+            {
+                return (!has_blocking_tail(suffix))
+                    .then_some((is_stdlib, origin, member, dot_idx));
             }
             if let ResolvedType::Internal(inner) = &current
                 && index.is_generated_reference(file_id, &inner.ids)
             {
                 return (!has_blocking_tail(suffix))
-                    .then(|| (false, format!("generated::{}", inner.name), dot_idx));
+                    .then(|| generated_prefix_target(inner, suffix))
+                    .flatten()
+                    .map(|(is_stdlib, origin, member)| (is_stdlib, origin, member, dot_idx));
             }
         }
 
@@ -944,6 +1204,53 @@ pub(crate) fn find_external_or_generated_prefix(
         }
     }
     None
+}
+
+/// Resolves a generated prefix's `(is_stdlib, origin, member)` without leaking `#gen:` wrapper
+/// markers into external chain origins.
+fn generated_prefix_target(
+    inner: &InternalType,
+    suffix: &str,
+) -> Option<(bool, String, Option<String>)> {
+    let Some(spec) = inner.name.strip_prefix(generated::WRAPPED_PREFIX) else {
+        return Some((false, format!("generated::{}", inner.name), None));
+    };
+    let next_member = trim_start_fast(suffix.trim_start_matches('.'))
+        .split(['(', '.', '[', '<', ':'])
+        .next()
+        .unwrap_or("");
+    let mut rest = spec;
+    while let Some((layer, inner_spec)) = generated::split_layer(rest) {
+        if layer.transparent
+            && !next_member.is_empty()
+            && layer.yield_of(next_member) == generated::Yield::Opaque
+        {
+            rest = inner_spec;
+            continue;
+        }
+        if !next_member.is_empty()
+            && matches!(
+                layer.yield_of(next_member),
+                generated::Yield::Inner { extra_slots: _ }
+            )
+        {
+            return None;
+        }
+        return Some((
+            layer.is_stdlib,
+            layer.origin.to_owned(),
+            Some(layer.type_name.to_owned()),
+        ));
+    }
+    match generated::target_of(rest) {
+        generated::Target::Name(name) if !name.is_empty() => {
+            Some((false, format!("generated::{name}"), None))
+        }
+        generated::Target::Message(_)
+        | generated::Target::Builtin
+        | generated::Target::Name(_)
+        | generated::Target::Nothing => None,
+    }
 }
 
 /// `be_u8.map(..).parse(input)` on a Rust fn item (`src/number/complete.rs`): the root
@@ -1021,6 +1328,10 @@ fn resolve_tuple_payload_binding(
 )]
 #[expect(
     clippy::too_many_lines,
+    reason = "ordered fallbacks for every root segment shape"
+)]
+#[expect(
+    clippy::cognitive_complexity,
     reason = "ordered fallbacks for every root segment shape"
 )]
 fn resolve_root_segment(
@@ -1128,7 +1439,13 @@ fn resolve_root_segment(
         0,
         depth,
     ) {
-        return call_ret;
+        return call_segment_value(
+            index,
+            registry,
+            (file_id, enclosing_callable, call_span),
+            (base_seg, segment, call_ret),
+            depth,
+        );
     }
 
     // Local/parameter bindings shadow package imports of the same name (e.g. `digest` param vs
@@ -1168,6 +1485,28 @@ fn resolve_root_segment(
             {
                 return classify_type_expr(index, registry, ty_file, &ty);
             }
+            // `ps[0]` after `ps = o.getPets()` indexes what the call returns: `o.getPets()[0]`,
+            // whose declared return type keeps its type arguments.
+            if let BindingSource::CallReturn {
+                expr,
+                return_index: 0,
+            }
+            | BindingSource::FieldAccess { expr } = &binding.source
+                && expr.ends_with(')')
+            {
+                let element = resolve_expr_type(
+                    index,
+                    registry,
+                    binding.file_id,
+                    binding.enclosing_callable,
+                    binding.span,
+                    &format!("{expr}{suffix}"),
+                    depth.saturating_add(1),
+                );
+                if element != ResolvedType::Unknown {
+                    return element;
+                }
+            }
             let base_ty = resolve_binding_cached(
                 index,
                 registry,
@@ -1203,9 +1542,19 @@ fn resolve_root_segment(
                     (&owner_params, &internal.type_args),
                 );
             }
+            // `groups[k]` on `groups = defaultdict(list)`: an element, never the container.
+            if index_groups(suffix).is_some_and(|elements| elements > 0)
+                && index_reads_declared_element(index, registry, file_id)
+            {
+                return indexed_binding_value(index, registry, binding, (suffix, &base_ty), depth);
+            }
+            // `nodes[i]` on `nodes = el.querySelectorAll(..)`: an element, never the list.
+            if let Some(element) = library_element(index, registry, file_id, (suffix, &base_ty)) {
+                return element;
+            }
             return base_ty;
         }
-        return resolve_binding_cached(
+        let resolved = resolve_binding_cached(
             index,
             registry,
             binding.file_id,
@@ -1214,6 +1563,7 @@ fn resolve_root_segment(
             binding,
             depth.saturating_add(1),
         );
+        return with_arm_alternatives((index, registry), call_span, binding, resolved, depth);
     }
 
     if !is_path
@@ -1233,9 +1583,12 @@ fn resolve_root_segment(
     // record), never the external `std::io` module, which only a `::` path reaches; an
     // imported function called bare (`service_fn(hello)`) or a workspace item (`FLAGS.iter()`
     // on an imported static) is still the import.
+    // The adapter's alias for a written path (`std__net__TcpListener` for
+    // `std::net::TcpListener::bind()` in a chain) is that path, not a value.
     let value_root = !is_path
         && marks_path_qualifiers(index, file_id)
         && !contains_double_colon(segment)
+        && !base_seg.contains("__")
         && !segment
             .get(base_seg.len()..)
             .is_some_and(|rest| rest.starts_with('('));
@@ -1247,17 +1600,37 @@ fn resolve_root_segment(
             imp,
             ResolvedType::External {
                 is_stdlib: _,
-                origin: _
+                origin: _,
+                member: _
             }
         ))
     {
+        if !segment.ends_with(')')
+            && let ResolvedType::External {
+                is_stdlib: true,
+                origin,
+                member: Some(mem),
+            } = &imp
+            && !mem.contains('.')
+        {
+            let module = ResolvedType::External {
+                is_stdlib: true,
+                origin: origin.clone(),
+                member: None,
+            };
+            if external_member_return(index, registry, file_id, &module, (mem.as_str(), 0))
+                == Some(ResolvedType::Builtin)
+            {
+                return ResolvedType::Builtin;
+            }
+        }
         return imp;
     }
 
     if let Some(binding) = cached_binding.get_or_compute(|| {
         find_binding_in_scope(index, file_id, enclosing_callable, call_span, base_seg)
     }) {
-        return resolve_binding_cached(
+        let resolved = resolve_binding_cached(
             index,
             registry,
             binding.file_id,
@@ -1266,6 +1639,23 @@ fn resolve_root_segment(
             binding,
             depth.saturating_add(1),
         );
+        // `TABLE[k]` on a module-level `TABLE: dict[str, T]`: an element of it.
+        if let Some(suffix) = segment.get(base_seg.len()..)
+            && index_groups(suffix).is_some_and(|elements| elements > 0)
+            && index_reads_declared_element(index, registry, file_id)
+        {
+            return indexed_binding_value(index, registry, binding, (suffix, &resolved), depth);
+        }
+        return resolved;
+    }
+
+    // A name the file neither binds nor imports that a workspace file defines on the
+    // runtime's global object (`window.Model = ..`): that global.
+    if !is_path
+        && base_seg == segment
+        && let Some(global) = globals::workspace_global(index, registry, file_id, base_seg, depth)
+    {
+        return global;
     }
 
     let file = index.files.get(file_id.idx());
@@ -1280,7 +1670,19 @@ fn resolve_root_segment(
         return ResolvedType::External {
             is_stdlib: true,
             origin: base_seg.to_owned(),
+            member: None,
         };
+    }
+    // A builtin class named as a receiver (Python `object.__setattr__(self, ..)`,
+    // `Exception.__init__(self, msg)`): its methods are the language's own.
+    if !value_root
+        && adapter.is_some_and(|lang| lang.is_builtin_type(base_seg))
+        && !matches!(
+            index.lookup_type(file_id, base_seg),
+            TypeLookup::Found(_) | TypeLookup::External { import_path: _ }
+        )
+    {
+        return ResolvedType::Builtin;
     }
 
     let mut resolved = classify_type_expr(index, registry, file_id, base_seg);
@@ -1296,7 +1698,8 @@ fn resolve_root_segment(
             resolved,
             ResolvedType::External {
                 is_stdlib: _,
-                origin: _
+                origin: _,
+                member: _
             }
         )
     {
@@ -1384,6 +1787,15 @@ fn advance_step(
                     );
                 }
             }
+            if is_call
+                && depth < 8
+                && let Some(binding) = scope_global_binding(index, dir, name)
+                && !binding.name.starts_with('{')
+                && let Some(ret) =
+                    global_binding_call_return(index, registry, binding, (step, name), 0, depth)
+            {
+                return ret;
+            }
             // Package type (`base.Kind(x)` conversion or `mod.Type` namespace/static receiver).
             let ids = scope_types_named(index, dir, name);
             if !ids.is_empty() {
@@ -1399,11 +1811,40 @@ fn advance_step(
             let owner = inner.name.as_str();
             let owner_type_args = &inner.type_args;
             let ids = &inner.ids;
+            // A link on a generated type (`u.GetAddr().GetCity()` on a proto message) has the
+            // type the generator gives it, as the same call bound to a local would.
+            if index.is_generated_reference(file_id, ids) {
+                if !is_call
+                    && let Some(read) =
+                        generated_member_read(index, registry, file_id, (owner, ids), name)
+                {
+                    return read;
+                }
+                if is_call
+                    && let Some(rpc_method) = inner.generated_member.as_deref()
+                    && let Some(ret) = generated_multicallable_return(
+                        index, registry, file_id, ids, rpc_method, name, 0,
+                    )
+                {
+                    return ret;
+                }
+                return generated_member_return(index, registry, file_id, (owner, ids), name, 0)
+                    .unwrap_or(ResolvedType::Unknown);
+            }
             let owner_type_params = if owner_type_args.is_empty() {
                 Vec::new()
             } else {
                 owner_type_params(index, owner, ids)
             };
+            if is_call && returns_enum_itself(index, registry, file_id, (owner, ids), name) {
+                return current.clone();
+            }
+            if is_call
+                && let Some(provided) =
+                    provided_member_return(index, registry, file_id, (owner, ids), name)
+            {
+                return provided;
+            }
             if is_call {
                 if let Some((ret_file, ret)) = method_return_with_args(
                     index,
@@ -1430,6 +1871,7 @@ fn advance_step(
                             ids: ids.clone(),
                             type_args: owner_type_args.clone(),
                             wrappers: Vec::new(),
+                            generated_member: None,
                         }));
                     }
                     let promoted = promoted_type_context(
@@ -1503,6 +1945,42 @@ fn advance_step(
                         }
                     }
                 }
+                // A method promoted from an embedded external type (Go `struct {
+                // http.ResponseWriter }`, `w.Header()`): its result is that type's, named by
+                // the call ([`external_member`]), as for a value of the embedded type.
+                let adapter = index
+                    .files
+                    .get(file_id.idx())
+                    .and_then(|file| registry.by_id(file.language_id));
+                if let MethodLookup::ExternalEmbed {
+                    import_path,
+                    type_name,
+                } = adapter.map_or_else(
+                    || index.find_type_methods(ids, name, 0),
+                    |lang| {
+                        index.find_type_methods_matching(ids, name, 0, &|base, method| {
+                            lang.external_base_member(base, method)
+                        })
+                    },
+                ) {
+                    let is_stdlib = adapter.is_some_and(|lang| lang.is_stdlib_import(&import_path));
+                    let cleaned = clean_type_path(&type_name);
+                    let short = cleaned.rsplit('.').next().unwrap_or(&cleaned).to_owned();
+                    let embedded = ResolvedType::External {
+                        is_stdlib,
+                        origin: import_path,
+                        member: Some(short),
+                    };
+                    // A promoted library method whose result the adapter knows (Go
+                    // `w.Header()` through an embedded `http.ResponseWriter`).
+                    if is_call
+                        && let Some(known) =
+                            external_member_return(index, registry, file_id, &embedded, (name, 0))
+                    {
+                        return known;
+                    }
+                    return ResolvedType::Unknown;
+                }
                 // Rust fallible extension-trait combinator (`expr.context("...")?`,
                 // `expr.into_anyhow_result()?`, `expr.duped_err()?`): a method of a
                 // `Result`/`Option`-only extension trait returning its generic `T` preserves
@@ -1536,24 +2014,47 @@ fn advance_step(
             }
             if let Some((field_file, field_ty)) = owner_field(index, owner, ids, name, file_id) {
                 let read = if indexed {
-                    step.get(name.len()..)
-                        .and_then(|suffix| indexed_type_text(index, field_file, field_ty, suffix))
+                    let suffix = step.get(name.len()..).unwrap_or_default();
+                    let element = indexed_type_text(index, field_file, field_ty.clone(), suffix);
+                    // `self.box[0]` on a field whose class declares `__getitem__`.
+                    if element.is_none()
+                        && index_groups(suffix) == Some(1)
+                        && index_reads_declared_element(index, registry, file_id)
+                    {
+                        let whole =
+                            substituted(field_file, &field_ty, &owner_type_params, owner_type_args);
+                        return subscripted_value(index, registry, file_id, &whole);
+                    }
+                    element
                 } else {
                     Some((field_file, field_ty))
                 };
+                // A field declared as a bare type parameter whose declared type is erased to
+                // its bound (Java `T current` under `T extends Entity`) records the parameter
+                // as `<name>#param`: with type arguments bound to it (`Repo extends
+                // Base<User>`, a `Base<Order>` receiver) the field holds the argument.
+                let param_ty = (!indexed)
+                    .then(|| owner_field(index, owner, ids, &format!("{name}#param"), file_id))
+                    .flatten();
                 // A named type's definition never names the owner's type parameters.
                 let resolved = read.map_or(ResolvedType::Unknown, |(ty_file, ty)| {
                     if ty_file == field_file {
-                        match promoted_type_context(
+                        let (params, args) = promoted_type_context(
                             index,
                             ids,
                             (&owner_type_params, owner_type_args),
                             PromotedMember::Field(name),
                             0,
-                        ) {
-                            Some((params, args)) => substituted(ty_file, &ty, &params, &args),
-                            None => substituted(ty_file, &ty, &owner_type_params, owner_type_args),
-                        }
+                        )
+                        .unwrap_or_else(|| (owner_type_params.clone(), owner_type_args.to_owned()));
+                        let bound = param_ty
+                            .as_ref()
+                            .filter(|_| !args.is_empty())
+                            .map(|(param_file, param)| {
+                                substituted(*param_file, param, &params, &args)
+                            })
+                            .filter(|found| matches!(found, ResolvedType::Internal(_)));
+                        bound.unwrap_or_else(|| substituted(ty_file, &ty, &params, &args))
                     } else {
                         substituted(ty_file, &ty, &[], &[])
                     }
@@ -1565,8 +2066,9 @@ fn advance_step(
                 if !indexed
                     && name.ends_with("#elem")
                     && let ResolvedType::External {
-                        is_stdlib: _,
                         origin,
+                        is_stdlib: _,
+                        member: _,
                     } = &resolved
                     && matches!(
                         origin.rsplit(['.', ':']).next().unwrap_or(origin.as_str()),
@@ -1584,6 +2086,29 @@ fn advance_step(
                             | "BTreeSet"
                             | "slice"
                     )
+                    // A collection of collections (`Vec<Vec<T>>`) yields the inner collection.
+                    && !owner_field(index, owner, ids, name.trim_end_matches("#elem"), file_id)
+                        .is_some_and(|(_, outer)| {
+                            let base = outer.split('<').next().unwrap_or(outer.as_str());
+                            matches!(
+                                base.strip_suffix("#ext")
+                                    .unwrap_or(base)
+                                    .rsplit(['.', ':'])
+                                    .next()
+                                    .unwrap_or(base),
+                                "Vec"
+                                    | "VecDeque"
+                                    | "slice"
+                                    | "HashMap"
+                                    | "BTreeMap"
+                                    | "HashSet"
+                                    | "BTreeSet"
+                                    | "FxHashMap"
+                                    | "FxHashSet"
+                                    | "IndexMap"
+                                    | "IndexSet"
+                            )
+                        })
                     && let Some((inner_file, inner_ty)) =
                         owner_field(index, owner, ids, &format!("{name}#elem"), file_id)
                 {
@@ -1598,7 +2123,17 @@ fn advance_step(
                 }
                 return resolved;
             }
-            let field_val = field_value_type(index, registry, ids, name, depth);
+            // `self.groups[k]` on a field typed by its value: an element of it, where only
+            // a declaration types an index.
+            let element_suffix =
+                indexed
+                    .then(|| step.get(name.len()..))
+                    .flatten()
+                    .filter(|suffix| {
+                        index_groups(suffix).is_some_and(|elements| elements > 0)
+                            && index_reads_declared_element(index, registry, file_id)
+                    });
+            let field_val = field_value_type(index, registry, ids, (name, element_suffix), depth);
             if field_val != ResolvedType::Unknown {
                 return field_val;
             }
@@ -1633,11 +2168,88 @@ fn advance_step(
         }
         // A method of an external type returns a type the workspace never declares, so the
         // chain stops being typed here rather than staying on the receiver's type.
+        // A workspace extension trait in scope may give it its return type
+        // (`impl SliceExt for [T]` then `v.par_chunks_mut()`).
         ResolvedType::External {
             is_stdlib: _,
-            origin: _,
-        } if step.contains('(') && !external_ids_name_packages(index, file_id) => {
-            ResolvedType::Unknown
+            origin,
+            member,
+        } if step.contains('(') => {
+            if member.is_none()
+                && !index.generated_types.is_empty()
+                && let Some(file) = index.files.get(file_id.idx())
+            {
+                let alias = file
+                    .imports
+                    .iter()
+                    .find(|import| import.path == *origin)
+                    .map_or_else(
+                        || origin.rsplit(['/', ':', '.']).next().unwrap_or(origin),
+                        |import| {
+                            import
+                                .alias
+                                .as_deref()
+                                .or(import.symbol.as_deref())
+                                .unwrap_or_else(|| {
+                                    import
+                                        .path
+                                        .rsplit(['/', ':', '.'])
+                                        .next()
+                                        .unwrap_or(&import.path)
+                                })
+                        },
+                    );
+                if let Some(generated) =
+                    generated_function_return(index, registry, file_id, &format!("{alias}.{name}"))
+                {
+                    return generated;
+                }
+            }
+            if let Some(known) =
+                external_member_return(index, registry, file_id, current, (name, 0))
+            {
+                // An array the library returns (Java `s.split(",")` is a `String[]`): an
+                // index reads its element (`s.split(",")[0]`), and the array itself has no
+                // methods the table knows.
+                if let ResolvedType::External {
+                    is_stdlib,
+                    origin: known_origin,
+                    member: None,
+                } = &known
+                    && let Some(element) = known_origin.strip_suffix("[]")
+                {
+                    return if step.ends_with(']') && !element.ends_with("[]") {
+                        ResolvedType::External {
+                            is_stdlib: *is_stdlib,
+                            origin: element.to_owned(),
+                            member: None,
+                        }
+                    } else {
+                        ResolvedType::Unknown
+                    };
+                }
+                // `el.querySelectorAll(..)[0]`: an element of the collection returned.
+                if let Some(open) = step.rfind(')')
+                    && let Some(suffix) = step.get(open.saturating_add(1)..)
+                    && let Some(element) =
+                        library_element(index, registry, file_id, (suffix, &known))
+                {
+                    return element;
+                }
+                return known;
+            }
+            in_scope_rust_trait_method_return(
+                index,
+                file_id,
+                name,
+                arity,
+                0,
+                !written_type_args(file_id, step).is_empty(),
+            )
+            .filter(|(_, ret)| clean_type_path(ret) != "Self")
+            .map_or(ResolvedType::Unknown, |(ret_file, ret)| {
+                classify_type_expr(index, registry, ret_file, &ret)
+            })
         }
         // A step through a union may reach any member's field or method: the value is one of
         // what the members' steps give, and an untyped member's step is untyped.
@@ -1651,6 +2263,7 @@ fn advance_step(
                 | ResolvedType::External {
                     is_stdlib: _,
                     origin: _,
+                    member: _,
                 }
                 | ResolvedType::Builtin
                 | ResolvedType::InterfaceLiteral(_)
@@ -1659,14 +2272,556 @@ fn advance_step(
             })
             .reduce(either_type)
             .unwrap_or(ResolvedType::Unknown),
+        // A field of an external value: typed by the adapter (Go `r.URL`), else a module's
+        // member named by its path (`os.path`, [`external_step`]).
         ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
+        } => external_step(index, registry, file_id, current, step),
+        ResolvedType::Builtin | ResolvedType::InterfaceLiteral(_) | ResolvedType::Unknown => {
+            current.clone()
         }
-        | ResolvedType::Builtin
-        | ResolvedType::InterfaceLiteral(_)
-        | ResolvedType::Unknown => current.clone(),
     }
+}
+
+/// The external value reached from `current` (an external value) through its field or method
+/// `step` (`os` then `path`, `rw` of type `http.ResponseWriter` then `Header()`): the same
+/// origin, with `step`'s name appended to its member path, which names the boundary of a call
+/// on it (`ext::os.path.join`, `ext::net/http.ResponseWriter.Header.Get`) rather than
+/// collapsing it into the origin's own function (`ext::net/http.Get`). A step the chain
+/// splitter marks (`items#elem`) or that is no plain name leaves `current` as it is.
+pub(crate) fn external_member(current: &ResolvedType, step: &str) -> ResolvedType {
+    let ResolvedType::External {
+        is_stdlib,
+        origin,
+        member,
+    } = current
+    else {
+        return current.clone();
+    };
+    let name =
+        trim_fast(step.split(['(', '[', '<']).next().unwrap_or(step)).trim_end_matches(['?', '!']);
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+    {
+        return current.clone();
+    }
+    ResolvedType::External {
+        is_stdlib: *is_stdlib,
+        origin: origin.clone(),
+        member: Some(
+            member
+                .as_deref()
+                .map_or_else(|| name.to_owned(), |path| format!("{path}.{name}")),
+        ),
+    }
+}
+
+/// The member name under which an adapter's [`Adapter::external_member_return`] table lists
+/// what one index read (`nodes[i]`) of a library collection gives: `("NodeList",
+/// "__getitem__", "Element")`; an empty type for a collection whose elements it cannot name
+/// (`Array`).
+const INDEX_READ_MEMBER: &str = "__getitem__";
+
+/// What the index groups `suffix` read from the library value `value`, when the file's
+/// adapter lists the element of its collection type ([`INDEX_READ_MEMBER`]): that element,
+/// or [`ResolvedType::Unknown`] for a listed collection whose elements are untyped. `None`
+/// when `value` is no library value, nothing is indexed, or the adapter lists nothing, so
+/// the caller keeps its own answer.
+fn library_element(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (suffix, value): (&str, &ResolvedType),
+) -> Option<ResolvedType> {
+    if !matches!(
+        value,
+        ResolvedType::External {
+            is_stdlib: _,
+            origin: _,
+            member: _,
+        }
+    ) {
+        return None;
+    }
+    let reads = index_groups(suffix).filter(|&elements| elements > 0)?;
+    let mut current = value.clone();
+    for nth in 0..reads {
+        let element = match external_member_return(
+            index,
+            registry,
+            file_id,
+            &current,
+            (INDEX_READ_MEMBER, 0),
+        ) {
+            Some(ResolvedType::External {
+                is_stdlib: _,
+                origin,
+                member: _,
+            }) if origin.is_empty() => ResolvedType::Unknown,
+            Some(element) => element,
+            None if nth == 0 => return None,
+            None => ResolvedType::Unknown,
+        };
+        if element == ResolvedType::Unknown {
+            return Some(element);
+        }
+        current = element;
+    }
+    Some(current)
+}
+
+/// The return slot `slot` of a call of `method` on the external value `current`, when the
+/// file's adapter knows it ([`Adapter::external_member_return`]): `current` itself for
+/// `"Self"`, else the named library type. The owner asked about is `current`'s type (its
+/// single-segment member, or the origin when it names the type) or, for a module, its path; a
+/// value reached through an unknown member path (`Header.Get`) has none.
+fn external_member_return(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    current: &ResolvedType,
+    (method, slot): (&str, usize),
+) -> Option<ResolvedType> {
+    let ResolvedType::External {
+        is_stdlib,
+        origin,
+        member,
+    } = current
+    else {
+        return None;
+    };
+    let adapter = index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id))?;
+    // Go names a type by its package path (`net/http.Request`), as an earlier answer spells
+    // it: two packages often declare a type of one name (`text/template` and
+    // `html/template`, `log` and `log/slog`), whose members differ.
+    let qualified;
+    let owner = match member.as_deref() {
+        Some(path) if path.contains('.') => return None,
+        Some(ty) if adapter.id() == "go" => {
+            qualified = format!("{origin}.{ty}");
+            qualified.as_str()
+        }
+        Some(ty) => ty,
+        None => origin.as_str(),
+    };
+    let ret = adapter.external_member_return(*is_stdlib, owner, method, slot)?;
+    if ret == "Self" {
+        return Some(current.clone());
+    }
+    if ret == BUILTIN_RETURN {
+        return Some(ResolvedType::Builtin);
+    }
+    Some(ResolvedType::External {
+        is_stdlib: true,
+        origin: ret.to_owned(),
+        member: None,
+    })
+}
+
+/// The value of the member `step` (written after `before` in its chain) of a library value
+/// of the type `origin`, as the file's adapter types it from the value's declared type text
+/// `declared` and the link's own argument types ([`Adapter::library_member_type`]), with the
+/// type text of that value and the file whose names it is written in. `None` when the
+/// adapter does not know, and for an array (which has no such members). An indexed call
+/// (`toArray()[0]`) is an element of the array the call returns.
+fn library_member(
+    (index, registry): (&Workspace, &Registry),
+    (file_id, call_span): (FileId, Span),
+    (origin, declared): (&str, Option<&(FileId, String)>),
+    (before, step): (&str, &str),
+) -> Option<(ResolvedType, (FileId, String))> {
+    let adapter = index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id))?;
+    let indexed = step
+        .strip_suffix(']')
+        .and_then(|open| open.rfind('['))
+        .and_then(|at| step.get(..at))
+        .map(trim_end_fast)
+        .filter(|call| call.ends_with(')'));
+    if indexed.is_none() && step.ends_with(']') {
+        return None;
+    }
+    let (text_file, member) = library_member_text(
+        (index, registry),
+        (file_id, call_span),
+        (origin, declared),
+        (before, indexed.unwrap_or(step)),
+    )?;
+    let text = if indexed.is_some() {
+        member.strip_suffix("[]")?.to_owned()
+    } else {
+        member
+    };
+    if text.ends_with(']') {
+        return None;
+    }
+    // A type the library data names by its own path (`java.util.stream.Stream<..>`) is
+    // that library type, which no file need import; any other is written in `text_file`.
+    let head = trim_fast(text.split(['<', '[']).next().unwrap_or(&text));
+    let value = if adapter.is_stdlib_import(head) {
+        ResolvedType::External {
+            is_stdlib: true,
+            origin: head.to_owned(),
+            member: None,
+        }
+    } else {
+        classify_type_expr(index, registry, text_file, &text)
+    };
+    (value != ResolvedType::Unknown).then_some((value, (text_file, text)))
+}
+
+/// The type text of the member `step` of a library value, as [`library_member`] asks the
+/// adapter for it: an array's included (`java.lang.reflect.Field[]`).
+fn library_member_text(
+    (index, registry): (&Workspace, &Registry),
+    (file_id, call_span): (FileId, Span),
+    (origin, declared): (&str, Option<&(FileId, String)>),
+    (before, step): (&str, &str),
+) -> Option<(FileId, String)> {
+    if step.ends_with(']') {
+        return None;
+    }
+    let adapter = index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id))?;
+    // Only a library type the adapter has data on.
+    if adapter.library_subtype(origin, origin) != Some(true) {
+        return None;
+    }
+    let name = trim_fast(step.split(['(', '<']).next()?);
+    // The link's own call site, when every call of that link in the span agrees on its
+    // arguments: one entry per argument, typed where the call site records types, an
+    // argument written as a chain typed here, and a lambda with what it returns.
+    let link = step
+        .contains('(')
+        .then(|| infer::chain_link_call(index, (file_id, call_span), (before, name)))
+        .flatten();
+    let owned_args: Option<Vec<Option<String>>> =
+        link.and_then(|call| infer::call_arg_texts(index, registry, call, infer::ArgTexts::Full));
+    let args: Option<Vec<Option<&str>>> = owned_args
+        .as_ref()
+        .map(|types| types.iter().map(Option::as_deref).collect());
+    let (text_file, receiver) =
+        declared.map_or((file_id, origin), |(file, text)| (*file, text.as_str()));
+    let text = adapter.library_member_type(origin, receiver, step, args.as_deref())?;
+    Some((text_file, text))
+}
+
+/// Whether the walk of the chain `trimmed` goes on from the library value `current` (declared
+/// as `declared`) through its member `next`, written after `cursor`: the adapter types that
+/// member ([`library_member`]), where the walk otherwise stops at a library value.
+fn types_next_member(
+    (index, registry): (&Workspace, &Registry),
+    scope: (FileId, Span),
+    (current, declared): (&ResolvedType, Option<&(FileId, String)>),
+    (trimmed, cursor): (&str, usize),
+    next: Option<&&str>,
+) -> bool {
+    let (
+        ResolvedType::External {
+            is_stdlib: true,
+            origin,
+            member: None,
+        },
+        Some(step),
+    ) = (current, next)
+    else {
+        return false;
+    };
+    let step_at = trimmed
+        .get(cursor..)
+        .and_then(|rest| rest.find(*step))
+        .map_or(cursor, |at| cursor.saturating_add(at));
+    let before = trimmed.get(..step_at).unwrap_or_default();
+    library_member((index, registry), scope, (origin, declared), (before, step)).is_some()
+}
+
+/// One step of a chain on the library value `current`, typed by [`library_member`] from the
+/// value's declared type text `declared`: read first, for the chain's `root`, from the
+/// root's declaration, and replaced by the member's own on success.
+fn library_value_member(
+    (index, registry): (&Workspace, &Registry),
+    scope: (FileId, Option<CallableId>, Span),
+    (current, declared): (&ResolvedType, &mut Option<(FileId, String)>),
+    root: Option<&str>,
+    (before, step): (&str, &str),
+    depth: u8,
+) -> Option<ResolvedType> {
+    let ResolvedType::External {
+        is_stdlib: true,
+        origin,
+        member: None,
+    } = current
+    else {
+        return None;
+    };
+    if let Some(first) = root {
+        let next_depth = depth.saturating_add(1);
+        *declared = declared_type_text(index, registry, scope, first, next_depth)
+            .or_else(|| returned_type_text(index, registry, scope, (first, 0), next_depth));
+    }
+    let (file_id, _, call_span) = scope;
+    let (value, text) = library_member(
+        (index, registry),
+        (file_id, call_span),
+        (origin, declared.as_ref()),
+        (before, step),
+    )?;
+    *declared = Some(text);
+    Some(value)
+}
+
+/// What a chain step gave (`advanced`), with the declared type text that describes it when
+/// it is a library value: for a member of the workspace value `current`, what the member is
+/// declared as; for one `current`'s type has only through a library supertype, which the
+/// walk leaves untyped, what the supertype gives ([`inherited_library_member`]).
+fn member_of_workspace_value(
+    (index, registry): (&Workspace, &Registry),
+    (file_id, call_span): (FileId, Span),
+    (current, advanced): (&ResolvedType, ResolvedType),
+    (before, step, arity): (&str, &str, Option<u32>),
+    has_next: bool,
+) -> (ResolvedType, Option<(FileId, String)>) {
+    let ResolvedType::Internal(inner) = current else {
+        return (advanced, None);
+    };
+    if advanced == ResolvedType::Unknown {
+        return inherited_library_member(
+            (index, registry),
+            (file_id, call_span),
+            inner,
+            (before, step),
+        )
+        .map_or((advanced, None), |(value, text)| (value, Some(text)));
+    }
+    let library = matches!(
+        advanced,
+        ResolvedType::External {
+            is_stdlib: true,
+            origin: _,
+            member: None
+        }
+    );
+    let declared = (has_next && library)
+        .then(|| internal_member_text(index, inner, (step, arity)))
+        .flatten();
+    (advanced, declared)
+}
+
+/// [`library_member`] for a member a workspace type has only through a library supertype
+/// (`e.getMessage()` on a class extending `java.lang.RuntimeException`), typed from the
+/// supertype as its clause writes it (`extends ArrayList<String>`).
+fn inherited_library_member(
+    (index, registry): (&Workspace, &Registry),
+    (file_id, call_span): (FileId, Span),
+    inner: &InternalType,
+    (before, step): (&str, &str),
+) -> Option<(ResolvedType, (FileId, String))> {
+    let name = trim_fast(step.split(['(', '<', '[']).next()?);
+    let declared_here = if step.contains('(') {
+        !matches!(
+            index.find_type_methods(&inner.ids, name, 0),
+            MethodLookup::NotFound
+        )
+    } else {
+        index.find_type_field(&inner.ids, name, 0).is_some()
+    };
+    if declared_here {
+        return None;
+    }
+    let env: Vec<(String, String)> = owner_type_params(index, &inner.name, &inner.ids)
+        .into_iter()
+        .zip(inner.type_args.iter().map(|(_, arg)| arg.clone()))
+        .collect();
+    let mut supers = Vec::new();
+    library_supertypes((index, registry), &inner.ids, &env, 0, &mut supers);
+    // Every library supertype that has the member agrees on what it is.
+    let mut found: Option<(ResolvedType, (FileId, String))> = None;
+    for (origin, written) in &supers {
+        let Some(got) = library_member(
+            (index, registry),
+            (file_id, call_span),
+            (origin, Some(written)),
+            (before, step),
+        ) else {
+            continue;
+        };
+        match &found {
+            Some((previous, _)) if *previous != got.0 => return None,
+            Some(_) => {}
+            None => found = Some(got),
+        }
+    }
+    found
+}
+
+/// Collects into `out` the supertypes of `ids` outside the workspace (walking workspace
+/// supertypes): the library path of each, and its clause as written (with the file it is
+/// written in), where the type parameters of the types walked through stand replaced by
+/// their arguments (`env`: `extends ArrayList<T>` of a `Bag<Pet>` is an `ArrayList<Pet>`).
+fn library_supertypes(
+    (index, registry): (&Workspace, &Registry),
+    ids: &[TypeId],
+    env: &[(String, String)],
+    depth: u8,
+    out: &mut Vec<(String, (FileId, String))>,
+) {
+    if depth > 8 {
+        return;
+    }
+    for (id, decl) in ids
+        .iter()
+        .filter_map(|id| index.types.get(id.idx()).map(|decl| (id, decl)))
+    {
+        for field in decl.fields.iter().filter(|field| field.name.is_none()) {
+            let mut args: Vec<String> = Vec::new();
+            for_each_bracket_arg(&field.type_name, |arg| {
+                args.push(
+                    env.iter()
+                        .find(|(param, _)| param == arg)
+                        .map_or_else(|| arg.to_owned(), |(_, bound)| bound.clone()),
+                );
+            });
+            let origin = match index.lookup_type(decl.file_id, &field.type_name) {
+                TypeLookup::Found(bases) => {
+                    for base in bases.into_iter().filter(|base| base != id) {
+                        let Some(base_decl) = index.types.get(base.idx()) else {
+                            continue;
+                        };
+                        let base_env: Vec<(String, String)> = base_decl
+                            .type_params
+                            .iter()
+                            .map(|param| type_param_name(param).to_owned())
+                            .zip(args.iter().cloned())
+                            .collect();
+                        library_supertypes(
+                            (index, registry),
+                            &[base],
+                            &base_env,
+                            depth.saturating_add(1),
+                            out,
+                        );
+                    }
+                    continue;
+                }
+                TypeLookup::External { import_path } => import_path,
+                TypeLookup::NotFound => {
+                    let ResolvedType::External {
+                        is_stdlib: _,
+                        origin,
+                        member: None,
+                    } = classify_type_expr(index, registry, decl.file_id, &field.type_name)
+                    else {
+                        continue;
+                    };
+                    origin
+                }
+            };
+            let head = trim_fast(
+                field
+                    .type_name
+                    .split(['<', '['])
+                    .next()
+                    .unwrap_or(&field.type_name),
+            );
+            let written = if args.is_empty() {
+                field.type_name.clone()
+            } else {
+                format!("{head}<{}>", args.join(", "))
+            };
+            out.push((origin, (decl.file_id, written)));
+        }
+    }
+}
+
+/// The declared type text of the member `step` of the workspace type `inner` (a method's
+/// return type, or a field's type), with `inner`'s type arguments in place of its type
+/// parameters, and the type arguments `step` writes for a generic method in place of the
+/// method's own.
+fn internal_member_text(
+    index: &Workspace,
+    inner: &InternalType,
+    (step, arity): (&str, Option<u32>),
+) -> Option<(FileId, String)> {
+    let found = owner_member_text(index, inner, (step, arity))?;
+    Some(infer::with_method_type_args(
+        index,
+        inner,
+        (step, arity),
+        found,
+    ))
+}
+
+/// [`internal_member_text`] before a generic method's own type arguments are applied.
+fn owner_member_text(
+    index: &Workspace,
+    inner: &InternalType,
+    (step, arity): (&str, Option<u32>),
+) -> Option<(FileId, String)> {
+    let name = trim_fast(step.split(['(', '<', '[']).next()?);
+    let (decl_file, text) = if step.contains('(') {
+        method_return(index, (&inner.name, &inner.ids), name, arity, 0)?
+    } else {
+        index.find_type_field(&inner.ids, name, 0)?
+    };
+    let own_params = owner_type_params(index, &inner.name, &inner.ids);
+    // A method a generic supertype declares is written in that supertype's type parameters,
+    // bound by the supertype clauses on the way to it: `List<T> all()` of `Base<T>`, on a
+    // `Repo extends Base<User>`, is a `List<User>`.
+    let inherited = step
+        .contains('(')
+        .then(|| {
+            let MethodLookup::Found(found) = index.find_type_methods(&inner.ids, name, 0) else {
+                return None;
+            };
+            let callable = index.callables.get(found.first()?.idx())?;
+            let TypeLookup::Found(owners) =
+                index.lookup_type(callable.file_id, callable.owner_type.as_deref()?)
+            else {
+                return None;
+            };
+            let owner = *owners.iter().find(|id| !inner.ids.contains(id))?;
+            let env: Vec<(String, String)> = own_params
+                .iter()
+                .cloned()
+                .zip(inner.type_args.iter().map(|(_, arg)| arg.clone()))
+                .collect();
+            let args = supertype_args(index, &inner.ids, owner, &env, 0)?;
+            let params: Vec<String> = index
+                .types
+                .get(owner.idx())?
+                .type_params
+                .iter()
+                .map(|param| type_param_name(param).to_owned())
+                .collect();
+            Some((params, args))
+        })
+        .flatten();
+    let (params, args) = match inherited {
+        Some((params, args)) => (
+            params,
+            args.into_iter().map(|arg| (decl_file, arg)).collect(),
+        ),
+        None if inner.type_args.is_empty() => return Some((decl_file, text)),
+        None => (own_params, inner.type_args.clone()),
+    };
+    Some(
+        match substitute_type_params(&text, decl_file, &params, &args) {
+            Substitution::Declared(raw) => (decl_file, raw.to_owned()),
+            Substitution::Argument(arg_file, arg) => (arg_file, arg.to_owned()),
+            Substitution::Container(replaced, _) => (decl_file, replaced),
+        },
+    )
 }
 
 /// Outcome of probing [`BINDING_SOURCE_MEMO`] before resolving a binding source.
@@ -1738,7 +2893,12 @@ fn resolve_binding_cached(
     });
     match probe {
         BindingMemoProbe::Hit(found) => return found,
-        BindingMemoProbe::AlreadyOpen => return ResolvedType::Unknown,
+        BindingMemoProbe::AlreadyOpen => {
+            // Unknown only because of what is being resolved around it: nothing an
+            // inference in progress concludes from it may be kept.
+            infer::note_cut();
+            return ResolvedType::Unknown;
+        }
         BindingMemoProbe::Miss => {}
     }
 
@@ -1790,16 +2950,55 @@ fn resolve_binding_source(
                 classify_type_expr(index, registry, bound_file, &bound)
             } else {
                 let scoped = nested_in_owner(index, enclosing_callable, type_name);
-                classify_type_expr(
+                let named = classify_type_expr(
                     index,
                     registry,
                     file_id,
                     scoped.as_deref().unwrap_or(type_name),
-                )
+                );
+                if named == ResolvedType::Unknown
+                    && let Some(called) = generated_call_as_type(
+                        index,
+                        registry,
+                        (file_id, enclosing_callable, call_span),
+                        type_name,
+                        depth,
+                    )
+                {
+                    return called;
+                }
+                named
             }
         }
         BindingSource::CallReturn { expr, return_index } => {
             let ret_idx = usize::try_from(*return_index).unwrap_or(usize::MAX);
+            // A value the language's tooling injects by name (a pytest fixture) is what the
+            // function of that name returns, wherever the nearest one is defined.
+            if let Some(injected) = expr
+                .strip_suffix("()")
+                .and_then(|callee| callee.split_once('.'))
+                .and_then(|site| {
+                    injected_definition(index, registry, file_id, site, enclosing_callable)
+                })
+            {
+                // Read where it is defined, as a call written there would be (an unannotated
+                // function is typed by what it returns).
+                let callee_expr = injected.owner_type.as_deref().map_or_else(
+                    || format!("{}()", injected.name),
+                    |owner| format!("{owner}.{}()", injected.name),
+                );
+                return resolve_call_segment(
+                    index,
+                    registry,
+                    injected.file_id,
+                    None,
+                    injected.span,
+                    &callee_expr,
+                    ret_idx,
+                    depth.saturating_add(1),
+                )
+                .unwrap_or(ResolvedType::Unknown);
+            }
             let direct = resolve_call_segment(
                 index,
                 registry,
@@ -1840,6 +3039,15 @@ fn resolve_binding_source(
             depth,
         ),
         BindingSource::CollectionElem { collection } => {
+            if let Some(streamed) = generated_stream_element(
+                index,
+                registry,
+                (file_id, enclosing_callable, call_span),
+                collection,
+                depth,
+            ) {
+                return streamed;
+            }
             let python = file_language(index, file_id) == Some("python");
             if let Some(elem) = resolve_declared_element(
                 index,
@@ -1866,8 +3074,9 @@ fn resolve_binding_source(
                 );
                 if direct_elem != ResolvedType::Unknown {
                     if let ResolvedType::External {
-                        is_stdlib: _,
                         origin,
+                        is_stdlib: _,
+                        member: _,
                     } = &direct_elem
                         && !matches!(origin.as_str(), "Option" | "Result")
                         && matches!(
@@ -1917,6 +3126,20 @@ fn resolve_binding_source(
                 if iter_elem != ResolvedType::Unknown {
                     return iter_elem;
                 }
+            }
+            // TS/JS: what `await` of a `Promise<string>` yields is never the promise itself
+            // (an element no type names, such as a primitive, is unknown), nor is an element
+            // of a library collection whose element type is not written
+            // (`Object.keys(o).find(k => ..)`, `querySelectorAll(..).forEach(el => ..)`).
+            if let ResolvedType::External {
+                origin,
+                is_stdlib: true,
+                member: _,
+            } = &coll_ty
+                && (matches!(origin.as_str(), "Promise" | "PromiseLike")
+                    || js_untyped_collection(index, file_id, &coll_ty))
+            {
+                return ResolvedType::Unknown;
             }
             unwrap_collection_alias(index, registry, &coll_ty)
         }
@@ -1997,7 +3220,7 @@ fn resolve_binding_source(
             depth,
         )
         .map_or(ResolvedType::Unknown, |(decl_file, text)| {
-            classify_type_expr(index, registry, decl_file, &text)
+            infer::classify_param_text(index, registry, decl_file, &text)
         }),
     }
 }
@@ -2128,6 +3351,7 @@ fn lambda_argument_type(
                     type_args,
                     ids,
                     wrappers: _,
+                    generated_member: _,
                 } = *inner;
                 let owner_params = if type_args.is_empty() {
                     Vec::new()
@@ -2216,15 +3440,27 @@ fn lambda_argument_type(
                 let candidates = package_lambda_candidates(index, &dir, &call.callee, arg_count, 0);
                 (candidates, Vec::new(), Vec::new(), None)
             } else {
-                return library_call_param(
+                // The functional interface the library's signature gives the argument, seen
+                // from the receiver's type arguments and the other arguments; else the
+                // adapter's own reading of the chain.
+                return infer::library_lambda_param(
                     index,
                     registry,
-                    (file_id, call.enclosing_callable, span),
+                    call,
                     receiver,
-                    (&call.callee, arg_count, arg_index),
-                    param_index,
-                    depth,
-                );
+                    (arg_index, param_index),
+                )
+                .or_else(|| {
+                    library_call_param(
+                        index,
+                        registry,
+                        (file_id, call.enclosing_callable, span),
+                        receiver,
+                        (&call.callee, arg_count, arg_index),
+                        param_index,
+                        depth,
+                    )
+                });
             }
         } else {
             let candidates: Vec<_> = contextual_bare_candidates(index, file_id, call)
@@ -2240,23 +3476,41 @@ fn lambda_argument_type(
     let mut agreed: Option<((FileId, String), ResolvedType)> = None;
     for method in candidates {
         let resolved_idx = labeled_arg_index(call.arg_labels(), method, arg_index);
-        let found_param = method_param_text(index, method, resolved_idx, &owner_params, &type_args)
-            .and_then(|(param_file, param)| {
+        let found_param = method_param_text_allowing_method_vars(
+            index,
+            method,
+            resolved_idx,
+            &owner_params,
+            &type_args,
+        )
+        .and_then(|(param_file, param)| {
+            functional_param(index, registry, param_file, &param, param_index)
+        })
+        // A generic method's parameter, with what the other arguments infer for its
+        // type parameters (`Function<A, R>` as `Function<Pet, R>`).
+        .or_else(|| {
+            let (param_file, param) =
+                infer::inferred_param_text(index, registry, call, method, resolved_idx)?;
+            functional_param(index, registry, param_file, &param, param_index)
+        })
+        .or_else(|| {
+            // When earlier parameters have defaults, a trailing closure at `arg_index`
+            // binds to a later functional parameter (typically the last parameter).
+            let start = usize::try_from(resolved_idx).ok()?.saturating_add(1);
+            let mut fn_matches = (start..method.param_types.len()).filter_map(|idx| {
+                let idx_u32 = u32::try_from(idx).ok()?;
+                let (param_file, param) = method_param_text_allowing_method_vars(
+                    index,
+                    method,
+                    idx_u32,
+                    &owner_params,
+                    &type_args,
+                )?;
                 functional_param(index, registry, param_file, &param, param_index)
-            })
-            .or_else(|| {
-                // When earlier parameters have defaults, a trailing closure at `arg_index`
-                // binds to a later functional parameter (typically the last parameter).
-                let start = usize::try_from(resolved_idx).ok()?.saturating_add(1);
-                let mut fn_matches = (start..method.param_types.len()).filter_map(|idx| {
-                    let idx_u32 = u32::try_from(idx).ok()?;
-                    let (param_file, param) =
-                        method_param_text(index, method, idx_u32, &owner_params, &type_args)?;
-                    functional_param(index, registry, param_file, &param, param_index)
-                });
-                let only = fn_matches.next()?;
-                fn_matches.next().is_none().then_some(only)
             });
+            let only = fn_matches.next()?;
+            fn_matches.next().is_none().then_some(only)
+        });
         let Some(mut found) = found_param else {
             continue;
         };
@@ -2286,7 +3540,18 @@ fn lambda_argument_type(
             .map(|param| type_param_name(param).to_owned())
             .collect();
         if mentions_type_param(&found.1, &unsubstituted_method_params) {
-            continue;
+            // A function type written in place (`func(x: T) void`) still names the method's
+            // type parameter: what the other arguments infer for it, when the adapter infers.
+            let Some(inferred) =
+                infer::inferred_param_text(index, registry, call, method, resolved_idx)
+                    .and_then(|(param_file, param)| {
+                        functional_param(index, registry, param_file, &param, param_index)
+                    })
+                    .filter(|(_, text)| !mentions_type_param(text, &unsubstituted_method_params))
+            else {
+                continue;
+            };
+            found = inferred;
         }
         if found.1 == "Self.Item#assoc" {
             let receiver = receiver_opt?;
@@ -2424,6 +3689,7 @@ fn contextual_outer_candidates<'ws>(
             | ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _,
             }
             | ResolvedType::Union(_)
             | ResolvedType::Builtin
@@ -2453,6 +3719,7 @@ fn contextual_outer_candidates<'ws>(
         type_args,
         ids,
         wrappers: _,
+        generated_member: _,
     } = recv_internal?;
     let owner_params = if type_args.is_empty() {
         Vec::new()
@@ -2605,6 +3872,31 @@ fn method_param_text(
     owner_params: &[String],
     owner_args: &[(FileId, String)],
 ) -> Option<(FileId, String)> {
+    method_param_text_within(index, method, arg_index, owner_params, owner_args, false)
+}
+
+/// Like [`method_param_text`], but keeps method-level type parameters (`R` in
+/// `Function<Pet, R>`) so [`lambda_argument_type`] can extract a concrete lambda parameter
+/// type before checking whether that extracted parameter still mentions method type params.
+fn method_param_text_allowing_method_vars(
+    index: &Workspace,
+    method: &IndexedCallable,
+    arg_index: u32,
+    owner_params: &[String],
+    owner_args: &[(FileId, String)],
+) -> Option<(FileId, String)> {
+    method_param_text_within(index, method, arg_index, owner_params, owner_args, true)
+}
+
+/// Shared worker for [`method_param_text`] and [`method_param_text_allowing_method_vars`].
+fn method_param_text_within(
+    index: &Workspace,
+    method: &IndexedCallable,
+    arg_index: u32,
+    owner_params: &[String],
+    owner_args: &[(FileId, String)],
+    allow_method_vars: bool,
+) -> Option<(FileId, String)> {
     let at = usize::try_from(arg_index).ok()?;
     let last = method.param_types.len().checked_sub(1)?;
     let raw = if method.is_variadic && at >= last {
@@ -2625,11 +3917,15 @@ fn method_param_text(
             substituted_params.push(param_name);
         }
     }
-    let mut params: Vec<String> = method
-        .type_params
-        .iter()
-        .map(|param| type_param_name(param).to_owned())
-        .collect();
+    let mut params: Vec<String> = if allow_method_vars {
+        Vec::new()
+    } else {
+        method
+            .type_params
+            .iter()
+            .map(|param| type_param_name(param).to_owned())
+            .collect()
+    };
     if let Some(owner) = method.owner_type.as_deref() {
         for param in owner_type_params(index, owner, &[]) {
             let param_name = type_param_name(&param);
@@ -2722,6 +4018,7 @@ fn functional_param(
         ResolvedType::External {
             is_stdlib: _,
             origin: _,
+            member: _,
         }
         | ResolvedType::Builtin => {
             let adapter = index
@@ -2731,6 +4028,17 @@ fn functional_param(
             let type_text = wildcard_bound(fi);
             adapter
                 .library_lambda_param(LambdaTarget::Functional { type_text }, param_index)
+                .map(|text| (file_id, text))
+        }
+        // A function type written in place (TS `(p: Pet) => void`, lowered `func(p: Pet) void`)
+        // names no declaration: the adapter reads its parameters off the text.
+        ResolvedType::Unknown if fi.trim_start().starts_with("func(") => {
+            let adapter = index
+                .files
+                .get(file_id.idx())
+                .and_then(|file| registry.by_id(file.language_id))?;
+            adapter
+                .library_lambda_param(LambdaTarget::Functional { type_text: fi }, param_index)
                 .map(|text| (file_id, text))
         }
         ResolvedType::Package(_)
@@ -2824,6 +4132,7 @@ fn library_call_param(
             ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _
             } | ResolvedType::Builtin
         ) {
             return None;
@@ -2863,6 +4172,7 @@ fn either_type(first: ResolvedType, second: ResolvedType) -> ResolvedType {
             | ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _,
             }
             | ResolvedType::Builtin
             | ResolvedType::InterfaceLiteral(_)
@@ -2875,6 +4185,7 @@ fn either_type(first: ResolvedType, second: ResolvedType) -> ResolvedType {
                     | ResolvedType::External {
                         is_stdlib: _,
                         origin: _,
+                        member: _
                     }
             ) {
                 if !members.contains(&member) {
@@ -3189,7 +4500,7 @@ fn rust_external_stdlib_blanket_return(
     index: &Workspace,
     registry: &Registry,
     (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
-    (origin, is_stdlib): (&str, bool),
+    (origin, member, is_stdlib): (&str, Option<&str>, bool),
     (prefix, method_name, arity, return_index): (&str, &str, Option<u32>, usize),
     call_type_args: &[(FileId, String)],
 ) -> Option<ResolvedType> {
@@ -3226,6 +4537,7 @@ fn rust_external_stdlib_blanket_return(
             ResolvedType::External {
                 is_stdlib,
                 origin: origin.to_owned(),
+                member: member.map(str::to_owned),
             }
         } else if elem_info.is_none()
             && let [only_param] = trait_decl.type_params.as_slice()
@@ -3300,18 +4612,32 @@ fn package_function_return(
     call_type_args: &[(FileId, String)],
     depth: u8,
 ) -> Option<ResolvedType> {
+    let callable = package_function_decl(index, scope, name, return_index, depth)?;
+    let ret = callable.return_types.get(return_index)?;
+    Some(instantiate(
+        index,
+        registry,
+        callable.file_id,
+        ret,
+        (&callable.type_params, call_type_args),
+    ))
+}
+
+/// The free function `name` of package `scope` that declares a `return_index`th return type,
+/// found as [`package_function_return`] finds it (re-exports and aliases followed).
+fn package_function_decl<'idx>(
+    index: &'idx Workspace,
+    scope: &str,
+    name: &str,
+    return_index: usize,
+    depth: u8,
+) -> Option<&'idx IndexedCallable> {
     for cid in index.scope_callables_named(scope, name) {
         if let Some(callable) = index.callables.get(cid.idx())
             && callable.owner_type.is_none()
-            && let Some(ret) = callable.return_types.get(return_index)
+            && callable.return_types.get(return_index).is_some()
         {
-            return Some(instantiate(
-                index,
-                registry,
-                callable.file_id,
-                ret,
-                (&callable.type_params, call_type_args),
-            ));
+            return Some(callable);
         }
     }
     if depth >= 4 {
@@ -3341,13 +4667,11 @@ fn package_function_return(
             if binding.enclosing_callable.is_none()
                 && let BindingSource::FunctionValue { target } = &binding.source
                 && target != name
-                && let Some(ret) = package_function_return(
+                && let Some(ret) = package_function_decl(
                     index,
-                    registry,
                     &file.rel_path,
                     target,
                     return_index,
-                    call_type_args,
                     depth.saturating_add(1),
                 )
             {
@@ -3383,13 +4707,11 @@ fn package_function_return(
                     ImportTarget::File(_) | ImportTarget::Dir(_) | ImportTarget::External => None,
                 };
                 if let Some(next) = next_scope
-                    && let Some(ret) = package_function_return(
+                    && let Some(ret) = package_function_decl(
                         index,
-                        registry,
                         next,
                         target_name,
                         return_index,
-                        call_type_args,
                         depth.saturating_add(1),
                     )
                 {
@@ -3459,6 +4781,7 @@ fn rust_in_scope_trait_return(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::cognitive_complexity,
     reason = "threading index, registry, scope context, expression, return index, and depth; one arm per kind of receiver"
 )]
 fn resolve_call_segment(
@@ -3474,6 +4797,20 @@ fn resolve_call_segment(
     if !expr.ends_with(')') {
         return None;
     }
+    // A chain written across lines with comments between its links (`New(). // base\n
+    // With("a")`) is the same chain without them.
+    if let Some(uncommented) = strip_code_comments(expr) {
+        return resolve_call_segment(
+            index,
+            registry,
+            file_id,
+            enclosing_callable,
+            call_span,
+            &uncommented,
+            return_index,
+            depth,
+        );
+    }
     let callee_part = expr.get(..trailing_call_open(expr)?)?.trim();
     // `(*windowsext.SymbolicLinkReparseBuffer)(ptr)`
     // (`pkg/filesystem/local_directory_windows.go`): a conversion to the parenthesized type.
@@ -3487,7 +4824,20 @@ fn resolve_call_segment(
                 !seg.is_empty() && seg.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
             })
         {
-            return conversion_type(index, file_id, named);
+            // A conversion to an imported package's type (`(http.HandlerFunc)(f)`) has that
+            // type too.
+            return conversion_type(index, file_id, named).or_else(|| {
+                Some(classify_type_expr(index, registry, file_id, named)).filter(|resolved| {
+                    matches!(
+                        resolved,
+                        ResolvedType::External {
+                            is_stdlib: _,
+                            origin: _,
+                            member: _
+                        }
+                    )
+                })
+            });
         }
     }
     let (callee_without_args, called_member) = split_member_type_args(callee_part);
@@ -3504,6 +4854,39 @@ fn resolve_call_segment(
             is_path,
             depth.saturating_add(1),
         );
+        // A generated function of a module outside the workspace (Go `userpb.NewFooClient`;
+        // a checked-in `.pb.go` package is workspace code and typed as such).
+        if matches!(
+            recv,
+            ResolvedType::External {
+                is_stdlib: _,
+                origin: _,
+                member: _
+            }
+        ) && let Some(generated) =
+            generated_function_return(index, registry, file_id, callee_without_args)
+        {
+            return Some(generated);
+        }
+        // A library call whose result the adapter knows (`fs::read_to_string(p)?` is a
+        // `String`, `s.split(',')` yields `str`s).
+        if let Some(known) =
+            external_member_return(index, registry, file_id, &recv, (method_name, return_index))
+        {
+            return Some(known);
+        }
+        // `Util.checkNotNull(r, "r")`, `Objects.requireNonNull(r)`: a generic identity hands
+        // back its argument, so the call has the argument's type.
+        if return_index == 0
+            && let Some(passed) = identity_return(
+                (index, registry),
+                (file_id, call_span),
+                &recv,
+                (prefix, method_name),
+            )
+        {
+            return Some(passed);
+        }
         // Rust fallible extension-trait combinators (`expr.context("...")?`,
         // `expr.buck_error_context("...")?`, `opt.internal_error("...")?`): preserve the
         // receiver's unwrapped value type rather than returning the trait's unsubstituted `T`.
@@ -3550,7 +4933,14 @@ fn resolve_call_segment(
                                owner_wrappers: &[String],
                                ids: &[TypeId]| {
             if index.is_generated_reference(file_id, ids) {
-                return generated_member_return(index, registry, file_id, ids, method_name);
+                return generated_member_return(
+                    index,
+                    registry,
+                    file_id,
+                    (owner, ids),
+                    method_name,
+                    return_index,
+                );
             }
             let owner_params = if owner_type_args.is_empty() {
                 Vec::new()
@@ -3665,6 +5055,7 @@ fn resolve_call_segment(
                     ids: ids.to_vec(),
                     type_args: owner_type_args,
                     wrappers: owner_wrappers.to_vec(),
+                    generated_member: None,
                 })));
             }
             let (mut params, mut args) = promoted_type_context(
@@ -3752,56 +5143,87 @@ fn resolve_call_segment(
             return Some(element);
         }
         return match recv {
-            ResolvedType::Internal(inner) => internal_return(
-                &inner.name,
-                inner.type_args.clone(),
-                &inner.wrappers,
-                &inner.ids,
-            )
-            .or_else(|| {
-                if !is_path && file_language(index, file_id) == Some("rust") {
-                    rust_wrapper_blanket_return(
+            ResolvedType::Internal(inner) => {
+                if let Some(rpc_method) = inner.generated_member.as_deref()
+                    && index.is_generated_reference(file_id, &inner.ids)
+                    && let Some(ret) = generated_multicallable_return(
                         index,
                         registry,
-                        (file_id, enclosing_callable, call_span),
-                        &inner,
-                        (prefix, method_name, call_arg_count(expr), return_index),
-                        &call_type_args,
-                    )
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                let binding =
-                    find_binding_in_scope(index, file_id, enclosing_callable, call_span, prefix)?;
-                for bound in binding.bounds() {
-                    if let TypeLookup::Found(bound_ids) = index.lookup_type(binding.file_id, bound)
-                        && let Some(found) = internal_return(bound, Vec::new(), &[], &bound_ids)
-                    {
-                        return Some(found);
-                    }
-                }
-                None
-            })
-            .or_else(|| {
-                accessed_element(
-                    (index, registry),
-                    (file_id, enclosing_callable, call_span),
-                    (
-                        &ResolvedType::Internal(Box::new(InternalType {
-                            name: inner.name,
-                            type_args: Vec::new(),
-                            ids: inner.ids,
-                            wrappers: Vec::new(),
-                        })),
-                        prefix,
+                        file_id,
+                        &inner.ids,
+                        rpc_method,
                         method_name,
-                    ),
-                    is_path,
-                    depth,
+                        return_index,
+                    )
+                {
+                    return Some(ret);
+                }
+                internal_return(
+                    &inner.name,
+                    inner.type_args.clone(),
+                    &inner.wrappers,
+                    &inner.ids,
                 )
-            }),
+                .or_else(|| {
+                    if !is_path && file_language(index, file_id) == Some("rust") {
+                        rust_wrapper_blanket_return(
+                            index,
+                            registry,
+                            (file_id, enclosing_callable, call_span),
+                            &inner,
+                            (prefix, method_name, call_arg_count(expr), return_index),
+                            &call_type_args,
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    inherited_external_self_return(
+                        (index, registry),
+                        file_id,
+                        &inner,
+                        (method_name, return_index),
+                    )
+                })
+                .or_else(|| {
+                    let binding = find_binding_in_scope(
+                        index,
+                        file_id,
+                        enclosing_callable,
+                        call_span,
+                        prefix,
+                    )?;
+                    for bound in binding.bounds() {
+                        if let TypeLookup::Found(bound_ids) =
+                            index.lookup_type(binding.file_id, bound)
+                            && let Some(found) = internal_return(bound, Vec::new(), &[], &bound_ids)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    None
+                })
+                .or_else(|| {
+                    accessed_element(
+                        (index, registry),
+                        (file_id, enclosing_callable, call_span),
+                        (
+                            &ResolvedType::Internal(Box::new(InternalType {
+                                name: inner.name,
+                                type_args: Vec::new(),
+                                ids: inner.ids,
+                                wrappers: Vec::new(),
+                                generated_member: None,
+                            })),
+                            prefix,
+                            method_name,
+                        ),
+                        is_path,
+                        depth,
+                    )
+                })
+            }
             // `prompt = self.prompt.copy()` on a `str | Text` receiver: what each workspace
             // member's method returns, an alternative it cannot type standing for the rest.
             ResolvedType::Union(members) => members
@@ -3813,6 +5235,7 @@ fn resolve_call_segment(
                             type_args: owner_type_args,
                             ids,
                             wrappers: _,
+                            generated_member: _,
                         } = *inner;
                         internal_return(&owner, owner_type_args, &[], &ids)
                             .unwrap_or(ResolvedType::Unknown)
@@ -3821,6 +5244,7 @@ fn resolve_call_segment(
                     | ResolvedType::External {
                         is_stdlib: _,
                         origin: _,
+                        member: _,
                     }
                     | ResolvedType::Union(_)
                     | ResolvedType::Builtin
@@ -3841,12 +5265,30 @@ fn resolve_call_segment(
                 ) {
                     return Some(ret);
                 }
+                if depth < 8
+                    && let Some(binding) = scope_global_binding(index, &dir, method_name)
+                    && !binding.name.starts_with('{')
+                    && let Some(ret) = global_binding_call_return(
+                        index,
+                        registry,
+                        binding,
+                        (expr, method_name),
+                        return_index,
+                        depth,
+                    )
+                {
+                    return Some(ret);
+                }
                 conversion_type(index, file_id, callee_without_args)
             }
             // What an external method returns is not known to the workspace, except when a
             // stdlib blanket impl or unique in-scope workspace trait declares that method
             // (e.g. `TcpListener::as_ref` via `AsRefSteelVal::as_ref -> Result<SRef<Self>>`).
-            ResolvedType::External { is_stdlib, origin } => {
+            ResolvedType::External {
+                is_stdlib,
+                origin,
+                member,
+            } => {
                 if let Some(value) = context_var_value(
                     index,
                     registry,
@@ -3862,7 +5304,7 @@ fn resolve_call_segment(
                             index,
                             registry,
                             (file_id, enclosing_callable, call_span),
-                            (&origin, is_stdlib),
+                            (&origin, member.as_deref(), is_stdlib),
                             (prefix, method_name, call_arg_count(expr), return_index),
                             &call_type_args,
                         )
@@ -3879,11 +5321,56 @@ fn resolve_call_segment(
                         return Some(ret);
                     }
                 }
-                Some(if external_ids_name_packages(index, file_id) {
-                    ResolvedType::External { is_stdlib, origin }
-                } else {
-                    ResolvedType::Unknown
-                })
+                let receiver = ResolvedType::External {
+                    is_stdlib,
+                    origin,
+                    member,
+                };
+                // A constructor of an external type, called by its path (`Parser::new()`,
+                // `HashMap::with_capacity(n)`, `T::default()`), makes a value of that type.
+                if is_path
+                    && return_index == 0
+                    && matches!(
+                        receiver,
+                        ResolvedType::External {
+                            is_stdlib: _,
+                            origin: _,
+                            member: Some(_),
+                        }
+                    )
+                    && matches!(method_name, "new" | "default" | "with_capacity")
+                {
+                    return Some(receiver);
+                }
+                // A library method whose result the adapter knows (Python `__enter__` of a
+                // session or file hands out the manager itself).
+                if file_language(index, file_id) != Some("rust")
+                    && let Some(known) = external_member_return(
+                        index,
+                        registry,
+                        file_id,
+                        &receiver,
+                        (method_name, return_index),
+                    )
+                {
+                    return Some(known);
+                }
+                // A class of the module, called, constructs an instance of it
+                // (`requests.Session()`).
+                if return_index == 0
+                    && matches!(
+                        receiver,
+                        ResolvedType::External {
+                            is_stdlib: _,
+                            origin: _,
+                            member: None,
+                        }
+                    )
+                    && constructs_by_name(index, registry, file_id, method_name)
+                {
+                    return Some(external_member(&receiver, method_name));
+                }
+                Some(ResolvedType::Unknown)
             }
             // A listed method of an anonymous interface returns what it declares.
             ResolvedType::InterfaceLiteral(literal) => {
@@ -3929,6 +5416,178 @@ fn resolve_call_segment(
         return_index,
         &call_type_args,
     )
+    .or_else(|| {
+        global_function_value_return(
+            index,
+            registry,
+            (file_id, enclosing_callable, call_span),
+            (expr, callee_without_args),
+            return_index,
+            depth,
+        )
+    })
+    .or_else(|| {
+        returned_function_value_return(
+            index,
+            registry,
+            (file_id, enclosing_callable, call_span),
+            callee_without_args,
+            return_index,
+        )
+    })
+    .or_else(|| {
+        // A call of an imported external function the adapter types (Python
+        // `defaultdict(list)` after `from collections import defaultdict`), or of an imported
+        // external class, which constructs an instance of it (`Path("a")` after
+        // `from pathlib import Path`).
+        if return_index != 0
+            || !callee_without_args
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_')
+        {
+            return None;
+        }
+        let imported = resolve_chain(
+            index,
+            registry,
+            file_id,
+            enclosing_callable,
+            call_span,
+            callee_without_args,
+            false,
+            depth.saturating_add(1),
+        );
+        // A global function of the runtime (TS/JS `fetch(url)`, `String(x)`), named by itself:
+        // the adapter types its result as the member of that name of the global.
+        if let ResolvedType::External {
+            is_stdlib: true,
+            origin,
+            member: None,
+        } = &imported
+            && origin == callee_without_args
+        {
+            return external_member_return(
+                index,
+                registry,
+                file_id,
+                &imported,
+                (callee_without_args, 0),
+            );
+        }
+        let ResolvedType::External {
+            is_stdlib,
+            origin,
+            member: Some(name),
+        } = &imported
+        else {
+            return None;
+        };
+        let module = ResolvedType::External {
+            is_stdlib: *is_stdlib,
+            origin: origin.clone(),
+            member: None,
+        };
+        if !name.contains('.')
+            && let Some(known) =
+                external_member_return(index, registry, file_id, &module, (name.as_str(), 0))
+        {
+            return Some(known);
+        }
+        constructs_by_name(index, registry, file_id, callee_without_args).then_some(imported)
+    })
+}
+
+/// What `method`, declared by no workspace type of `inner`'s hierarchy but inherited from
+/// an external base (Python `class Session(contextlib.AbstractContextManager)` and
+/// `with Session() as s`), returns when the adapter says the base's method hands back the
+/// receiver itself ([`Adapter::external_member_return`] `"Self"`, the `__enter__`
+/// convention): the workspace type `inner`, not the base. `None` otherwise.
+fn inherited_external_self_return(
+    (index, registry): (&Workspace, &Registry),
+    file_id: FileId,
+    inner: &InternalType,
+    (method, return_index): (&str, usize),
+) -> Option<ResolvedType> {
+    let adapter = index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id));
+    let MethodLookup::ExternalEmbed {
+        import_path,
+        type_name,
+    } = adapter.map_or_else(
+        || index.find_type_methods(&inner.ids, method, 0),
+        |lang| {
+            index.find_type_methods_matching(&inner.ids, method, 0, &|base, meth| {
+                lang.external_base_member(base, meth)
+            })
+        },
+    )
+    else {
+        return None;
+    };
+    let is_stdlib = adapter.is_some_and(|lang| lang.is_stdlib_import(&import_path));
+    let cleaned = clean_type_path(&type_name);
+    let base = ResolvedType::External {
+        is_stdlib,
+        origin: import_path,
+        member: Some(cleaned.rsplit('.').next().unwrap_or(&cleaned).to_owned()),
+    };
+    let returned = external_member_return(index, registry, file_id, &base, (method, return_index))?;
+    (returned == base).then(|| ResolvedType::Internal(Box::new(inner.clone())))
+}
+
+/// Whether calling `name` (a plain capitalized identifier) constructs an instance of the
+/// class it names, in the language of `file_id` ([`Adapter::capitalized_calls_construct`]).
+fn constructs_by_name(index: &Workspace, registry: &Registry, file_id: FileId, name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        && index
+            .files
+            .get(file_id.idx())
+            .and_then(|file| registry.by_id(file.language_id))
+            .is_some_and(Adapter::capitalized_calls_construct)
+}
+
+/// Resolves a call `expr` through a [`BindingSource::FunctionValue`] target (a workspace
+/// function, method, or class constructor).
+fn function_value_call_return(
+    index: &Workspace,
+    registry: &Registry,
+    binding: &IndexedBinding,
+    (expr, callee, target): (&str, &str, &str),
+    return_index: usize,
+    depth: u8,
+) -> Option<ResolvedType> {
+    if target == "<closure>" || depth >= 8 || target == callee {
+        return None;
+    }
+    let args = expr.get(trailing_call_open(expr)?..)?;
+    if let Some(resolved) = resolve_call_segment(
+        index,
+        registry,
+        binding.file_id,
+        binding.enclosing_callable,
+        binding.span,
+        &format!("{target}{args}"),
+        return_index,
+        depth.saturating_add(1),
+    ) && resolved != ResolvedType::Unknown
+    {
+        return Some(resolved);
+    }
+    if return_index == 0
+        && !matches!(
+            index.lookup_type(binding.file_id, target),
+            TypeLookup::NotFound
+        )
+    {
+        let ty = classify_type_expr(index, registry, binding.file_id, target);
+        if ty != ResolvedType::Unknown {
+            return Some(ty);
+        }
+    }
+    None
 }
 
 /// What a bare call `get_style(s)` returns when a local binds the callee to a method read
@@ -3944,32 +5603,230 @@ fn bound_method_return(
 ) -> Option<ResolvedType> {
     let binding = find_binding_in_scope(index, file_id, enclosing_callable, call_span, callee)
         .filter(|binding| binding.enclosing_callable.is_some())?;
-    if let BindingSource::ExplicitType { type_name } = &binding.source
-        && let Some(ret) = func_type_return(type_name, return_index)
-    {
-        return Some(classify_type_expr(index, registry, binding.file_id, ret));
-    }
-    let BindingSource::FieldAccess { expr: bound } = &binding.source else {
-        return None;
-    };
-    let args = expr.get(trailing_call_open(expr)?..)?;
-    Some(
-        resolve_call_segment(
+    match &binding.source {
+        BindingSource::ExplicitType { type_name } => func_type_return(type_name, return_index)
+            .map(|ret| classify_type_expr(index, registry, binding.file_id, ret)),
+        BindingSource::FunctionValue { target } => function_value_call_return(
             index,
             registry,
-            binding.file_id,
-            binding.enclosing_callable,
-            binding.span,
-            &format!("{bound}{args}"),
+            binding,
+            (expr, callee, target),
             return_index,
-            depth.saturating_add(1),
-        )
-        .unwrap_or(ResolvedType::Unknown),
+            depth,
+        ),
+        BindingSource::FieldAccess { expr: bound } => {
+            let args = expr.get(trailing_call_open(expr)?..)?;
+            Some(
+                resolve_call_segment(
+                    index,
+                    registry,
+                    binding.file_id,
+                    binding.enclosing_callable,
+                    binding.span,
+                    &format!("{bound}{args}"),
+                    return_index,
+                    depth.saturating_add(1),
+                )
+                .unwrap_or(ResolvedType::Unknown),
+            )
+        }
+        BindingSource::CallReturn {
+            expr: _,
+            return_index: _,
+        }
+        | BindingSource::CollectionElem { collection: _ }
+        | BindingSource::CollectionKey { collection: _ }
+        | BindingSource::Alias { target: _ }
+        | BindingSource::Merged { targets: _ }
+        | BindingSource::OrFallback {
+            declared: _,
+            fallback: _,
+        }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => None,
+    }
+}
+
+/// Resolves a call `expr` on a package-level variable `binding` named `callee`: the result
+/// its declared function type states (`var Make func() *Thing`), or that of the function or
+/// method it is bound to (`var Make = lib.NewThing`).
+fn global_binding_call_return(
+    index: &Workspace,
+    registry: &Registry,
+    binding: &IndexedBinding,
+    (expr, callee): (&str, &str),
+    return_index: usize,
+    depth: u8,
+) -> Option<ResolvedType> {
+    match &binding.source {
+        BindingSource::ExplicitType { type_name } => func_type_return(type_name, return_index)
+            .map(|ret| classify_type_expr(index, registry, binding.file_id, ret)),
+        BindingSource::FunctionValue { target } => function_value_call_return(
+            index,
+            registry,
+            binding,
+            (expr, callee, target),
+            return_index,
+            depth,
+        ),
+        BindingSource::FieldAccess { expr: target }
+            if target != "<closure>" && depth < 8 && target != callee =>
+        {
+            let args = expr.get(trailing_call_open(expr)?..)?;
+            resolve_call_segment(
+                index,
+                registry,
+                binding.file_id,
+                None,
+                binding.span,
+                &format!("{target}{args}"),
+                return_index,
+                depth.saturating_add(1),
+            )
+        }
+        BindingSource::CallReturn {
+            expr: _,
+            return_index: _,
+        }
+        | BindingSource::FieldAccess { expr: _ }
+        | BindingSource::CollectionElem { collection: _ }
+        | BindingSource::CollectionKey { collection: _ }
+        | BindingSource::Alias { target: _ }
+        | BindingSource::Merged { targets: _ }
+        | BindingSource::OrFallback {
+            declared: _,
+            fallback: _,
+        }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => None,
+    }
+}
+
+/// What a bare call `f(..)` returns when no function is named `f` and `f` is a package-level
+/// variable holding a function: the result its declared function type states (`var Make
+/// func() *Thing`), or that of the function or method it is bound to (`var Make =
+/// lib.NewThing`).
+/// `None` for a local, or any other value.
+fn global_function_value_return(
+    index: &Workspace,
+    registry: &Registry,
+    (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
+    (expr, callee): (&str, &str),
+    return_index: usize,
+    depth: u8,
+) -> Option<ResolvedType> {
+    let binding = find_binding_in_scope(index, file_id, enclosing_callable, call_span, callee)
+        .filter(|binding| binding.enclosing_callable.is_none())?;
+    global_binding_call_return(
+        index,
+        registry,
+        binding,
+        (expr, callee),
+        return_index,
+        depth,
     )
+}
+
+/// What a bare call `f(..)` through a value returns when that value is a function another
+/// function of the same file returned: `const ky = createInstance(); ky(url)` (or `ky`
+/// imported from that module, through its `export default ky`) runs the function
+/// `createInstance` returns ([`hir::Callable::returned_values`]), so the call has that
+/// function's declared result. `None` unless every returned function names one result.
+fn returned_function_value_return(
+    index: &Workspace,
+    registry: &Registry,
+    (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
+    callee: &str,
+    return_index: usize,
+) -> Option<ResolvedType> {
+    if !callee
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+    {
+        return None;
+    }
+    let mut binding = find_binding_in_scope(index, file_id, enclosing_callable, call_span, callee)
+        .or_else(|| imported_global_binding(index, file_id, callee))?;
+    for _ in 0_u8..4 {
+        match &binding.source {
+            BindingSource::Alias { target } if binding.enclosing_callable.is_none() => {
+                binding = index
+                    .file_bindings_named(binding.file_id, target)
+                    .filter(|next| next.enclosing_callable.is_none())
+                    .last()?;
+            }
+            BindingSource::CallReturn {
+                expr,
+                return_index: made_slot,
+            } => {
+                let maker_name = expr.trim().strip_suffix(')')?.split_once('(')?.0.trim();
+                let mut agreed: Option<ResolvedType> = None;
+                for &maker_id in index.file_callables_named(binding.file_id, maker_name) {
+                    let maker = index.callables.get(maker_id.idx())?;
+                    if maker.owner_type.is_some() {
+                        return None;
+                    }
+                    let mut named_any = false;
+                    for returned in &maker.returned_values {
+                        if returned.return_index.unwrap_or(0) != *made_slot {
+                            continue;
+                        }
+                        let (None, Some(name)) = (&returned.qualifier, &returned.name) else {
+                            return None;
+                        };
+                        for &fn_id in index.file_callables_named(maker.file_id, name) {
+                            let returned_fn = index.callables.get(fn_id.idx())?;
+                            let ret = returned_fn.return_types.get(return_index)?;
+                            let ty = classify_type_expr(index, registry, returned_fn.file_id, ret);
+                            if agreed.as_ref().is_some_and(|prev| *prev != ty) {
+                                return None;
+                            }
+                            agreed = Some(ty);
+                            named_any = true;
+                        }
+                    }
+                    if !named_any {
+                        return None;
+                    }
+                }
+                return agreed;
+            }
+            BindingSource::ExplicitType { type_name: _ }
+            | BindingSource::Alias { target: _ }
+            | BindingSource::FieldAccess { expr: _ }
+            | BindingSource::CollectionElem { collection: _ }
+            | BindingSource::CollectionKey { collection: _ }
+            | BindingSource::Merged { targets: _ }
+            | BindingSource::FunctionValue { target: _ }
+            | BindingSource::OrFallback {
+                declared: _,
+                fallback: _,
+            }
+            | BindingSource::LambdaParam {
+                call: _,
+                arg_index: _,
+                param_index: _,
+                declared: _,
+            } => return None,
+        }
+    }
+    None
 }
 
 /// What a bare call `f(..)` returns: an imported function's result, else that of a function
 /// of the caller's directory (a method only where bare calls have an implicit receiver), else the type a conversion `T(x)` names.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential bare callee lookup: macros, imports, local scope, conversions, global values"
+)]
 fn bare_callee_return(
     index: &Workspace,
     registry: &Registry,
@@ -4057,6 +5914,42 @@ fn bare_callee_return(
         )
     {
         return Some(found);
+    }
+    if let Some((declaring_path, symbol)) = global_value_name(index, file_id, callee_without_args)
+        && let Some(declaring_file) = index.file_by_path(&declaring_path)
+    {
+        let mut agreed: Option<ResolvedType> = None;
+        for &cid in index.file_callables_named(declaring_file, &symbol) {
+            let Some(callable) = index.callables.get(cid.idx()) else {
+                continue;
+            };
+            if callable.owner_type.is_some() {
+                continue;
+            }
+            let Some(ret) = callable.return_types.get(return_index) else {
+                continue;
+            };
+            let resolved = instantiate(
+                index,
+                registry,
+                callable.file_id,
+                ret,
+                (&callable.type_params, call_type_args),
+            );
+            if resolved != ResolvedType::Unknown {
+                match &agreed {
+                    None => agreed = Some(resolved),
+                    Some(prev) if *prev == resolved => {}
+                    Some(_) => {
+                        agreed = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if agreed.is_some() {
+            return agreed;
+        }
     }
     conversion_type(index, file_id, callee_without_args)
 }
@@ -4177,6 +6070,7 @@ fn imported_function_return(
                             ResolvedType::External {
                                 is_stdlib: true,
                                 origin,
+                                member: _,
                             } if matches!(origin.as_str(), "Result" | "Option") => {
                                 Some(origin.as_str())
                             }
@@ -4189,6 +6083,7 @@ fn imported_function_return(
                             | ResolvedType::External {
                                 is_stdlib: _,
                                 origin: _,
+                                member: _,
                             }
                             | ResolvedType::Union(_)
                             | ResolvedType::Builtin
@@ -4204,6 +6099,7 @@ fn imported_function_return(
                         *prev_resolved = ResolvedType::External {
                             is_stdlib: true,
                             origin: prev_origin.to_owned(),
+                            member: None,
                         };
                     } else {
                         return Some(ResolvedType::Unknown);
@@ -4235,22 +6131,76 @@ fn imported_function_return(
     ))
 }
 
-/// Languages whose external ids name the package of the receiver, not its type
-/// (`ext::time.Seconds`): a method of an external type keeps the chain in that package, the
-/// usual shape (`time.Now().Sub(..)`, `os.Open(..)` then `Close`).
-const PACKAGE_NAMED_EXTERNAL_LANGUAGES: [&str; 1] = ["go"];
+/// Whether `step`, a path step, is a segment (not a call) of the external module or type
+/// `current`: `Error` in `io::Error::new`, `File` in `fs::File::open`.
+fn external_path_segment(current: &ResolvedType, step: &str) -> bool {
+    matches!(
+        current,
+        ResolvedType::External {
+            is_stdlib: _,
+            origin: _,
+            member: _,
+        }
+    ) && !step.contains(['(', '[', '<'])
+}
 
-/// Whether `file_id` is written in one of [`PACKAGE_NAMED_EXTERNAL_LANGUAGES`].
-fn external_ids_name_packages(index: &Workspace, file_id: FileId) -> bool {
-    index
+/// Whether `step`, a path step, calls a constructor of the external type `current`
+/// (`Parser::new()`, `HashMap::with_capacity(n)`, `T::default()`): its value is of that type.
+fn external_path_constructor(current: &ResolvedType, step: &str) -> bool {
+    matches!(
+        current,
+        ResolvedType::External {
+            is_stdlib: _,
+            origin: _,
+            member: Some(_),
+        }
+    ) && step
+        .split_once('(')
+        .is_some_and(|(name, _)| matches!(trim_fast(name), "new" | "default" | "with_capacity"))
+}
+
+/// The value one step (`field`, `method(..)`) reaches from the external value `current`:
+/// the type the adapter gives that member ([`Adapter::external_member_return`], a call's
+/// result or a field's or package variable's type), else, for a field step on a module (an
+/// origin without a member path) of a language whose module members may be modules
+/// ([`Adapter::external_module_members_are_namespaces`], Python `os.path`), that member named
+/// by its path ([`external_member`]). Anything else, a method's result or a field of a value,
+/// is [`ResolvedType::Unknown`]: an external boundary id names a real module, type or
+/// function (`ext::<module>.<Type>.<method>`), never an access path such as
+/// `re.compile.match` or `net/http.Request.URL.Query`.
+fn external_step(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    current: &ResolvedType,
+    step: &str,
+) -> ResolvedType {
+    let ResolvedType::External {
+        is_stdlib: _,
+        origin: _,
+        member,
+    } = current
+    else {
+        return ResolvedType::Unknown;
+    };
+    let name = trim_fast(step.split(['(', '<', '[']).next().unwrap_or(step));
+    if let Some(known) = external_member_return(index, registry, file_id, current, (name, 0)) {
+        return known;
+    }
+    let namespaces = index
         .files
         .get(file_id.idx())
-        .is_some_and(|file| PACKAGE_NAMED_EXTERNAL_LANGUAGES.contains(&file.language_id))
+        .and_then(|file| registry.by_id(file.language_id))
+        .is_none_or(Adapter::external_module_members_are_namespaces);
+    if step.contains('(') || member.is_some() || !namespaces {
+        return ResolvedType::Unknown;
+    }
+    external_member(current, step)
 }
 
 /// Byte offset of the `(` opening the argument list that ends `expr` (`a.b(x).c(y)` -> the
 /// `(` before `y`), or `None` if `expr` does not end with a call.
-fn trailing_call_open(expr: &str) -> Option<usize> {
+pub(crate) fn trailing_call_open(expr: &str) -> Option<usize> {
     let mut depth: u32 = 0;
     for (idx, byte) in expr.bytes().enumerate().rev() {
         match byte {
@@ -4288,7 +6238,8 @@ fn trailing_index_after_call(rest: &str) -> Option<&str> {
 }
 
 /// Splits `recv.member` / `Path::member` at the last top-level separator, returning
-/// `(prefix, member, separator_is_path)`.
+/// `(prefix, member, separator_is_path)`, each without the whitespace around the separator (a
+/// chain split across lines: `New().\n\tWith("a")`).
 fn split_last_member(callee: &str) -> Option<(&str, &str, bool)> {
     let mut depth: u32 = 0;
     let bytes = callee.as_bytes();
@@ -4298,15 +6249,15 @@ fn split_last_member(callee: &str) -> Option<(&str, &str, bool)> {
             b'(' | b'[' | b'<' => depth = depth.saturating_sub(1),
             b'.' if depth == 0 => {
                 return Some((
-                    callee.get(..idx)?,
-                    callee.get(idx.saturating_add(1)..)?,
+                    trim_fast(callee.get(..idx)?),
+                    trim_fast(callee.get(idx.saturating_add(1)..)?),
                     false,
                 ));
             }
             b':' if depth == 0 && idx > 0 && bytes.get(idx.saturating_sub(1)) == Some(&b':') => {
                 return Some((
-                    callee.get(..idx.saturating_sub(1))?,
-                    callee.get(idx.saturating_add(1)..)?,
+                    trim_fast(callee.get(..idx.saturating_sub(1))?),
+                    trim_fast(callee.get(idx.saturating_add(1)..)?),
                     true,
                 ));
             }
@@ -4316,17 +6267,76 @@ fn split_last_member(callee: &str) -> Option<(&str, &str, bool)> {
     None
 }
 
+/// `expr` without its `//` line and `/* */` block comments (outside string literals), or
+/// `None` when it has none.
+fn strip_code_comments(expr: &str) -> Option<String> {
+    if !expr.contains("//") && !expr.contains("/*") {
+        return None;
+    }
+    let mut out = String::with_capacity(expr.len());
+    let mut chars = expr.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut stripped = false;
+    while let Some(ch) = chars.next() {
+        if let Some(open) = quote {
+            out.push(ch);
+            if ch == '\\' && open != '`' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == open {
+                quote = None;
+            } else {
+                // Any other character of the literal is kept as it is.
+            }
+            continue;
+        }
+        match (ch, chars.peek().copied()) {
+            ('"' | '`' | '\'', _) => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            ('/', Some('/')) => {
+                stripped = true;
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                stripped = true;
+                let _: Option<char> = chars.next();
+                let mut prev = ' ';
+                for skipped in chars.by_ref() {
+                    if prev == '*' && skipped == '/' {
+                        break;
+                    }
+                    prev = skipped;
+                }
+                out.push(' ');
+            }
+            _ => out.push(ch),
+        }
+    }
+    stripped.then_some(out)
+}
+
 /// Splits a callee (`w.Sub[l].Iter`, `NewSet[T]`, `iter.collect::<Vec<_>>`) into itself
 /// without its trailing type arguments, and those arguments as written. Only a balanced
 /// bracket group ending the callee is type arguments: an index earlier in the chain
 /// (`Sub[l]`) stays for [`resolve_chain`].
-fn split_member_type_args(callee: &str) -> (&str, &str) {
+pub(crate) fn split_member_type_args(callee: &str) -> (&str, &str) {
     let bytes = callee.as_bytes();
     let mut depth: u32 = 0;
     let mut args_open = None;
     for (idx, byte) in bytes.iter().copied().enumerate().rev() {
         match byte {
-            b']' | b'>' => depth = depth.saturating_add(1),
+            b']' => depth = depth.saturating_add(1),
+            b'>' if bytes.get(idx.saturating_sub(1)) != Some(&b'=') => {
+                depth = depth.saturating_add(1);
+            }
             b'[' | b'<' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -4547,17 +6557,19 @@ pub(crate) fn match_import_at_with_symbol(
                 // A package laid out under a workspace source root is workspace code.
                 return None;
             }
-            let is_stdlib = adapter.is_some_and(|lang| lang.is_stdlib_import(&import.path));
-            return Some((
-                ResolvedType::External {
-                    is_stdlib,
-                    origin: import.path.clone(),
-                },
-                None,
-            ));
+            return member_or_external_import(index, registry, file_id, (import, adapter), depth);
         }
     };
     if let Some(symbol) = import.symbol.as_deref() {
+        // A module importing a name from itself (`from . import impl` in a package's own
+        // `__init__.py`) binds nothing of that name before the import does: it names the
+        // submodule, which looking the name up in the module again would never reach.
+        if matches!(resolved_target.as_ref(), &ImportTarget::File(target) if target == file_id)
+            && let Some(submodule) =
+                adapter.and_then(|lang| own_submodule(index, lang, file_id, &import.path, symbol))
+        {
+            return Some((ResolvedType::Package(submodule), None));
+        }
         if let Some((bound, inner_sym)) = inline_module_type(index, scope, &import.path, symbol)
             .map(|ty| (ty, None))
             .or_else(|| {
@@ -4597,12 +6609,142 @@ pub(crate) fn match_import_at_with_symbol(
         {
             return Some((bound, inner_sym.or_else(|| Some(symbol.to_owned()))));
         }
+        // A workspace module that declares no such item but includes generated code
+        // (`mod pb { tonic::include_proto!("user.v1"); }` then `use crate::pb::User`).
+        let generated = index.lookup_generated(file_id, name);
+        if !generated.is_empty() {
+            return Some((
+                ResolvedType::internal(normalize_type_name(name).to_owned(), Vec::new(), generated),
+                None,
+            ));
+        }
         return Some((
             ResolvedType::Package(scope.to_owned()),
             Some(symbol.to_owned()),
         ));
     }
     Some((ResolvedType::Package(scope.to_owned()), None))
+}
+
+/// The workspace file the module path `spec`, written in `file_id`, names: the first of the
+/// adapter's candidates for it that is indexed.
+fn module_spec_file(
+    index: &Workspace,
+    adapter: &dyn Adapter,
+    file_id: FileId,
+    spec: &str,
+) -> Option<FileId> {
+    let importer = index.files.get(file_id.idx())?;
+    adapter
+        .resolve_import_candidates(&importer.rel_path, spec)
+        .iter()
+        .find_map(|candidate| index.file_by_path(candidate))
+}
+
+/// What an import of `file_id` that reaches no workspace file or package names. A module
+/// path through a workspace module that is no file of its own (`pkg.sub.engine`) is what the
+/// parent module binds under that name ([`module_member_binding`]), never a library
+/// boundary; any other is the library boundary of its path (`use std::collections::HashMap`,
+/// `from requests import Session`, Starlark `load(.., "paths")`), with the item the import
+/// names inside its module.
+fn member_or_external_import(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (import, adapter): (&Import, Option<&dyn Adapter>),
+    depth: u8,
+) -> Option<(ResolvedType, Option<String>)> {
+    if import.symbol.is_none()
+        && !import.is_glob
+        && let Some(bound) = module_member_binding(index, registry, file_id, &import.path, depth)
+    {
+        return bound;
+    }
+    let is_stdlib = adapter.is_some_and(|lang| lang.is_stdlib_import(&import.path));
+    let member = import.symbol.clone().filter(|_| !import.is_glob);
+    Some((
+        ResolvedType::External {
+            is_stdlib,
+            origin: import.path.clone(),
+            member,
+        },
+        None,
+    ))
+}
+
+/// The path of the submodule `symbol` of the module `module_spec` that `file_id` is
+/// (`from . import impl` in `pkg/__init__.py` -> `pkg/impl.py`), where the language's module
+/// paths name submodules that way ([`Adapter::module_member_spec`]).
+fn own_submodule(
+    index: &Workspace,
+    adapter: &dyn Adapter,
+    file_id: FileId,
+    module_spec: &str,
+    symbol: &str,
+) -> Option<String> {
+    let separator = if module_spec.ends_with('.') { "" } else { "." };
+    let spec = format!("{module_spec}{separator}{symbol}");
+    let (parent, member) = adapter.module_member_spec(&spec)?;
+    if member != symbol || parent != module_spec {
+        return None;
+    }
+    let submodule = module_spec_file(index, adapter, file_id, &spec).filter(|id| *id != file_id)?;
+    Some(index.files.get(submodule.idx())?.rel_path.clone())
+}
+
+/// What the module path `spec` of `file_id` names when it is no workspace file itself but its
+/// parent module is ([`Adapter::module_member_spec`]): whatever the parent binds under the
+/// last segment (Python `pkg.sub.engine` under `from . import impl as engine` in
+/// `pkg/sub/__init__.py` is the module `pkg/sub/impl.py`). `Some(None)` when the parent is
+/// workspace code that binds no such name the index can follow: the path is then no library
+/// boundary either. `None` when no parent of the path is in the workspace.
+#[expect(
+    clippy::option_option,
+    reason = "three outcomes: not a member path, a member the parent does not bind, a binding"
+)]
+fn module_member_binding(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    spec: &str,
+    depth: u8,
+) -> Option<Option<(ResolvedType, Option<String>)>> {
+    if depth > 4 {
+        return None;
+    }
+    let file = index.files.get(file_id.idx())?;
+    let adapter = registry.by_id(file.language_id)?;
+    let (parent_spec, member) = adapter.module_member_spec(spec)?;
+    let Some(parent) = module_spec_file(index, adapter, file_id, &parent_spec) else {
+        // The parent may itself be a name its own parent binds (`pkg.facade.engine.run`).
+        let grandparent = module_member_binding(
+            index,
+            registry,
+            file_id,
+            &parent_spec,
+            depth.saturating_add(1),
+        )?;
+        let Some((ResolvedType::Package(scope), _)) = grandparent else {
+            return Some(None);
+        };
+        return Some(imported_symbol_type_with_symbol(
+            index,
+            registry,
+            file_id,
+            &scope,
+            &member,
+            depth.saturating_add(1),
+        ));
+    };
+    let parent_file = index.files.get(parent.idx())?;
+    Some(imported_symbol_type_with_symbol(
+        index,
+        registry,
+        file_id,
+        &parent_file.rel_path,
+        &member,
+        depth.saturating_add(1),
+    ))
 }
 
 /// The type `symbol` the file `target` (at `scope`) declares under its bare name, for an
@@ -4897,6 +7039,12 @@ fn imported_symbol_type_with_symbol_inner(
         return Some((declared, None));
     }
     if let Some(binding) = scope_global_binding(index, scope, symbol) {
+        // `my_macro = _macro_impl` (Starlark, Python `public = _impl`): another name for a
+        // function of the module, which a call through the import runs; not a value whose
+        // type owns the call. The package scope follows the alias (`emit_package_call`).
+        if names_module_function(index, scope, binding) {
+            return None;
+        }
         return Some((
             resolve_binding_cached(
                 index,
@@ -5025,6 +7173,304 @@ fn glob_reexported_type(
     }
 }
 
+/// The type of the argument a generic identity method returns (`<T> T checkNotNull(T ref,
+/// ..)` declared in the workspace, or the JDK's `Objects.requireNonNull` and Guava's
+/// `Preconditions.checkNotNull`), read from the argument types the adapter records on the
+/// call `prefix.method(..)` inside `call_span`; `None` when `method` is no such identity, the
+/// argument is untyped, or its type is no workspace type.
+fn identity_return(
+    (index, registry): (&Workspace, &Registry),
+    (file_id, call_span): (FileId, Span),
+    recv: &ResolvedType,
+    (raw_prefix, method): (&str, &str),
+) -> Option<ResolvedType> {
+    let arg_at = match recv {
+        ResolvedType::Internal(inner) => {
+            let mut positions = owner_methods(index, &inner.name, &inner.ids, method)
+                .into_iter()
+                .filter_map(|cid| index.callables.get(cid.idx()))
+                .map(|callable| {
+                    let [raw_ret] = callable.return_types.as_slice() else {
+                        return None;
+                    };
+                    let ret = raw_ret.trim();
+                    if !callable
+                        .type_params
+                        .iter()
+                        .any(|param| type_param_name(param) == ret)
+                    {
+                        return None;
+                    }
+                    let mut at = callable
+                        .param_types
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, param)| param.trim() == ret)
+                        .map(|(at, _)| at);
+                    let first = at.next()?;
+                    at.next().is_none().then_some(first)
+                });
+            let first = positions.next()??;
+            positions.all(|at| at == Some(first)).then_some(first)?
+        }
+        ResolvedType::External {
+            origin,
+            member,
+            is_stdlib: _,
+        } => {
+            let path = member.as_deref().unwrap_or(origin.as_str());
+            let owner = path.rsplit(['.', '/', ':', '$']).next().unwrap_or(path);
+            matches!(
+                (owner, method),
+                ("Objects", "requireNonNull") | ("Preconditions", "checkNotNull")
+            )
+            .then_some(0)?
+        }
+        ResolvedType::Package(_)
+        | ResolvedType::Builtin
+        | ResolvedType::InterfaceLiteral(_)
+        | ResolvedType::Union(_)
+        | ResolvedType::Unknown => return None,
+    };
+    let prefix = trim_fast(raw_prefix);
+    let mut passed = index
+        .calls_in_byte_range(file_id, call_span.start_byte, call_span.end_byte)
+        .iter()
+        .filter_map(|&(_, idx)| index.calls.get(idx))
+        .filter(|call| {
+            call.callee == method
+                && call
+                    .qualifier
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|qualifier| {
+                        qualifier.replace('.', "/") == prefix.replace('.', "/")
+                            // A bare call retried on a receiver the adapter listed for it
+                            // (a statically imported `checkNotNull(r)` in a subclass).
+                            || qualifier == "this"
+                                && call.outer_receivers().iter().any(|receiver| {
+                                    receiver.replace('.', "/") == prefix.replace('.', "/")
+                                })
+                    })
+        })
+        .map(|call| call.arg_types().get(arg_at).cloned().flatten());
+    let first = passed.next()??;
+    if !passed.all(|other| other.as_deref() == Some(first.as_str())) {
+        return None;
+    }
+    let resolved = classify_type_expr(index, registry, file_id, &first);
+    matches!(resolved, ResolvedType::Internal(_)).then_some(resolved)
+}
+
+/// What a method a workspace type has without declaring it returns, when the language's
+/// library fixes it: `java.lang.Object`'s (`o.toString()` is a `String`,
+/// [`Adapter::provided_method_trait`]) or an enum's (`e.name()`,
+/// [`Adapter::enum_provided_method`]), typed by [`Adapter::external_member_return`].
+fn provided_member_return(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (owner, ids): (&str, &[TypeId]),
+    method: &str,
+) -> Option<ResolvedType> {
+    if ids.is_empty() || !owner_methods(index, owner, ids, method).is_empty() {
+        return None;
+    }
+    let adapter = index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id))?;
+    let is_enum = ids.iter().all(|id| {
+        index
+            .types
+            .get(id.idx())
+            .is_some_and(|decl| decl.kind == TypeKind::Enum)
+    });
+    let provider = adapter.provided_method_trait(method).or_else(|| {
+        is_enum
+            .then(|| adapter.enum_provided_method(method))
+            .flatten()
+            .map(|(base, _)| base)
+    })?;
+    let ret = adapter.external_member_return(true, provider, method, 0)?;
+    let provider_type = ResolvedType::External {
+        is_stdlib: true,
+        origin: provider.to_owned(),
+        member: None,
+    };
+    external_member_return(index, registry, file_id, &provider_type, (method, 0))
+        .or_else(|| (ret == "Self").then_some(provider_type))
+}
+
+/// Whether `method` on the workspace enum `ids` is one the language gives every enum and
+/// that returns the enum itself (Java `Color.valueOf(s)`), which the enum does not declare.
+fn returns_enum_itself(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (owner, ids): (&str, &[TypeId]),
+    method: &str,
+) -> bool {
+    !ids.is_empty()
+        && index
+            .files
+            .get(file_id.idx())
+            .and_then(|file| registry.by_id(file.language_id))
+            .and_then(|adapter| adapter.enum_provided_method(method))
+            .is_some_and(|(_, returns_self)| returns_self)
+        && ids.iter().all(|id| {
+            index
+                .types
+                .get(id.idx())
+                .is_some_and(|decl| decl.kind == TypeKind::Enum)
+        })
+        && owner_methods(index, owner, ids, method).is_empty()
+}
+
+/// The module-level binding an explicit import of `name` in `file_id` names in the workspace
+/// file it imports from (`from pkg.globals import _cv_app`): the last one of that name there.
+fn imported_global_binding<'idx>(
+    index: &'idx Workspace,
+    file_id: FileId,
+    name: &str,
+) -> Option<&'idx IndexedBinding> {
+    let file = index.files.get(file_id.idx())?;
+    file.imports
+        .iter()
+        .enumerate()
+        .filter(|(_, import)| {
+            !import.is_glob && import.alias.as_deref().or(import.symbol.as_deref()) == Some(name)
+        })
+        .find_map(|(import_idx, import)| {
+            let ImportTarget::File(target) = index.import_target(file_id, import_idx) else {
+                return None;
+            };
+            let symbol = import.symbol.as_deref().unwrap_or(name);
+            index
+                .file_bindings_named(target, symbol)
+                .filter(|binding| binding.enclosing_callable.is_none())
+                .last()
+        })
+}
+
+/// Whether the module-level `binding` of `scope` names one of the scope's top-level
+/// functions (`my_macro = _macro_impl`, recorded as a function value or an alias).
+fn names_module_function(index: &Workspace, scope: &str, binding: &IndexedBinding) -> bool {
+    let target = match &binding.source {
+        BindingSource::FunctionValue { target } | BindingSource::Alias { target } => {
+            target.as_str()
+        }
+        BindingSource::ExplicitType { type_name: _ }
+        | BindingSource::CallReturn {
+            expr: _,
+            return_index: _,
+        }
+        | BindingSource::FieldAccess { expr: _ }
+        | BindingSource::CollectionElem { collection: _ }
+        | BindingSource::CollectionKey { collection: _ }
+        | BindingSource::Merged { targets: _ }
+        | BindingSource::OrFallback {
+            declared: _,
+            fallback: _,
+        }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => return false,
+    };
+    // The binding may be one a file of the scope re-exports (TS `export { f } from './m'`
+    // where `m` has `export const f = impl as unknown as F`): the function is the
+    // declaring file's.
+    let declaring = index
+        .files
+        .get(binding.file_id.idx())
+        .map(|file| file.rel_path.as_str());
+    [Some(scope), declaring.filter(|path| *path != scope)]
+        .into_iter()
+        .flatten()
+        .any(|dir| {
+            index.scope_callables_named(dir, target).any(|cid| {
+                index
+                    .callables
+                    .get(cid.idx())
+                    .is_some_and(|callable| callable.owner_type.is_none())
+            })
+        })
+}
+
+/// The type of the value a use at `call_span` reads through the local `binding` (resolved as
+/// `resolved`), widened by the earlier bindings of the name it may read instead when
+/// `binding` is made in a conditional arm the use is outside of ([`Binding::arm`]):
+/// `y = A()` then `if flag: y = B()` gives `A | B`, as do the two arms of an `if`/`else` or
+/// a `try` body and its handler. Each alternative is a union member, so a call on it reaches
+/// every type's method as a possible target.
+///
+/// [`Binding::arm`]: uhdiff_hir::hir::Binding::arm
+fn with_arm_alternatives(
+    (index, registry): (&Workspace, &Registry),
+    call_span: Span,
+    binding: &IndexedBinding,
+    resolved: ResolvedType,
+    depth: u8,
+) -> ResolvedType {
+    let contains_use =
+        |arm: Span| arm.start_byte <= call_span.start_byte && call_span.end_byte <= arm.end_byte;
+    let Some(arm) = binding.arm().filter(|arm| !contains_use(*arm)) else {
+        return resolved;
+    };
+    if binding.enclosing_callable.is_none() || depth > 8 {
+        return resolved;
+    }
+    let mut earlier: Vec<&IndexedBinding> = index
+        .file_bindings_named(binding.file_id, &binding.name)
+        .filter(|other| {
+            other.enclosing_callable == binding.enclosing_callable
+                && other.span.start_byte < binding.span.start_byte
+                && call_span.start_byte >= other.scope_span.start_byte
+                && call_span.end_byte <= other.scope_span.end_byte
+                && !other
+                    .exclusive_with()
+                    .iter()
+                    .any(|branch| contains_use(*branch))
+        })
+        .collect();
+    earlier.sort_by_key(|other| Reverse(other.span.start_byte));
+    // An alternative's arm, once taken, overwrites what an earlier binding of a narrower or
+    // the same arm made.
+    let mut taken: Vec<Span> = vec![arm];
+    let mut alternatives: Vec<ResolvedType> = vec![resolved];
+    for other in earlier {
+        let other_arm = other.arm();
+        if let Some(inner) = other_arm
+            && taken.iter().any(|outer| {
+                outer.start_byte <= inner.start_byte && inner.end_byte <= outer.end_byte
+            })
+        {
+            continue;
+        }
+        alternatives.push(resolve_binding_cached(
+            index,
+            registry,
+            other.file_id,
+            other.enclosing_callable,
+            other.span,
+            other,
+            depth.saturating_add(1),
+        ));
+        match other_arm {
+            Some(conditional) if !contains_use(conditional) => taken.push(conditional),
+            // Made on every path to the use: nothing earlier reaches it.
+            Some(_) | None => break,
+        }
+    }
+    alternatives
+        .into_iter()
+        .reduce(either_type)
+        .unwrap_or(ResolvedType::Unknown)
+}
+
 /// Finds the innermost matching binding for `name` visible at `call_span`,
 /// including package-level globals declared in sibling files of the same directory.
 #[expect(
@@ -5114,11 +7560,18 @@ pub(crate) fn find_binding_in_scope<'idx>(
         return best_local.or(best_global);
     }
 
-    // Otherwise the first global of that name declared in a sibling file of the directory.
+    // Otherwise the global of that name declared in a sibling file of the directory, in a
+    // language whose directory is one scope for globals (a Go package, C/C++ `extern`s, a
+    // Swift module); a module-scoped language's file sees another file's globals only through
+    // an import. Several such globals (build-tag variants) give none: no file order picks one.
     // Because `best_global` is `None`, `file_id` declares no globals named `name`, so the
-    // first global in `target_dir` with `candidate_file.id != file_id` is identical to the
-    // first global in `target_dir` overall and can be cached by `(dir_first_file, name_sym)`.
-    let target_dir = file?.dir_path.as_str();
+    // unique global in `target_dir` with `candidate_file.id != file_id` is identical to the
+    // unique global in `target_dir` overall and can be cached by `(dir_first_file, name_sym)`.
+    let indexed_file = file?;
+    if module_scoped_globals(indexed_file.language_id) {
+        return None;
+    }
+    let target_dir = indexed_file.dir_path.as_str();
     let dir_files = index.files_in_dir(target_dir);
     if dir_files.len() <= 1 {
         return None;
@@ -5148,7 +7601,7 @@ pub(crate) fn find_binding_in_scope<'idx>(
             return index.bindings.get(cached_idx?);
         }
         let mark = dep::begin_memo_frame();
-        let found = first_global_where(index, name, |candidate_file| {
+        let found = unique_global_where(index, name, |candidate_file| {
             candidate_file.dir_path == target_dir
         });
         let deps = dep::finish_memo_frame_slab(epoch, mark);
@@ -5161,9 +7614,48 @@ pub(crate) fn find_binding_in_scope<'idx>(
         });
         return found;
     }
-    first_global_where(index, name, |candidate_file| {
+    unique_global_where(index, name, |candidate_file| {
         candidate_file.id != file_id && candidate_file.dir_path == target_dir
     })
+}
+
+/// Whether a file of `language` sees only its own module's globals (and what it imports):
+/// Python, Starlark, Rust, TypeScript/JavaScript, Zig, and Java (which has none).
+fn module_scoped_globals(language: &str) -> bool {
+    matches!(
+        language,
+        "python" | "starlark" | "rust" | "zig" | "ts" | "tsx" | "js" | "jsx" | "java"
+    )
+}
+
+/// The only file/package global named `name` whose declaring file satisfies `in_scope`;
+/// `None` when there is none or several (declared in different files).
+fn unique_global_where<'idx>(
+    index: &'idx Workspace,
+    name: &str,
+    in_scope: impl Fn(&IndexedFile) -> bool,
+) -> Option<&'idx IndexedBinding> {
+    let mut found: Option<&IndexedBinding> = None;
+    for binding in index
+        .globals_named(name)?
+        .iter()
+        .filter_map(|idx| index.bindings.get(*idx))
+    {
+        if !index
+            .files
+            .get(binding.file_id.idx())
+            .is_some_and(&in_scope)
+        {
+            continue;
+        }
+        match found {
+            // Several declarations in one file: the last one, as within a file.
+            Some(prev) if prev.file_id == binding.file_id => found = Some(binding),
+            Some(_) => return None,
+            None => found = Some(binding),
+        }
+    }
+    found
 }
 
 /// The first file/package global named `name` (in [`Workspace::bindings`] order) whose
@@ -5291,23 +7783,61 @@ where
     found
 }
 
-/// Finds all `FunctionValue` bindings for `name` in scope (used for function tables).
+/// The function values the variable `name` may hold at `call_span`, each with whether it is a
+/// member read (`m := t.M`, a method value or a stored field) rather than a function name.
+///
+/// A local in scope shadows a package-level variable of that name, and an inner block's
+/// declaration (`h := b` inside `if`) shadows an outer one: of the locals whose scope covers
+/// the call, only the innermost variable's bindings count, its declaration and the
+/// assignments to it, which all share its scope's end. A binding never counts in its
+/// [`Binding::exclusive_with`] regions. A variable bound otherwise (a parameter, a call's
+/// result) holds no known function value. Without a local, the file's package-level function
+/// values count.
+///
+/// [`Binding::exclusive_with`]: uhdiff_hir::hir::Binding::exclusive_with
 pub(crate) fn find_function_values_in_scope(
     index: &Workspace,
     file_id: FileId,
     enclosing_callable: Option<CallableId>,
     call_span: Span,
     name: &str,
-) -> Vec<String> {
+) -> Vec<(String, bool)> {
+    let locals: Vec<&IndexedBinding> = index
+        .file_bindings_named(file_id, name)
+        .filter(|binding| {
+            binding.enclosing_callable == enclosing_callable
+                && enclosing_callable.is_some()
+                && call_span.start_byte >= binding.scope_span.start_byte
+                && call_span.end_byte <= binding.scope_span.end_byte
+                // Code in an excluded region never sees the binding's value.
+                && !binding.exclusive_with().iter().any(|region| {
+                    call_span.start_byte >= region.start_byte
+                        && call_span.end_byte <= region.end_byte
+                })
+        })
+        .collect();
+    let innermost = locals
+        .iter()
+        .map(|binding| binding.scope_span.end_byte)
+        .min();
     let mut targets = Vec::new();
     for binding in index.file_bindings_named(file_id, name) {
-        let in_scope = (binding.enclosing_callable == enclosing_callable
-            && enclosing_callable.is_some()
-            && call_span.start_byte >= binding.scope_span.start_byte
-            && call_span.end_byte <= binding.scope_span.end_byte)
-            || binding.enclosing_callable.is_none();
-        if in_scope && let BindingSource::FunctionValue { target } = &binding.source {
-            targets.push(target.clone());
+        let counts = innermost.map_or_else(
+            || binding.enclosing_callable.is_none(),
+            |end| {
+                locals.iter().any(|local| ptr::eq(*local, binding))
+                    && binding.scope_span.end_byte == end
+            },
+        );
+        if !counts {
+            continue;
+        }
+        if let BindingSource::FunctionValue { target } = &binding.source {
+            targets.push((target.clone(), false));
+        } else if let BindingSource::FieldAccess { expr } = &binding.source {
+            targets.push((expr.clone(), true));
+        } else {
+            // Another value: no function this variable is known to hold.
         }
     }
     targets
@@ -5809,6 +8339,15 @@ fn method_type_params(
         .collect();
     if let [only] = matching.as_slice() {
         return only.type_params.clone();
+    }
+    // Overloads that all declare the same type parameters (`<T> T read(String, Class<T>)`,
+    // `<T> T read(Reader, Class<T>)`) declare those.
+    if let Some((first, others)) = matching.split_first()
+        && others
+            .iter()
+            .all(|other| other.type_params == first.type_params)
+    {
+        return first.type_params.clone();
     }
     let all_with_params: Vec<_> = cids
         .iter()
@@ -6325,12 +8864,14 @@ pub(crate) fn owner_field(
 }
 
 /// The type of a field typed by the value assigned to it (`self.console = get_console()`),
-/// on `ids` or the bases they embed: the value resolved in the declaring file.
+/// on `ids` or the bases they embed: the value resolved in the declaring file. With an
+/// `element_suffix` (`[k]`), what those index groups read from the value
+/// ([`indexed_source_value`]).
 fn field_value_type(
     index: &Workspace,
     registry: &Registry,
     ids: &[TypeId],
-    field: &str,
+    (field, element_suffix): (&str, Option<&str>),
     depth: u8,
 ) -> ResolvedType {
     if depth > 12 {
@@ -6346,7 +8887,7 @@ fn field_value_type(
             .find(|candidate| candidate.name.as_deref() == Some(field))
         {
             return named.value.as_ref().map_or(ResolvedType::Unknown, |value| {
-                resolve_binding_source(
+                let whole = resolve_binding_source(
                     index,
                     registry,
                     decl.file_id,
@@ -6354,7 +8895,18 @@ fn field_value_type(
                     named.span,
                     value,
                     depth.saturating_add(1),
-                )
+                );
+                match element_suffix {
+                    Some(suffix) => indexed_source_value(
+                        index,
+                        registry,
+                        (decl.file_id, None, named.span),
+                        value,
+                        (suffix, &whole),
+                        depth,
+                    ),
+                    None => whole,
+                }
             });
         }
         for base in decl
@@ -6364,8 +8916,13 @@ fn field_value_type(
         {
             if let TypeLookup::Found(found) = index.lookup_type(decl.file_id, &base.type_name) {
                 let bases: Vec<TypeId> = found.into_iter().filter(|other| other != id).collect();
-                let inherited =
-                    field_value_type(index, registry, &bases, field, depth.saturating_add(1));
+                let inherited = field_value_type(
+                    index,
+                    registry,
+                    &bases,
+                    (field, element_suffix),
+                    depth.saturating_add(1),
+                );
                 if inherited != ResolvedType::Unknown {
                     return inherited;
                 }
@@ -6568,7 +9125,7 @@ fn substitute_type_params_depth<'text>(
 
 /// Invokes `visit` for each comma-separated generic type argument inside `[...]` or `<...>`,
 /// without allocating an intermediate `Vec`.
-fn for_each_bracket_arg<'expr>(expr: &'expr str, mut visit: impl FnMut(&'expr str)) {
+pub(crate) fn for_each_bracket_arg<'expr>(expr: &'expr str, mut visit: impl FnMut(&'expr str)) {
     let bytes = expr.as_bytes();
     let mut start = None;
     let mut open_ch = b'<';
@@ -6667,18 +9224,406 @@ fn extract_bracket_args(expr: &str) -> Vec<&str> {
     out
 }
 
-/// The type a member call on a generated type (`ids`, declared in another language than
-/// `file_id`) returns, so chains stay typed: a stub method returns its rpc's response type;
-/// an accessor (`getFoo`, `GetFoo`, `foo`, `has_foo`) the declared field's type; any other
-/// member (builders, setters, `build`) the generated type itself.
-fn generated_member_return(
+/// The type a call of the generated name `callee` through its module returns: what the
+/// generator fixes for a free function (Go `userpb.NewUserServiceClient(conn)` is a
+/// `UserServiceClient`, [`GeneratedRole::Function`]), and for a generated type the value it
+/// constructs or converts to (Python `user_pb2_grpc.UserServiceStub(channel)`,
+/// `user_pb2.GetUserRequest(id = ..)`). A registration function returns nothing.
+fn generated_function_return(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    callee: &str,
+) -> Option<ResolvedType> {
+    if index.generated_types.is_empty() {
+        return None;
+    }
+    let face = generated_face(callee);
+    let lang = index.files.get(file_id.idx())?.language_id;
+    let functions = index.lookup_generated_as(file_id, callee, GeneratedRole::Function);
+    if !functions.is_empty() {
+        let extras = &index.generated_extras;
+        if let Some(shape) = extras.shape(&functions, lang, face, hir::GENERATED_CALL_MEMBER) {
+            let slot = generated::slot_of(shape, 0);
+            return Some(generated_slot_value(index, registry, &functions, slot));
+        }
+        let decl = functions.first().and_then(|id| index.types.get(id.idx()))?;
+        return Some(ResolvedType::internal(
+            decl.name.clone(),
+            Vec::new(),
+            functions,
+        ));
+    }
+    for role in [GeneratedRole::Registrar, GeneratedRole::Descriptor] {
+        if !index.lookup_generated_as(file_id, callee, role).is_empty() {
+            return None;
+        }
+    }
+    let ids = index.lookup_generated(file_id, callee);
+    (!ids.is_empty()).then(|| ResolvedType::internal(face.to_owned(), Vec::new(), ids))
+}
+
+/// The value the shape slot `slot` ([`hir::GENERATED_SHAPE_GRAMMAR`]) describes, for a
+/// member of the generated declarations `ids`: a value still inside runtime layers is named
+/// by them ([`generated::WRAPPED_PREFIX`]); a message is the declaration its proto type text
+/// names in the `.proto` file of `ids`.
+fn generated_slot_value(
+    index: &Workspace,
+    registry: &Registry,
+    ids: &[TypeId],
+    slot: &str,
+) -> ResolvedType {
+    let layers = generated::layers_of(slot);
+    let rest = slot.get(layers.len()..).unwrap_or("");
+    let message = |text: &str| {
+        let decl = ids.first().and_then(|id| index.types.get(id.idx()))?;
+        match classify_type_expr(index, registry, decl.file_id, text) {
+            ResolvedType::Internal(inner) if !inner.ids.is_empty() => Some(inner),
+            ResolvedType::Internal(_)
+            | ResolvedType::Package(_)
+            | ResolvedType::External {
+                is_stdlib: _,
+                origin: _,
+                member: _,
+            }
+            | ResolvedType::Union(_)
+            | ResolvedType::Builtin
+            | ResolvedType::InterfaceLiteral(_)
+            | ResolvedType::Unknown => None,
+        }
+    };
+    let wrapped = |marker: &str, target_ids: Vec<TypeId>| {
+        ResolvedType::internal(
+            format!("{}{layers}{marker}", generated::WRAPPED_PREFIX),
+            Vec::new(),
+            target_ids,
+        )
+    };
+    match generated::target_of(rest) {
+        generated::Target::Message(text) => match (message(text), layers.is_empty()) {
+            (Some(inner), true) => ResolvedType::Internal(inner),
+            (Some(inner), false) => wrapped("=", inner.ids),
+            // A message the workspace does not declare (`google.protobuf.Empty`).
+            (None, true) => ResolvedType::Unknown,
+            (None, false) => {
+                if text.is_empty() {
+                    wrapped("", ids.to_vec())
+                } else {
+                    wrapped(&format!("={text}"), ids.to_vec())
+                }
+            }
+        },
+        generated::Target::Name(name) if layers.is_empty() => {
+            ResolvedType::internal(name.to_owned(), Vec::new(), ids.to_vec())
+        }
+        generated::Target::Name(_) | generated::Target::Builtin | generated::Target::Nothing
+            if !layers.is_empty() =>
+        {
+            wrapped(rest, ids.to_vec())
+        }
+        generated::Target::Builtin => ResolvedType::Builtin,
+        generated::Target::Name(_) | generated::Target::Nothing => ResolvedType::Unknown,
+    }
+}
+
+/// A generated value as its members are looked up: `owner` and `ids` themselves, or, for a
+/// generated name that only renames a runtime type (Go `Chat_ListServer`, a
+/// `grpc.ServerStreamingServer[Msg]`: the name's [`hir::GENERATED_SELF_MEMBER`] shape), the
+/// wrapped value that shape describes.
+pub(crate) fn generated_value<'own>(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    owner: &'own str,
+    ids: &'own [TypeId],
+) -> (Cow<'own, str>, Cow<'own, [TypeId]>) {
+    let as_is = (Cow::Borrowed(owner), Cow::Borrowed(ids));
+    if owner.starts_with(generated::WRAPPED_PREFIX) {
+        return as_is;
+    }
+    let Some(lang) = index.files.get(file_id.idx()).map(|file| file.language_id) else {
+        return as_is;
+    };
+    let face = generated_face(owner);
+    let Some(shape) = index
+        .generated_extras
+        .shape(ids, lang, face, hir::GENERATED_SELF_MEMBER)
+    else {
+        return as_is;
+    };
+    match generated_slot_value(index, registry, ids, generated::slot_of(shape, 0)) {
+        ResolvedType::Internal(inner) => (Cow::Owned(inner.name), Cow::Owned(inner.ids)),
+        ResolvedType::Package(_)
+        | ResolvedType::External {
+            is_stdlib: _,
+            origin: _,
+            member: _,
+        }
+        | ResolvedType::Union(_)
+        | ResolvedType::Builtin
+        | ResolvedType::InterfaceLiteral(_)
+        | ResolvedType::Unknown => as_is,
+    }
+}
+
+/// What the member `method` of the wrapped generated value `spec` (the name after
+/// [`generated::WRAPPED_PREFIX`]) with target declarations `ids` returns in return slot
+/// `slot`: the rest of the value for a member the outermost layer yields, the layer type's
+/// own unknown member otherwise. `Err` hands back the generated name and member to look up
+/// instead, when every layer left is see-through and does not yield `method`.
+fn wrapped_member_return<'spec>(
+    spec: &'spec str,
+    ids: &[TypeId],
+    index: &Workspace,
+    method: &str,
+    slot: usize,
+) -> Result<ResolvedType, &'spec str> {
+    let mut rest = spec;
+    while let Some((layer, inner)) = generated::split_layer(rest) {
+        match layer.yield_of(method) {
+            generated::Yield::Inner { extra_slots } => {
+                if extra_slots && slot > 0 {
+                    return Ok(ResolvedType::Builtin);
+                }
+                if generated::split_layer(inner).is_some() {
+                    return Ok(ResolvedType::internal(
+                        format!("{}{inner}", generated::WRAPPED_PREFIX),
+                        Vec::new(),
+                        ids.to_vec(),
+                    ));
+                }
+                return Ok(match generated::target_of(inner) {
+                    generated::Target::Message(text) => {
+                        if text.is_empty() {
+                            ids.first().and_then(|id| index.types.get(id.idx())).map_or(
+                                ResolvedType::Unknown,
+                                |decl| {
+                                    ResolvedType::internal(
+                                        decl.name.clone(),
+                                        Vec::new(),
+                                        ids.to_vec(),
+                                    )
+                                },
+                            )
+                        } else {
+                            ResolvedType::Unknown
+                        }
+                    }
+                    generated::Target::Name(name) => {
+                        ResolvedType::internal(name.to_owned(), Vec::new(), ids.to_vec())
+                    }
+                    generated::Target::Builtin => ResolvedType::Builtin,
+                    generated::Target::Nothing => ResolvedType::Unknown,
+                });
+            }
+            generated::Yield::Opaque if layer.transparent => rest = inner,
+            generated::Yield::Opaque => {
+                return Ok(ResolvedType::External {
+                    is_stdlib: layer.is_stdlib,
+                    origin: layer.origin.to_owned(),
+                    member: Some(format!("{}.{method}", layer.type_name)),
+                });
+            }
+        }
+    }
+    match generated::target_of(rest) {
+        generated::Target::Name(name) => Err(name),
+        generated::Target::Message(_) => Err(""),
+        generated::Target::Builtin => Ok(ResolvedType::Builtin),
+        generated::Target::Nothing => Ok(ResolvedType::Unknown),
+    }
+}
+
+/// What a generated stub call returns when the extractor recorded it as the type its callee
+/// names (`call = stub.List(req)` in a language where a call and a construction read the
+/// same): `type_name` is `<value>.<method>`, with the value a generated one. `None` for
+/// anything else.
+fn generated_call_as_type(
+    index: &Workspace,
+    registry: &Registry,
+    (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
+    type_name: &str,
+    depth: u8,
+) -> Option<ResolvedType> {
+    if index.generated_rpcs.is_empty() || depth >= 4 {
+        return None;
+    }
+    let (value, method) = type_name.rsplit_once('.')?;
+    let ResolvedType::Internal(inner) = resolve_expr_type(
+        index,
+        registry,
+        file_id,
+        enclosing_callable,
+        call_span,
+        value,
+        depth.saturating_add(1),
+    ) else {
+        return None;
+    };
+    if !index.is_generated_reference(file_id, &inner.ids) {
+        return None;
+    }
+    generated_member_return(
+        index,
+        registry,
+        file_id,
+        (&inner.name, &inner.ids),
+        method,
+        0,
+    )
+}
+
+/// The element a loop over a generated stream handle binds (Python `for item in
+/// stub.List(req)`): what the handle's iteration member yields. `None` when `collection` is
+/// no value inside a generated runtime layer, or the layer is not iterated.
+fn generated_stream_element(
+    index: &Workspace,
+    registry: &Registry,
+    (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
+    collection: &str,
+    depth: u8,
+) -> Option<ResolvedType> {
+    if index.generated_rpcs.is_empty() || depth >= 4 || !collection.ends_with(')') {
+        return None;
+    }
+    let ResolvedType::Internal(inner) = resolve_expr_type(
+        index,
+        registry,
+        file_id,
+        enclosing_callable,
+        call_span,
+        collection,
+        depth.saturating_add(1),
+    ) else {
+        return None;
+    };
+    let spec = inner.name.strip_prefix(generated::WRAPPED_PREFIX)?;
+    let (layer, _) = generated::split_layer(spec)?;
+    let iterated = ["__next__", "__anext__"].into_iter().find(|member| {
+        matches!(
+            layer.yield_of(member),
+            generated::Yield::Inner { extra_slots: _ }
+        )
+    })?;
+    wrapped_member_return(spec, &inner.ids, index, iterated, 0).ok()
+}
+
+/// The type of the generated method `name` of a generated value read without being called
+/// (`stub.Get.future(req)`): the shape the generator gives the member as a value
+/// ([`hir::GENERATED_VALUE_SUFFIX`]), else nothing typed. In no case what calling it would
+/// return. `None` for any other member (a field, a member of a runtime layer).
+fn generated_member_read(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (owner, ids): (&str, &[TypeId]),
+    name: &str,
+) -> Option<ResolvedType> {
+    let lang = index.files.get(file_id.idx())?.language_id;
+    let (value, value_ids) = generated_value(index, registry, file_id, owner, ids);
+    if value.starts_with(generated::WRAPPED_PREFIX) {
+        return None;
+    }
+    let extras = &index.generated_extras;
+    let face = generated_face(value.as_ref());
+    let read = format!("{name}{}", hir::GENERATED_VALUE_SUFFIX);
+    if let Some(shape) = extras.shape(value_ids.as_ref(), lang, face, &read) {
+        let slot = generated::slot_of(shape, 0);
+        let mut val = generated_slot_value(index, registry, value_ids.as_ref(), slot);
+        if lang == "python"
+            && let ResolvedType::Internal(inner) = &mut val
+        {
+            inner.generated_member = Some(name.to_owned());
+        }
+        return Some(val);
+    }
+    extras
+        .shape(value_ids.as_ref(), lang, face, name)
+        .map(|_| ResolvedType::Unknown)
+}
+
+/// What Python gRPC `MultiCallable` `.future(...)` / `.with_call(...)` returns in slot `slot`:
+/// `[grpc|Future|result]=<Resp>` for `.future()`, and `<Resp>` / `[grpc|Call|]` for
+/// `.with_call()`.
+fn generated_multicallable_return(
     index: &Workspace,
     registry: &Registry,
     file_id: FileId,
     ids: &[TypeId],
+    rpc_method: &str,
     method_name: &str,
+    slot: usize,
 ) -> Option<ResolvedType> {
     let lang = index.files.get(file_id.idx())?.language_id;
+    if lang != "python" || !matches!(method_name, "future" | "with_call") {
+        return None;
+    }
+    let lang_owned = lang.to_owned();
+    let rpc_owned = rpc_method.to_owned();
+    let mut resp_type: Option<String> = None;
+    for &id in ids {
+        for &rpc in index
+            .generated_rpcs
+            .get(&(id, lang_owned.clone(), rpc_owned.clone()))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(callable) = index.callables.get(rpc.idx())
+                && let Some(ret) = callable.return_types.first()
+            {
+                if resp_type.as_ref().is_some_and(|prev| prev != ret) {
+                    return None;
+                }
+                resp_type = Some(ret.clone());
+            }
+        }
+    }
+    let ret = resp_type?;
+    let slot_shape = match method_name {
+        "future" => format!("[grpc|Future|result]={ret}"),
+        "with_call" => {
+            if slot == 0 {
+                format!("={ret}")
+            } else {
+                "[grpc|Call|]".to_owned()
+            }
+        }
+        _ => return None,
+    };
+    Some(generated_slot_value(index, registry, ids, &slot_shape))
+}
+
+/// The type a member call on a generated value (`owner` naming it, `ids` declared in another
+/// language than `file_id`) returns in return slot `slot`, so chains stay typed:
+/// - what the generator fixes for the member ([`hir::GeneratedName::returns`]: a stub method
+///   returns its rpc's response, or the stream handle, future or `Result` around it, by
+///   language and rpc kind; a factory the stub);
+/// - for a value still inside a runtime layer, the rest of it from a member that layer
+///   yields (`stream.Recv()`), nothing typed from any other;
+/// - an accessor (`getFoo`, `GetFoo`, `foo`, `has_foo`) the declared field's type;
+/// - any other member (builders, setters, `build`) the generated value itself.
+fn generated_member_return(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (written_owner, written_ids): (&str, &[TypeId]),
+    method_name: &str,
+    slot: usize,
+) -> Option<ResolvedType> {
+    let lang = index.files.get(file_id.idx())?.language_id;
+    let (value, value_ids) = generated_value(index, registry, file_id, written_owner, written_ids);
+    let (owner, ids) = (value.as_ref(), value_ids.as_ref());
+    let mut face = generated_face(owner);
+    if let Some(spec) = owner.strip_prefix(generated::WRAPPED_PREFIX) {
+        match wrapped_member_return(spec, ids, index, method_name, slot) {
+            Ok(resolved) => return Some(resolved),
+            Err(inner) => face = inner,
+        }
+    }
+    if let Some(shape) = index.generated_extras.shape(ids, lang, face, method_name) {
+        let slot_text = generated::slot_of(shape, slot);
+        return Some(generated_slot_value(index, registry, ids, slot_text));
+    }
     if !index.generated_rpcs.is_empty() {
         let lang_owned = lang.to_owned();
         let method_owned = method_name.to_owned();
@@ -6688,6 +9633,7 @@ fn generated_member_return(
                 .get(&(*id, lang_owned.clone(), method_owned.clone()))
                 .map_or(&[][..], Vec::as_slice)
             {
+                // A stub the generator's shapes do not cover: the rpc's response.
                 if let Some(callable) = index.callables.get(rpc.idx())
                     && let Some(ret) = callable.return_types.first()
                 {
@@ -6713,21 +9659,26 @@ fn generated_member_return(
             | ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _,
             }
             | ResolvedType::Builtin
             | ResolvedType::InterfaceLiteral(_)
             | ResolvedType::Unknown => ResolvedType::External {
                 is_stdlib: true,
                 origin: field_type,
+                member: None,
             },
         });
     }
-    let decl = ids.first().and_then(|id| index.types.get(id.idx()))?;
-    Some(ResolvedType::internal(
-        decl.name.clone(),
-        Vec::new(),
-        ids.to_vec(),
-    ))
+    // The value itself, under the generated name it has (a stub stays that stub flavour).
+    let name = if face.is_empty() {
+        ids.first()
+            .and_then(|id| index.types.get(id.idx()))
+            .map(|decl| decl.name.clone())?
+    } else {
+        face.to_owned()
+    };
+    Some(ResolvedType::internal(name, Vec::new(), ids.to_vec()))
 }
 
 /// Whether `name` with `'_'` removed equals `squashed` ASCII case-insensitively.
@@ -6826,6 +9777,10 @@ fn classify_type_expr_within(
     aliases: u8,
 ) -> ResolvedType {
     let cleaned = clean_raw_type(raw);
+    // An untyped parameter's binding (`def f(conn)`) only shadows: its value has no type.
+    if cleaned.is_empty() {
+        return ResolvedType::Unknown;
+    }
     let language = file_language(index, file_id);
     if cleaned.ends_with("#assoc")
         && let Some(bound) = associated_type_bound(index, registry, file_id, cleaned)
@@ -6850,6 +9805,13 @@ fn classify_type_expr_within(
     }
     if let Some(members) = union_members(language, cleaned) {
         return classify_union(index, registry, file_id, &members, aliases);
+    }
+    // A top type (`Any`, `any`, `unknown`, `object`) says nothing about the value: never the
+    // module that declares it (`typing`) nor anything else a call on it could be named by.
+    if is_top_type(language, cleaned)
+        && !matches!(index.lookup_type(file_id, cleaned), TypeLookup::Found(_))
+    {
+        return ResolvedType::Unknown;
     }
 
     // Rust smart-pointer wrappers (`Arc<T>`, `Rc<T>`, `Box<T>`, `Pin<T>`): unwrap to `T` when
@@ -6884,14 +9846,57 @@ fn classify_type_expr_within(
             ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _,
             }
             | ResolvedType::Builtin
             | ResolvedType::Unknown => ResolvedType::External {
                 is_stdlib: true,
                 origin: wrapper_name.to_owned(),
+                member: None,
             },
             other @ (ResolvedType::Package(_) | ResolvedType::InterfaceLiteral(_)) => other,
         };
+    }
+
+    // C++ smart pointers (`std::unique_ptr<T>`, `std::shared_ptr<T>`): unwrap to `T` when the
+    // wrapper is `std::`-prefixed or not a workspace type.
+    if language == Some("cpp")
+        && let Some(open) = cleaned.find('<')
+        && cleaned.ends_with('>')
+    {
+        let wrapper = trim_fast(cleaned.get(..open).unwrap_or(""));
+        let short_wrapper = wrapper.rsplit(['.', ':']).next().unwrap_or(wrapper);
+        let is_std = wrapper.starts_with("std::") || wrapper.starts_with("std.");
+        if matches!(short_wrapper, "unique_ptr" | "shared_ptr")
+            && (is_std
+                || !matches!(
+                    index.lookup_type(file_id, short_wrapper),
+                    TypeLookup::Found(_)
+                ))
+        {
+            let inner = cleaned
+                .get(open.saturating_add(1)..cleaned.len().saturating_sub(1))
+                .unwrap_or("");
+            let first_arg = split_top_level_3(inner, ',').0[0].trim();
+            if !first_arg.is_empty() {
+                return classify_type_expr_within(index, registry, file_id, first_arg, aliases);
+            }
+        }
+    }
+
+    // TS/JS trailing array types (`Todo[]`, `readonly Todo[]`, `Todo[][]`) are `Array`, never
+    // unwrapped by `index.lookup_type` -> `strip_type_wrappers` to `Todo`.
+    if matches!(language, Some("ts" | "tsx" | "js" | "jsx")) {
+        let stripped = cleaned
+            .strip_prefix("readonly ")
+            .map_or(cleaned, str::trim_start);
+        if stripped.ends_with("[]") {
+            return ResolvedType::External {
+                is_stdlib: true,
+                origin: "Array".to_owned(),
+                member: None,
+            };
+        }
     }
 
     match index.lookup_type(file_id, cleaned) {
@@ -6927,14 +9932,27 @@ fn classify_type_expr_within(
                         target,
                         aliases.saturating_add(1),
                     );
-                    matches!(
+                    let transparent = decl
+                        .fields
+                        .iter()
+                        .any(|field| field.name.as_deref() == Some(hir::TRANSPARENT_ALIAS_FIELD));
+                    let external = matches!(
+                        resolved,
+                        ResolvedType::External {
+                            is_stdlib: _,
+                            origin: _,
+                            member: _
+                        }
+                    );
+                    let stdlib = matches!(
                         resolved,
                         ResolvedType::External {
                             is_stdlib: true,
                             origin: _,
+                            member: _
                         }
-                    )
-                    .then_some(resolved)
+                    );
+                    (stdlib || transparent && external).then_some(resolved)
                 } else if type_args.is_empty() {
                     Some(classify_type_expr_within(
                         index,
@@ -6989,6 +10007,7 @@ fn classify_type_expr_within(
                 if let Some(ResolvedType::External {
                     is_stdlib: true,
                     origin,
+                    member: _,
                 }) = target_resolved.as_ref()
                     && matches!(origin.as_str(), "Result" | "Option")
                     && decl.methods.is_empty()
@@ -6998,7 +10017,26 @@ fn classify_type_expr_within(
                         type_args,
                         ids,
                         wrappers: vec![origin.clone()],
+                        generated_member: None,
                     }));
+                }
+                // A transparent alias (`uhdiff_hir::hir::TRANSPARENT_ALIAS_FIELD`: Go
+                // `type C = lib.Client`, Python `SessionDep = Annotated[Session, ...]`)
+                // denotes its external target itself, wherever it is imported.
+                if decl.methods.is_empty()
+                    && decl
+                        .fields
+                        .iter()
+                        .any(|field| field.name.as_deref() == Some(hir::TRANSPARENT_ALIAS_FIELD))
+                    && let Some(
+                        external @ ResolvedType::External {
+                            is_stdlib: _,
+                            origin: _,
+                            member: _,
+                        },
+                    ) = target_resolved.as_ref()
+                {
+                    return external.clone();
                 }
                 if let Some(ResolvedType::Internal(target_inner)) = target_resolved
                     && (!target_inner.type_args.is_empty() || !target_inner.wrappers.is_empty())
@@ -7024,6 +10062,7 @@ fn classify_type_expr_within(
                         type_args: scoped_args,
                         ids: merged_ids,
                         wrappers: target_inner.wrappers,
+                        generated_member: None,
                     }));
                 }
             }
@@ -7049,7 +10088,43 @@ fn classify_type_expr_within(
             } else {
                 import_path
             };
-            return ResolvedType::External { is_stdlib, origin };
+            // The type the expression names inside its origin (`http.Client` ->
+            // `Client`), unless the origin is that type itself (Java `java.util.List`).
+            let no_ext = cleaned.strip_suffix("#ext").unwrap_or(cleaned);
+            if let Some((declared_origin, declared_member)) =
+                declared_external_identity(index, registry, file_id, no_ext)
+            {
+                // A top type reached through a module alias (`t.Any`) is still one.
+                let qualified = declared_member
+                    .as_deref()
+                    .map(|name| format!("{declared_origin}.{name}"));
+                if qualified
+                    .as_deref()
+                    .is_some_and(|name| is_top_type(language, name))
+                {
+                    return ResolvedType::Unknown;
+                }
+                return ResolvedType::External {
+                    is_stdlib,
+                    origin: declared_origin,
+                    member: declared_member,
+                };
+            }
+            let short = normalize_type_name(no_ext)
+                .rsplit(['.', ':', '/', '$'])
+                .next()
+                .unwrap_or_default();
+            let member = (!short.is_empty()
+                && short.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                && !origin
+                    .strip_suffix(short)
+                    .is_some_and(|head| head.is_empty() || head.ends_with(['.', '/', ':', '$'])))
+            .then(|| short.to_owned());
+            return ResolvedType::External {
+                is_stdlib,
+                origin,
+                member,
+            };
         }
         TypeLookup::NotFound => {}
     }
@@ -7089,7 +10164,8 @@ fn classify_type_expr_within(
             ResolvedType::Internal(_)
                 | ResolvedType::External {
                     is_stdlib: _,
-                    origin: _
+                    origin: _,
+                    member: _
                 }
         )
     {
@@ -7103,10 +10179,65 @@ fn classify_type_expr_within(
         return ResolvedType::External {
             is_stdlib: true,
             origin: norm.to_owned(),
+            member: None,
         };
     }
 
+    // A Python / Starlark builtin value type no workspace type or import shadows
+    // (`s: str`, `xs: list[int]`): its methods are the language's own.
+    if matches!(language, Some("python" | "starlark")) && is_dynamic_builtin_type(cleaned_base) {
+        return ResolvedType::Builtin;
+    }
+
+    // Any other builtin type of the language (`Exception`, `builtins.dict`), which no
+    // workspace type or import shadows either.
+    if index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id))
+        .is_some_and(|adapter| adapter.is_builtin_type(cleaned_base))
+    {
+        return ResolvedType::Builtin;
+    }
+
     ResolvedType::Unknown
+}
+
+/// Whether `name` is a Python / Starlark builtin value type (`str`, `list`, `dict`, ..).
+fn is_dynamic_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "str"
+            | "bytes"
+            | "bytearray"
+            | "list"
+            | "dict"
+            | "set"
+            | "frozenset"
+            | "tuple"
+            | "int"
+            | "float"
+            | "complex"
+            | "bool"
+    )
+}
+
+/// Whether the receiver text `qualifier` of a Python / Starlark call is a literal whose type
+/// is a builtin (`"/".join(..)`, `f"{x}".strip()`, `[].append(..)`, `{}.get(..)`).
+pub(crate) fn is_dynamic_builtin_literal(
+    index: &Workspace,
+    file_id: FileId,
+    qualifier: &str,
+) -> bool {
+    if !matches!(file_language(index, file_id), Some("python" | "starlark")) {
+        return false;
+    }
+    let prefix_len = qualifier
+        .bytes()
+        .take_while(|byte| matches!(byte.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'))
+        .count();
+    let rest = qualifier.get(prefix_len..).unwrap_or_default();
+    prefix_len <= 2 && rest.starts_with(['"', '\'']) || qualifier.starts_with(['[', '{'])
 }
 
 /// Whether a chain walk stops at `current` before the `next` step: an untyped, builtin or
@@ -7130,7 +10261,8 @@ fn chain_stops(
             | ResolvedType::InterfaceLiteral(_)
             | ResolvedType::External {
                 is_stdlib: _,
-                origin: _
+                origin: _,
+                member: _
             }
     )
 }
@@ -7253,7 +10385,8 @@ const fn may_be_collection(current: &ResolvedType) -> bool {
             | ResolvedType::InterfaceLiteral(_)
             | ResolvedType::External {
                 is_stdlib: true,
-                origin: _
+                origin: _,
+                member: _
             }
     )
 }
@@ -7293,6 +10426,34 @@ fn is_element_accessor(index: &Workspace, file_id: FileId, step: &str) -> bool {
                 && (step == name || step.ends_with(')'))
         }
         Some("swift") => step == "pointee",
+        // A JDK container's element or value read (`list.get(0)`, `map.get(k)`,
+        // `opt.orElseThrow()`, `it.next()`): what its type argument says, as an index reads it.
+        Some("java") => matches!(
+            name,
+            "get"
+                | "getFirst"
+                | "getLast"
+                | "getOrDefault"
+                | "computeIfAbsent"
+                | "orElse"
+                | "orElseGet"
+                | "orElseThrow"
+                | "next"
+                | "previous"
+                | "peek"
+                | "peekFirst"
+                | "peekLast"
+                | "poll"
+                | "pollFirst"
+                | "pollLast"
+                | "pop"
+                | "element"
+                | "first"
+                | "last"
+                | "firstElement"
+                | "lastElement"
+                | "take"
+        ),
         _ => false,
     }
 }
@@ -7300,6 +10461,32 @@ fn is_element_accessor(index: &Workspace, file_id: FileId, step: &str) -> bool {
 /// The adapter id of `file_id`'s language (`"go"`, `"python"`).
 fn file_language(index: &Workspace, file_id: FileId) -> Option<&'static str> {
     index.files.get(file_id.idx()).map(|file| file.language_id)
+}
+
+/// Whether `ty`, in the TS/JS file `file_id`, is a library collection of the platform
+/// (`Array`, `NodeList`, `Map`, ..) that the adapter's return table types without its
+/// elements (`Object.keys(o)`, `querySelectorAll(..)`): an element of it is unknown, never
+/// the collection itself.
+fn js_untyped_collection(index: &Workspace, file_id: FileId, ty: &ResolvedType) -> bool {
+    matches!(
+        ty,
+        ResolvedType::External {
+            is_stdlib: true,
+            origin,
+            member: None,
+        } if matches!(
+            origin.as_str(),
+            "Array"
+                | "ReadonlyArray"
+                | "NodeList"
+                | "HTMLCollection"
+                | "Set"
+                | "Map"
+                | "URLSearchParams"
+                | "Headers"
+        )
+    ) && file_language(index, file_id)
+        .is_some_and(|lang| matches!(lang, "ts" | "tsx" | "js" | "jsx"))
 }
 
 /// Languages whose adapters mark every module-qualified call as a path
@@ -7512,6 +10699,7 @@ fn classify_substituted(
                 | ResolvedType::External {
                     is_stdlib: _,
                     origin: _,
+                    member: _,
                 }
                 | ResolvedType::Union(_)
                 | ResolvedType::Builtin
@@ -7544,19 +10732,66 @@ fn unwrap_collection_alias(
             if let Some(decl) = index.types.get(type_id.idx())
                 && let Some(alias_target) = decl.alias_target.as_deref()
             {
-                let trimmed = alias_target.trim();
+                let (target_file, substituted) = instantiate_alias_target(
+                    decl.file_id,
+                    alias_target,
+                    &decl.type_params,
+                    &inner.type_args,
+                );
+                let trimmed = substituted.trim();
                 let array_elem = (file_language(index, decl.file_id) == Some("go"))
                     .then(|| go_array_element(trimmed))
                     .flatten();
-                if array_elem.is_some() || trimmed.starts_with("[]") || trimmed.starts_with("map[")
-                {
+                if array_elem.is_some() || trimmed.starts_with("[]") {
                     let elem = array_elem.unwrap_or(trimmed);
-                    return classify_type_expr(index, registry, decl.file_id, elem);
+                    return classify_type_expr(index, registry, target_file, elem);
+                }
+                if trimmed.starts_with("map[") {
+                    let elem = element_type_expr(trimmed, ElementPart::Values).unwrap_or(trimmed);
+                    return classify_type_expr(index, registry, target_file, elem);
+                }
+                if matches!(
+                    file_language(index, decl.file_id),
+                    Some("ts" | "tsx" | "js" | "jsx")
+                ) && (trimmed.starts_with("Record<") || trimmed.starts_with("ReadonlyRecord<"))
+                    && let Some(val) = element_type_expr(trimmed, ElementPart::Values)
+                {
+                    return classify_type_expr(index, registry, target_file, val);
                 }
             }
         }
     }
     resolved.clone()
+}
+
+/// Instantiates a `TypeKind::Alias`'s `alias_target` with concrete `type_args` when `type_params`
+/// are present, returning the file context and substituted text.
+fn instantiate_alias_target<'target>(
+    decl_file: FileId,
+    alias_target: &'target str,
+    type_params: &[String],
+    type_args: &[(FileId, String)],
+) -> (FileId, Cow<'target, str>) {
+    if type_params.is_empty() || type_args.is_empty() {
+        return (decl_file, Cow::Borrowed(alias_target));
+    }
+    let mut target_file = decl_file;
+    let mut text = Cow::Borrowed(alias_target);
+    for (param, (arg_file, arg_text)) in type_params.iter().zip(type_args) {
+        let param_name = type_param_name(param);
+        if arg_text.is_empty() {
+            continue;
+        }
+        if text.trim() == param_name {
+            target_file = *arg_file;
+            text = Cow::Owned(arg_text.clone());
+            break;
+        }
+        if let Cow::Owned(replaced) = replace_type_ident(&text, param_name, arg_text) {
+            text = Cow::Owned(replaced);
+        }
+    }
+    (target_file, text)
 }
 
 /// The element type of a Go fixed-size array type expression: `T` for `[3]T` or `[N]T`.
@@ -7617,6 +10852,229 @@ fn iterated_element(
         (Some(one), None) | (None, Some(one)) => one,
         (Some(one), Some(other)) if one == other => one,
         (Some(_) | None, Some(_) | None) => ResolvedType::Unknown,
+    }
+}
+
+/// Whether `file_id`'s language types an index into a value only by what the value's declared
+/// type says it holds ([`Adapter::index_reads_declared_element`]).
+fn index_reads_declared_element(index: &Workspace, registry: &Registry, file_id: FileId) -> bool {
+    index
+        .files
+        .get(file_id.idx())
+        .and_then(|file| registry.by_id(file.language_id))
+        .is_some_and(Adapter::index_reads_declared_element)
+}
+
+/// What one index reads from a value of type `value` whose declared type text names no
+/// element ([`Adapter::index_reads_declared_element`]): what the workspace type's
+/// `__getitem__` declares, or what the adapter knows a library type's returns (a Python
+/// `Counter` holds counts). Unknown otherwise: never `value` itself, whose methods its
+/// elements lack.
+fn subscripted_value(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    value: &ResolvedType,
+) -> ResolvedType {
+    match value {
+        ResolvedType::Internal(inner) => {
+            let Some((ret_file, ret)) =
+                method_return(index, (&inner.name, &inner.ids), "__getitem__", None, 0)
+            else {
+                return ResolvedType::Unknown;
+            };
+            if clean_type_path(&ret) == "Self" {
+                return value.clone();
+            }
+            let owner_params = if inner.type_args.is_empty() {
+                Vec::new()
+            } else {
+                owner_type_params(index, &inner.name, &inner.ids)
+            };
+            instantiate(
+                index,
+                registry,
+                ret_file,
+                &ret,
+                (&owner_params, &inner.type_args),
+            )
+        }
+        ResolvedType::External {
+            is_stdlib: _,
+            origin: _,
+            member: _,
+        } => external_member_return(index, registry, file_id, value, ("__getitem__", 0))
+            .unwrap_or(ResolvedType::Unknown),
+        ResolvedType::Union(members) => members
+            .iter()
+            .map(|member| subscripted_value(index, registry, file_id, member))
+            .reduce(either_type)
+            .unwrap_or(ResolvedType::Unknown),
+        ResolvedType::Package(_)
+        | ResolvedType::Builtin
+        | ResolvedType::InterfaceLiteral(_)
+        | ResolvedType::Unknown => ResolvedType::Unknown,
+    }
+}
+
+/// The declared type `ty` (written in `ty_file`) of an element an index read: unknown for
+/// the language's top type (`list[Any]`), which names nothing to call.
+fn classify_element(
+    index: &Workspace,
+    registry: &Registry,
+    ty_file: FileId,
+    ty: &str,
+) -> ResolvedType {
+    if is_top_type(file_language(index, ty_file), ty) {
+        ResolvedType::Unknown
+    } else {
+        classify_type_expr(index, registry, ty_file, ty)
+    }
+}
+
+/// The type of `segment`, the call `call` (of result type `returned`) with any index groups
+/// written after it. `load()[0]`, `defaultdict(list)[k]`: what the call's declared result
+/// holds ([`indexed_call_result`]), never the result's own type.
+fn call_segment_value(
+    index: &Workspace,
+    registry: &Registry,
+    scope: (FileId, Option<CallableId>, Span),
+    (call, segment, returned): (&str, &str, ResolvedType),
+    depth: u8,
+) -> ResolvedType {
+    if let Some(suffix) = segment.get(call.len()..)
+        && index_groups(suffix).is_some_and(|elements| elements > 0)
+        && index_reads_declared_element(index, registry, scope.0)
+    {
+        return indexed_call_result(index, registry, scope, (call, suffix, &returned), depth);
+    }
+    returned
+}
+
+/// What the index groups `suffix` read from the result of the call `call`, of type
+/// `returned` (`load()[0]`, `defaultdict(list)[k]`), where only a declaration types an index
+/// ([`Adapter::index_reads_declared_element`]): the element the callee's declared return type
+/// names, else what the returned type's own subscript gives ([`subscripted_value`]).
+fn indexed_call_result(
+    index: &Workspace,
+    registry: &Registry,
+    scope: (FileId, Option<CallableId>, Span),
+    (call, suffix, returned): (&str, &str, &ResolvedType),
+    depth: u8,
+) -> ResolvedType {
+    // `pair()[1]` on a callee declared to return several values (`-> tuple[A, B]`): the
+    // slot the literal index names.
+    if returned_type_text(index, registry, scope, (call, 1), depth).is_some() {
+        let slot = suffix
+            .trim()
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|literal| literal.trim().parse::<usize>().ok());
+        return slot
+            .and_then(|slot_index| {
+                returned_type_text(index, registry, scope, (call, slot_index), depth)
+            })
+            .filter(|(_, ty)| !ty.is_empty())
+            .map_or(ResolvedType::Unknown, |(ty_file, ty)| {
+                classify_element(index, registry, ty_file, &ty)
+            });
+    }
+    if let Some((ty_file, ty)) = returned_type_text(index, registry, scope, (call, 0), depth)
+        .and_then(|(ret_file, ret)| indexed_type_text(index, ret_file, ret, suffix))
+    {
+        return classify_element(index, registry, ty_file, &ty);
+    }
+    if index_groups(suffix) == Some(1) {
+        subscripted_value(index, registry, scope.0, returned)
+    } else {
+        ResolvedType::Unknown
+    }
+}
+
+/// What the index groups `suffix` read from the value a binding or a field holds
+/// ([`indexed_source_value`] of a binding).
+fn indexed_binding_value(
+    index: &Workspace,
+    registry: &Registry,
+    binding: &IndexedBinding,
+    indexed: (&str, &ResolvedType),
+    depth: u8,
+) -> ResolvedType {
+    indexed_source_value(
+        index,
+        registry,
+        (binding.file_id, binding.enclosing_callable, binding.span),
+        &binding.source,
+        indexed,
+        depth,
+    )
+}
+
+/// What the index groups `suffix` read from a value bound from `source` (a binding's or a
+/// field's, evaluated in `scope`), of type `value`, where only a declaration types an index
+/// ([`Adapter::index_reads_declared_element`]): the element its declared type names, the
+/// same index into what it aliases or was returned (`ys = xs`, `xs = load()`), else what the
+/// value's own subscript gives ([`subscripted_value`]).
+fn indexed_source_value(
+    index: &Workspace,
+    registry: &Registry,
+    (file_id, enclosing_callable, span): (FileId, Option<CallableId>, Span),
+    source: &BindingSource,
+    (suffix, value): (&str, &ResolvedType),
+    depth: u8,
+) -> ResolvedType {
+    match source {
+        BindingSource::ExplicitType { type_name } => {
+            if let Some((ty_file, ty)) =
+                indexed_type_text(index, file_id, type_name.clone(), suffix)
+            {
+                return classify_element(index, registry, ty_file, &ty);
+            }
+        }
+        BindingSource::CallReturn {
+            expr,
+            return_index: 0,
+        }
+        | BindingSource::FieldAccess { expr }
+        | BindingSource::Alias { target: expr } => {
+            if depth < 8 && !expr.contains('#') {
+                let element = resolve_expr_type(
+                    index,
+                    registry,
+                    file_id,
+                    enclosing_callable,
+                    span,
+                    &format!("{expr}{suffix}"),
+                    depth.saturating_add(1),
+                );
+                if element != ResolvedType::Unknown {
+                    return element;
+                }
+            }
+        }
+        BindingSource::CallReturn {
+            expr: _,
+            return_index: _,
+        }
+        | BindingSource::CollectionElem { collection: _ }
+        | BindingSource::CollectionKey { collection: _ }
+        | BindingSource::Merged { targets: _ }
+        | BindingSource::FunctionValue { target: _ }
+        | BindingSource::OrFallback {
+            declared: _,
+            fallback: _,
+        }
+        | BindingSource::LambdaParam {
+            call: _,
+            arg_index: _,
+            param_index: _,
+            declared: _,
+        } => {}
+    }
+    if index_groups(suffix) == Some(1) {
+        subscripted_value(index, registry, file_id, value)
+    } else {
+        ResolvedType::Unknown
     }
 }
 
@@ -7944,10 +11402,14 @@ fn element_type_expr<'raw>(raw: &'raw str, part: ElementPart) -> Option<&'raw st
     {
         return (part == ElementPart::Element).then(|| elem.trim());
     }
-    if let Some(elem) = ty.strip_prefix("[]").or_else(|| ty.strip_suffix("[]")) {
+    let trimmed_ty = ty.strip_prefix("readonly ").map_or(ty, str::trim_start);
+    if let Some(elem) = trimmed_ty
+        .strip_prefix("[]")
+        .or_else(|| trimmed_ty.strip_suffix("[]"))
+    {
         return (part == ElementPart::Element).then(|| elem.trim());
     }
-    if let Some(rest) = ty.strip_prefix("map[")
+    if let Some(rest) = trimmed_ty.strip_prefix("map[")
         && let Some(close) = rest.find(']')
     {
         let value = rest
@@ -7960,7 +11422,10 @@ fn element_type_expr<'raw>(raw: &'raw str, part: ElementPart) -> Option<&'raw st
         }
         return choose(rest.get(..close).unwrap_or_default().trim(), value);
     }
-    if let Some(inner) = ty.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+    if let Some(inner) = trimmed_ty
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
         let ([key, value, _], colon_count) = split_top_level_3(inner, ':');
         if colon_count == 2 {
             return choose(key, value);
@@ -7968,17 +11433,23 @@ fn element_type_expr<'raw>(raw: &'raw str, part: ElementPart) -> Option<&'raw st
         let ([elem, _, _], _) = split_top_level_3(inner, ';');
         return (part == ElementPart::Element && !elem.is_empty()).then_some(elem);
     }
-    let open = ty.find(['<', '['])?;
-    let close = ty.rfind(['>', ']'])?;
-    let head = normalize_type_name(ty.get(..open)?);
-    let (args_buf, args_count) = split_top_level_3(ty.get(open.saturating_add(1)..close)?, ',');
+    let open = trimmed_ty.find(['<', '['])?;
+    let close = trimmed_ty.rfind(['>', ']'])?;
+    // Java names a type by its `/`-separated key (`java/util/List<com/acme/Pet>`).
+    let written_head = normalize_type_name(trimmed_ty.get(..open)?);
+    let head = written_head.rsplit('/').next().unwrap_or(written_head);
+    let (args_buf, args_count) =
+        split_top_level_3(trimmed_ty.get(open.saturating_add(1)..close)?, ',');
     let args_slice = args_buf.get(..args_count.min(3)).unwrap_or(&[]);
     match (head, args_count, args_slice) {
         (
             "Array"
+            | "ReadonlyArray"
             | "ContiguousArray"
             | "ArraySlice"
             | "Set"
+            | "ReadonlySet"
+            | "WeakSet"
             | "HashSet"
             | "BTreeSet"
             | "Vec"
@@ -8008,6 +11479,10 @@ fn element_type_expr<'raw>(raw: &'raw str, part: ElementPart) -> Option<&'raw st
             | "ImmutableSet"
             | "AsyncIterator"
             | "AsyncIterable"
+            // TS/JS: what `await` of a `Promise<T>` yields (the TS extractor lowers an
+            // awaited value as the element of the awaited expression).
+            | "Promise"
+            | "PromiseLike"
             | "vector"
             | "deque"
             | "unordered_set"
@@ -8023,7 +11498,9 @@ fn element_type_expr<'raw>(raw: &'raw str, part: ElementPart) -> Option<&'raw st
             [elem],
         ) => (part == ElementPart::Element).then_some(*elem),
         (
-            "Dictionary" | "HashMap" | "BTreeMap" | "Map" | "TreeMap" | "LinkedHashMap" | "dict"
+            "Dictionary" | "HashMap" | "BTreeMap" | "Map" | "ReadonlyMap" | "WeakMap"
+            | "Record" | "ReadonlyRecord" | "TreeMap" | "LinkedHashMap" | "dict"
+            | "defaultdict" | "DefaultDict" | "ChainMap"
             | "Mapping" | "OrderedDict" | "Seq2" | "ImmutableMap" | "SortedMap" | "NavigableMap"
             | "ConcurrentHashMap" | "unordered_map" | "map",
             2,
@@ -8040,8 +11517,14 @@ fn element_type_expr<'raw>(raw: &'raw str, part: ElementPart) -> Option<&'raw st
 /// group (`[1:]`, `[a..b]`) keeps the collection's type. `None` when `suffix` is not only
 /// balanced `[...]` groups.
 fn index_groups(suffix: &str) -> Option<usize> {
+    index_group_tokens(suffix).map(|tokens| tokens.len())
+}
+
+/// Inner tokens of each non-slice `[...]` index group in `suffix`, or `None` when `suffix`
+/// is not only balanced `[...]` groups.
+fn index_group_tokens(suffix: &str) -> Option<Vec<&str>> {
     let trimmed = suffix.trim();
-    let mut elements = 0_usize;
+    let mut tokens = Vec::new();
     let mut depth = 0_u32;
     let mut group_start = 0_usize;
     for (pos, ch) in trimmed.char_indices() {
@@ -8056,7 +11539,7 @@ fn index_groups(suffix: &str) -> Option<usize> {
                 depth = 0;
                 let group = trimmed.get(group_start..pos).unwrap_or_default();
                 if !has_top_level_char(group, ':') && !group.contains("..") {
-                    elements = elements.saturating_add(1);
+                    tokens.push(group.trim());
                 }
             }
             ']' => {
@@ -8066,7 +11549,7 @@ fn index_groups(suffix: &str) -> Option<usize> {
             _ => {}
         }
     }
-    (depth == 0).then_some(elements)
+    (depth == 0).then_some(tokens)
 }
 
 /// The type `suffix`'s index groups (`[i]`, `[i][j]`, `[1:]`) read from a value of type `raw`
@@ -8078,19 +11561,21 @@ fn indexed_type_text(
     raw: String,
     suffix: &str,
 ) -> Option<(FileId, String)> {
-    (0..index_groups(suffix)?).try_fold((file_id, raw), |(file, ty), _| {
-        let mut current = (file, ty);
-        for _ in 0..MAX_ALIAS_HOPS {
-            if let Some(elem) = indexed_element(&current.1) {
-                return Some((current.0, elem.to_owned()));
+    index_group_tokens(suffix)?
+        .into_iter()
+        .try_fold((file_id, raw), |(file, ty), token| {
+            let mut current = (file, ty);
+            for _ in 0..MAX_ALIAS_HOPS {
+                if let Some(elem) = indexed_element_at(&current.1, Some(token)) {
+                    return Some((current.0, elem.to_owned()));
+                }
+                if let Some(sub_ret) = subscript_return_type(index, current.0, &current.1) {
+                    return Some(sub_ret);
+                }
+                current = defined_as_instantiated(index, current.0, &current.1)?;
             }
-            if let Some(sub_ret) = subscript_return_type(index, current.0, &current.1) {
-                return Some(sub_ret);
-            }
-            current = defined_as(index, current.0, &current.1)?;
-        }
-        None
-    })
+            None
+        })
 }
 
 /// The return type of a workspace type's custom `subscript` member (e.g. Swift `subscript`),
@@ -8224,7 +11709,37 @@ fn qualify_generic_args_in_scope(
 /// The type indexing a value of type `raw` yields: `[]T`, `[N]T`, `T[]`, `[T]`, `[T; N]`, `Vec<T>`,
 /// `list[T]` -> `T`; `map[K]V`, `[K: V]`, `HashMap<K, V>`, `dict[K, V]` -> `V`.
 fn indexed_element(raw: &str) -> Option<&str> {
+    indexed_element_at(raw, None)
+}
+
+/// Like [`indexed_element`], also resolving literal integer indices into `tuple[A, B, ...]`
+/// when `index_token` is supplied.
+fn indexed_element_at<'raw>(raw: &'raw str, index_token: Option<&str>) -> Option<&'raw str> {
     let ty = raw.trim().trim_start_matches(['*', '&']).trim();
+    if let Some(open) = ty.find('[')
+        && ty.ends_with(']')
+    {
+        let head = normalize_type_name(ty.get(..open)?);
+        let short_head = head.rsplit('.').next().unwrap_or(head);
+        if matches!(short_head, "tuple" | "Tuple") {
+            let inner = ty.get(open.saturating_add(1)..ty.len().saturating_sub(1))?;
+            let args = split_top_level(inner, ',');
+            if args.len() == 2 && args.get(1) == Some(&"...") {
+                return args.first().copied().filter(|elem| !elem.is_empty());
+            }
+            if args.last() == Some(&"...") {
+                return None;
+            }
+            let pos = index_token?.trim().parse::<isize>().ok()?;
+            let idx = if pos >= 0 {
+                usize::try_from(pos).ok()?
+            } else {
+                args.len()
+                    .checked_sub(usize::try_from(pos.checked_neg()?).ok()?)?
+            };
+            return args.get(idx).copied().filter(|elem| !elem.is_empty());
+        }
+    }
     // Java's and C's array `T[]`.
     if let Some(elem) = ty.strip_suffix("[]").map(str::trim)
         && !elem.is_empty()
@@ -8263,7 +11778,7 @@ fn is_opaque_generic(raw: &str) -> bool {
 
 /// The declared (raw) type of the `return_index`th result of a method call `recv.method(args)`
 /// on a workspace type.
-fn returned_type_text(
+pub(super) fn returned_type_text(
     index: &Workspace,
     registry: &Registry,
     (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
@@ -8275,7 +11790,14 @@ fn returned_type_text(
     }
     let callee_part = expr.get(..trailing_call_open(expr)?)?.trim();
     let (callee, _) = split_member_type_args(callee_part);
-    let (prefix, method, is_path) = split_last_member(callee)?;
+    let Some((prefix, method, is_path)) = split_last_member(callee) else {
+        return bare_returned_type_text(
+            index,
+            registry,
+            (file_id, enclosing_callable, call_span),
+            (callee, return_index),
+        );
+    };
     let ResolvedType::Internal(inner) = resolve_chain(
         index,
         registry,
@@ -8295,6 +11817,67 @@ fn returned_type_text(
         call_arg_count(expr),
         return_index,
     )
+}
+
+/// The declared (raw) type of the `return_index`th result of a bare call `f(args)` of a
+/// workspace function: one the file imports by name (re-exports followed), else the one the
+/// file declares itself. A function is read like a method ([`returned_type_text`]), so
+/// `for x in load()` and `load()[0]` have the element type `-> list[T]` declares. `None` for
+/// a name a local binding shadows, a generic function (its result depends on the call's type
+/// arguments), and same-named declarations that disagree.
+fn bare_returned_type_text(
+    index: &Workspace,
+    registry: &Registry,
+    (file_id, enclosing_callable, call_span): (FileId, Option<CallableId>, Span),
+    (callee, return_index): (&str, usize),
+) -> Option<(FileId, String)> {
+    if callee.is_empty()
+        || !callee.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        || find_binding_in_scope(index, file_id, enclosing_callable, call_span, callee)
+            .is_some_and(|binding| binding.enclosing_callable.is_some())
+    {
+        return None;
+    }
+    let declared = |callable: &IndexedCallable| {
+        (callable.owner_type.is_none() && callable.type_params.is_empty())
+            .then(|| callable.return_types.get(return_index))
+            .flatten()
+            .filter(|ret| !ret.is_empty())
+            .map(|ret| (callable.file_id, ret.clone()))
+    };
+    if let Some(import) = index
+        .find_import(file_id, callee)
+        .and_then(|import_idx| index.files.get(file_id.idx())?.imports.get(import_idx))
+    {
+        // The file also declares the name: which of the two a call runs is not known here.
+        if !index.file_callables_named(file_id, callee).is_empty() {
+            return None;
+        }
+        let symbol = import.symbol.as_deref()?;
+        let (ResolvedType::Package(scope), resolved_symbol) =
+            match_file_import_with_symbol(index, registry, file_id, callee)?
+        else {
+            return None;
+        };
+        let name = resolved_symbol.as_deref().unwrap_or(symbol);
+        return declared(package_function_decl(index, &scope, name, return_index, 0)?);
+    }
+    let mut agreed: Option<(FileId, String)> = None;
+    for &cid in index.file_callables_named(file_id, callee) {
+        let Some(callable) = index.callables.get(cid.idx()) else {
+            continue;
+        };
+        if callable.owner_type.is_some() {
+            continue;
+        }
+        let found = declared(callable)?;
+        match &agreed {
+            Some(seen) if *seen != found => return None,
+            Some(_) => {}
+            None => agreed = Some(found),
+        }
+    }
+    agreed
 }
 
 /// Finds the declared (raw) type text of `expr`: a local or parameter with an explicit type, an
@@ -8325,7 +11908,8 @@ pub(crate) fn declared_type_text(
         };
         return index.find_type_field(&inner.ids, field.trim(), 0);
     }
-    let binding = find_binding_in_scope(index, file_id, enclosing_callable, call_span, expr)?;
+    let binding = find_binding_in_scope(index, file_id, enclosing_callable, call_span, expr)
+        .or_else(|| imported_global_binding(index, file_id, expr))?;
     match &binding.source {
         BindingSource::ExplicitType { type_name } => Some((binding.file_id, type_name.clone())),
         BindingSource::Alias { target } | BindingSource::FieldAccess { expr: target } => {
@@ -8501,6 +12085,7 @@ fn iterator_function_key(
             ResolvedType::External {
                 is_stdlib: _,
                 origin: _,
+                member: _,
             }
             | ResolvedType::Union(_)
             | ResolvedType::Builtin
@@ -8553,6 +12138,141 @@ fn free_functions(index: &Workspace, cids: &[CallableId], name: &str) -> Vec<Cal
         .collect()
 }
 
+/// The top-level function `name` that code of `file_id` reaches through the injection
+/// marker `marker` ([`Adapter::injected_definition_files`]): the one the nearest listed file
+/// defines, never `requester` itself (a pytest fixture that requests its own name overrides
+/// the one further out). `None` when `marker` is no injection marker of the file's language
+/// or no listed file defines the name.
+pub(crate) fn injected_definition<'idx>(
+    index: &'idx Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    (marker, name): (&str, &str),
+    requester: Option<CallableId>,
+) -> Option<&'idx IndexedCallable> {
+    let file = index.files.get(file_id.idx())?;
+    let adapter = registry.by_id(file.language_id)?;
+    if let Some(prefix) = adapter.injected_binding_prefix() {
+        let binding_name = format!("{prefix}{name}");
+        let req_span = requester
+            .and_then(|cid| index.callables.get(cid.idx()))
+            .map(|callable| callable.span);
+        return adapter
+            .injected_definition_files(&file.rel_path, marker)
+            .iter()
+            .filter_map(|path| index.file_by_path(path))
+            .find_map(|defining| {
+                index
+                    .file_bindings_named(defining, &binding_name)
+                    .filter(|binding| {
+                        binding.enclosing_callable.is_none()
+                            && (defining != file_id
+                                || req_span.is_none_or(|span| {
+                                    binding.scope_span.start_byte <= span.start_byte
+                                        && span.end_byte <= binding.scope_span.end_byte
+                                }))
+                    })
+                    .find_map(|binding| {
+                        let BindingSource::FunctionValue { target } = &binding.source else {
+                            return None;
+                        };
+                        let (owner_opt, short) = target
+                            .rsplit_once('.')
+                            .map_or((None, target.as_str()), |(owner, short)| {
+                                (Some(owner), short)
+                            });
+                        if defining != file_id && owner_opt.is_some() {
+                            return None;
+                        }
+                        index
+                            .file_callables_named(defining, short)
+                            .iter()
+                            .filter_map(|cid| index.callables.get(cid.idx()))
+                            .find(|callable| {
+                                callable.owner_type.as_deref() == owner_opt
+                                    && !callable.is_initializer
+                                    && callable.superseded_at.is_none()
+                                    && Some(callable.id) != requester
+                            })
+                    })
+            });
+    }
+    adapter
+        .injected_definition_files(&file.rel_path, marker)
+        .iter()
+        .filter_map(|path| index.file_by_path(path))
+        .find_map(|defining| {
+            index
+                .file_callables_named(defining, name)
+                .iter()
+                .filter_map(|cid| index.callables.get(cid.idx()))
+                .find(|callable| {
+                    callable.owner_type.is_none()
+                        && !callable.is_initializer
+                        && callable.superseded_at.is_none()
+                        && Some(callable.id) != requester
+                })
+        })
+}
+
+/// The external module and the type in it that the type text `written` of file `file_id`
+/// names, as the file's adapter reads them from the import that binds the name `written`
+/// starts with ([`Adapter::external_type_identity`]). `None` where the adapter keeps the
+/// written name.
+fn declared_external_identity(
+    index: &Workspace,
+    registry: &Registry,
+    file_id: FileId,
+    written: &str,
+) -> Option<(String, Option<String>)> {
+    let file = index.files.get(file_id.idx())?;
+    let adapter = registry.by_id(file.language_id)?;
+    let name = written
+        .split_once(['<', '['])
+        .map_or(written, |(before, _)| before)
+        .trim();
+    // The import whose bound name starts the type: the longest dotted prefix that is one
+    // (`import a.b` binds `a.b` as well as `a`).
+    let mut prefix = name;
+    let import = loop {
+        if let Some(found) = index
+            .find_import(file_id, prefix)
+            .and_then(|import_idx| file.imports.get(import_idx))
+        {
+            break found;
+        }
+        prefix = prefix.rsplit_once('.')?.0;
+    };
+    adapter.external_type_identity(
+        name,
+        (
+            import.path.as_str(),
+            import.symbol.as_deref(),
+            import.alias.as_deref(),
+        ),
+    )
+}
+
+/// Whether `ty` (a cleaned type expression of a file in `language`) is the language's top
+/// type, which every value has and which names no methods to call: Python `Any`/`object`,
+/// TypeScript `any`/`unknown`, Go `any`, Swift `Any`/`AnyObject`. (Java's `Object` is not:
+/// calls on it compile only for `Object`'s own methods, which are real boundaries.)
+fn is_top_type(language: Option<&str>, raw_ty: &str) -> bool {
+    let ty = trim_fast(raw_ty);
+    match language {
+        Some("python") => matches!(
+            ty.strip_prefix("typing.")
+                .or_else(|| ty.strip_prefix("typing_extensions."))
+                .unwrap_or(ty),
+            "Any" | "object"
+        ),
+        Some("ts" | "tsx" | "js" | "jsx") => matches!(ty, "any" | "unknown"),
+        Some("go") => ty == "any",
+        Some("swift") => matches!(ty, "Any" | "AnyObject"),
+        _ => false,
+    }
+}
+
 /// Resolves the element a `for x in collection` / closure parameter binds to from the
 /// collection's declared or returned type (`[T]`, `Vec<T>`, `[K: V].values`, `iter.Seq[T]`,
 /// ...). `Some(Unknown)` for a generic collection whose element type is not known.
@@ -8564,11 +12284,72 @@ fn resolve_declared_element(
     depth: u8,
 ) -> Option<ResolvedType> {
     let (base, part) = split_element_view(collection);
-    let (decl_file, raw) = declared_type_text(index, registry, scope, base, depth)
+    let (mut decl_file, mut raw) = declared_type_text(index, registry, scope, base, depth)
         .or_else(|| returned_type_text(index, registry, scope, (base, 0), depth))?;
-    let Some(elem) = element_type_expr(&raw, part) else {
+    let mut found_elem: Option<String> = None;
+    for _ in 0..=MAX_ALIAS_HOPS {
+        if let Some(elem) = element_type_expr(&raw, part) {
+            found_elem = Some(elem.to_owned());
+            break;
+        }
+        if part == ElementPart::Element
+            && matches!(
+                file_language(index, decl_file),
+                Some("ts" | "tsx" | "js" | "jsx")
+            )
+            && (raw.trim_start().starts_with("Record<")
+                || raw.trim_start().starts_with("ReadonlyRecord<"))
+            && let Some(val) = element_type_expr(&raw, ElementPart::Values)
+        {
+            found_elem = Some(val.to_owned());
+            break;
+        }
+        let Some((next_file, next_ty)) = defined_as_instantiated(index, decl_file, &raw) else {
+            break;
+        };
+        decl_file = next_file;
+        raw = next_ty;
+    }
+    let Some(elem) = found_elem.as_deref() else {
         return is_opaque_generic(&raw).then_some(ResolvedType::Unknown);
     };
+    // `any[]`, `list[Any]`: the element is declared, as a value of any type at all.
+    if is_top_type(file_language(index, decl_file), elem) {
+        return Some(ResolvedType::Unknown);
+    }
     let resolved = classify_type_expr(index, registry, decl_file, elem);
     (resolved != ResolvedType::Unknown).then_some(resolved)
+}
+
+/// Like [`defined_as`], also instantiating parameterized `TypeKind::Alias` declarations when
+/// `raw` supplies bracketed type arguments (`EventMap<Events>`).
+fn defined_as_instantiated(
+    index: &Workspace,
+    file_id: FileId,
+    raw: &str,
+) -> Option<(FileId, String)> {
+    if let Some(simple) = defined_as(index, file_id, raw) {
+        return Some(simple);
+    }
+    let stripped = raw.trim().trim_start_matches(['*', '&']).trim();
+    let TypeLookup::Found(ids) = index.lookup_type(file_id, stripped) else {
+        return None;
+    };
+    let [id] = ids.as_slice() else {
+        return None;
+    };
+    let decl = index.types.get(id.idx())?;
+    if decl.kind != TypeKind::Alias || decl.type_params.is_empty() {
+        return None;
+    }
+    let target = decl.alias_target.as_deref()?;
+    let type_args = written_type_args(file_id, stripped);
+    if type_args.is_empty() {
+        return None;
+    }
+    let (target_file, substituted) =
+        instantiate_alias_target(decl.file_id, target, &decl.type_params, &type_args);
+    let qualified =
+        qualify_generic_args_in_scope(index, target_file, Some(&decl.name), &substituted);
+    Some((target_file, qualified))
 }

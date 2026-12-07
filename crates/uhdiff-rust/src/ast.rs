@@ -134,6 +134,18 @@ impl<'tree> AstNode<'tree> {
         u32::try_from(self.0.start_byte()).unwrap_or(u32::MAX)
     }
 
+    /// Returns the 0-based end byte offset of this node.
+    #[must_use]
+    pub(crate) fn end_byte(self) -> u32 {
+        u32::try_from(self.0.end_byte()).unwrap_or(u32::MAX)
+    }
+
+    /// Returns the node this one is a child of, if any.
+    #[must_use]
+    pub(crate) fn parent(self) -> Option<Self> {
+        self.0.parent().map(Self)
+    }
+
     /// Returns the 1-based line and 0-based byte [`Span`] of this node.
     #[must_use]
     pub(crate) fn span(self) -> Span {
@@ -379,6 +391,8 @@ pub(crate) struct RustKindIds {
     pub(crate) expression_statement: u16,
     /// Cached `extern_crate_declaration` kind ID.
     pub(crate) extern_crate_declaration: u16,
+    /// Cached `extern_modifier` kind ID.
+    pub(crate) extern_modifier: u16,
     /// Cached `field_declaration` kind ID.
     pub(crate) field_declaration: u16,
     /// Cached `field_expression` kind ID.
@@ -395,6 +409,8 @@ pub(crate) struct RustKindIds {
     pub(crate) float_literal: u16,
     /// Cached `for_expression` kind ID.
     pub(crate) for_expression: u16,
+    /// Cached `foreign_mod_item` kind ID.
+    pub(crate) foreign_mod_item: u16,
     /// Cached `function_item` kind ID.
     pub(crate) function_item: u16,
     /// Cached `function_signature_item` kind ID.
@@ -417,6 +433,8 @@ pub(crate) struct RustKindIds {
     pub(crate) binary_expression: u16,
     /// Cached `index_expression` kind ID.
     pub(crate) index_expression: u16,
+    /// Cached `compound_assignment_expr` kind ID.
+    pub(crate) compound_assignment_expr: u16,
     /// Cached `inner_attribute_item` kind ID.
     pub(crate) inner_attribute_item: u16,
     /// Cached `integer_literal` kind ID.
@@ -644,6 +662,7 @@ impl RustKindIds {
             enum_variant: id("enum_variant"),
             expression_statement: id("expression_statement"),
             extern_crate_declaration: id("extern_crate_declaration"),
+            extern_modifier: id("extern_modifier"),
             field_declaration: id("field_declaration"),
             field_expression: id("field_expression"),
             field_identifier: id("field_identifier"),
@@ -652,6 +671,7 @@ impl RustKindIds {
             field_pattern: id("field_pattern"),
             float_literal: id("float_literal"),
             for_expression: id("for_expression"),
+            foreign_mod_item: id("foreign_mod_item"),
             function_item: id("function_item"),
             function_signature_item: id("function_signature_item"),
             function_type: id("function_type"),
@@ -663,6 +683,7 @@ impl RustKindIds {
             impl_item: id("impl_item"),
             binary_expression: id("binary_expression"),
             index_expression: id("index_expression"),
+            compound_assignment_expr: id("compound_assignment_expr"),
             inner_attribute_item: id("inner_attribute_item"),
             integer_literal: id("integer_literal"),
             let_chain: id("let_chain"),
@@ -961,6 +982,7 @@ mod tests {
             ("enum_variant", ks.enum_variant),
             ("expression_statement", ks.expression_statement),
             ("extern_crate_declaration", ks.extern_crate_declaration),
+            ("extern_modifier", ks.extern_modifier),
             ("field_declaration", ks.field_declaration),
             ("field_expression", ks.field_expression),
             ("field_identifier", ks.field_identifier),
@@ -969,6 +991,7 @@ mod tests {
             ("field_pattern", ks.field_pattern),
             ("float_literal", ks.float_literal),
             ("for_expression", ks.for_expression),
+            ("foreign_mod_item", ks.foreign_mod_item),
             ("function_item", ks.function_item),
             ("function_signature_item", ks.function_signature_item),
             ("function_type", ks.function_type),
@@ -980,6 +1003,7 @@ mod tests {
             ("impl_item", ks.impl_item),
             ("binary_expression", ks.binary_expression),
             ("index_expression", ks.index_expression),
+            ("compound_assignment_expr", ks.compound_assignment_expr),
             ("inner_attribute_item", ks.inner_attribute_item),
             ("integer_literal", ks.integer_literal),
             ("let_chain", ks.let_chain),

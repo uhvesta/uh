@@ -33,7 +33,7 @@ All flags: [the `uh queue` reference](reference/cli.md#uh-queue).
 
 Each row shows the title, repository, author (PRs and commits only), a `base ← head` or `target…head` pill, and line and symbol counts. It may also show an `ephemeral` or `Merge conflict` badge. Each row has three actions:
 
-- **Review →** opens the diff in the reader.
+- **Review →** opens the diff in the reader. **Simple** in the top bar switches to the [simple screen](web-ui.md#simple-screen).
 - **Overview** opens the change's overview page.
 - **×** removes the entry from the queue.
 

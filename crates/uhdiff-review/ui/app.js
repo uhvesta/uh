@@ -9549,9 +9549,9 @@
         <span>☰</span><span>${lensLabel} (${total})</span>
       </button>
       <div class="mbn-stepper">
-        <button type="button" class="mbn-btn" data-mobile-nav="prev" ${prevDisabled} aria-label="Previous in execution order">← Prev</button>
+        <button type="button" class="mbn-btn" data-mobile-nav="prev" ${prevDisabled} aria-label="Previous in call-graph order">← Prev</button>
         <span class="mbn-pos">${posLabel}</span>
-        <button type="button" class="mbn-btn" data-mobile-nav="next" ${nextDisabled} aria-label="Next in execution order">Next →</button>
+        <button type="button" class="mbn-btn" data-mobile-nav="next" ${nextDisabled} aria-label="Next in call-graph order">Next →</button>
       </div>
       ${
         explore

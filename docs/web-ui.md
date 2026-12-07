@@ -103,7 +103,7 @@ A lens sets what the rail lists. Switch with ++1++, ++2++, ++3++ or the tabs.
 
 ## How changed code is ordered
 
-The Control Flow and Structure rails list changed code in run order, not file order:
+The Control Flow and Structure rails organize changed code by static call-graph and type-dependency order rather than alphabetical file order (a static navigational aid, not a runtime execution trace):
 
 - Roots are changed symbols that no other changed (non-test) symbol calls. They sort by topological layer, so entrypoints come first. Ties sort by file path, then line.
 - Callees nest under their caller. Siblings follow call-site order in the caller.

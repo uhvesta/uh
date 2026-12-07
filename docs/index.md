@@ -1,18 +1,18 @@
 # uh
 
-`uh` is a code review tool. It shows a diff in run order, not file order. It parses the base and head of a change with tree-sitter, resolves calls and types in both, and lays out changed code along the call graph, from entrypoints to leaves. It needs no compiler, language server or build step. It ships as one binary with the web UI embedded.
+`uh` is a code review tool. It organizes a diff along the static call graph and type dependency graph, not alphabetical file order. It parses the base and head of a change with tree-sitter, resolves static calls and types in both, and lays out changed code from callers to callees as a navigational aid (not a runtime execution trace—reachability, async scheduling, concurrency, and dynamic dispatch are only approximated statically). It needs no compiler, language server or build step. It ships as one binary with the web UI embedded.
 
 ![Control Flow reader in dark split view](ui_snapshots/03_diff_flow_reader_dark_split.png)
 
 ## The problem
 
-A file-order diff sorts changes by path. You rebuild the call stack yourself: find the entrypoint, follow each call into another file, and track which changed functions call which. `uh` does that up front and presents the change as a path through the code.
+A file-order diff sorts changes by path. You rebuild the relationships yourself: find where a changed function is called, jump across files to its callees and types, and piece together how edits connect. `uh` computes the static call and type graphs up front so you can navigate changed code by caller→callee and type relationships instead of file path. Because static analysis cannot decide runtime reachability or exact execution order (especially with async, concurrency, and dynamic dispatch), treat the ordering as a structural navigation aid—uncertain dynamic calls are shown explicitly as `possible` edges rather than guessed.
 
 ## Core ideas
 
 | Idea | What it means |
 | :--- | :--- |
-| Execution-order diff | Changed functions are ordered by the call graph, callers before callees. Mutually recursive functions collapse into one node. Unchanged functions between two changed ones become collapsible bridge edges. |
+| Call-graph order | Changed functions are ordered topologically by the static call graph, callers before callees, as a navigational aid (not a runtime execution order). Mutually recursive functions collapse into one node. Unchanged functions between two changed ones become collapsible bridge edges. |
 | Lenses | **Control Flow** orders changes by call graph, **Structure** by class/struct/schema dependency order, **Files** by directory tree. A **Graph** mode shows the same change as a pan-and-zoom canvas with a side diff drawer, and **Classic** mode shows a flat file-order diff. |
 | Move detection | Code that moved within a file or across files is shown with its `BASE` and `HEAD` file-and-line locations instead of as deleted and added lines. |
 | Possible edges | When a call cannot be resolved to one target statically (trait, interface or virtual dispatch), it is drawn as a dashed `possible` edge rather than dropped or guessed. |

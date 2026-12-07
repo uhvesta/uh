@@ -4,7 +4,7 @@
 [![Docs](https://github.com/uhvesta/uh/actions/workflows/docs.yml/badge.svg)](https://uh.uhvesta.com/docs/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`uh` is a code review tool that shows a diff in the order the code runs, not file order. It parses base and head with tree-sitter, resolves calls and types in both, and lays changed code out along the call graph, from entrypoints to leaves. It needs no compiler, language server or build step. It ships as one binary with the web UI embedded.
+`uh` is a code review tool that organizes a diff along static call-graph and type-dependency relationships instead of alphabetical file order. It parses base and head with tree-sitter, resolves static calls and types in both, and lays changed code out from callers to callees as a navigational aid (not a runtime execution trace—reachability, async scheduling, concurrency, and dynamic dispatch are only approximated statically, with uncertain targets marked as `possible` edges). It needs no compiler, language server or build step. It ships as one binary with the web UI embedded.
 
 **Docs:** [uh.uhvesta.com/docs](https://uh.uhvesta.com/docs/) · **Live demos:** [uh.uhvesta.com](https://uh.uhvesta.com/)
 

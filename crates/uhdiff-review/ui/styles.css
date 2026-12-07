@@ -4697,7 +4697,7 @@ button.inlay-new:hover {
     display: none !important;
   }
 
-  /* Sticky Execution-Order Thumb Bar at bottom of phone screen */
+  /* Sticky Call-Graph Thumb Bar at bottom of phone screen */
   .mobile-bottom-nav {
     display: flex;
     align-items: center;

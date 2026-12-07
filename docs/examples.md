@@ -6,7 +6,7 @@ Each demo has two views:
 
 | View | URL form | What it shows |
 | :--- | :--- | :--- |
-| Execution Order | `<demo>.html` | The diff in call-graph order, with the structure lens, AST diff, and dependency graph |
+| Call-Graph Order | `<demo>.html` | The diff organized in static call-graph order (callers before callees), with the structure lens, AST diff, and dependency graph |
 | Classic + Peek | `<demo>.html?view=classic` | The flat file-order PR diff, with symbols underlined so you can peek their definitions inline (same as `uh review --classic`) |
 
 [Reading the UI](web-ui.md) covers lenses, peeks, and move headers.

@@ -13,6 +13,7 @@ use serde::Serialize;
 use uhdiff_hir::edge::{
     Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
 };
+use uhdiff_hir::hir::TypeKind;
 use uhdiff_hir::parse::discover::SkippedSource;
 
 /// Kind of node in the condensed DAG.
@@ -37,6 +38,33 @@ const fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+/// Packs a type graph node's [`TypeKind`] into 3 bits for the binary and cache encodings
+/// (`0` when absent, else `1..=5`).
+#[must_use]
+pub const fn type_kind_code(kind: Option<TypeKind>) -> u8 {
+    match kind {
+        None => 0,
+        Some(TypeKind::Struct) => 1,
+        Some(TypeKind::Class) => 2,
+        Some(TypeKind::Interface) => 3,
+        Some(TypeKind::Enum) => 4,
+        Some(TypeKind::Alias) => 5,
+    }
+}
+
+/// Unpacks [`type_kind_code`] from the low 3 bits of `bits`.
+#[must_use]
+pub const fn type_kind_from_code(bits: u8) -> Option<TypeKind> {
+    match bits & 0b111 {
+        1 => Some(TypeKind::Struct),
+        2 => Some(TypeKind::Class),
+        3 => Some(TypeKind::Interface),
+        4 => Some(TypeKind::Enum),
+        5 => Some(TypeKind::Alias),
+        _ => None,
+    }
+}
+
 /// One member of a recursive group, located on its own (see [`DagNode::member_spans`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DagMember {
@@ -53,6 +81,9 @@ pub struct DagMember {
     /// Whether the member is a synthetic initializer (omitted if `false`).
     #[serde(skip_serializing_if = "is_false")]
     pub is_initializer: bool,
+    /// What kind of type a member of a type group declares (omitted on the call graph).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_kind: Option<TypeKind>,
 }
 
 /// A single node in [`DagReport::nodes`].
@@ -88,6 +119,10 @@ pub struct DagNode {
     /// order (omitted, and empty, for single-callable nodes).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub member_spans: Vec<DagMember>,
+    /// What kind of type a node of the type graph (`--layer types`/`both`) declares: `struct`,
+    /// `class`, `interface`, `enum` or `alias` (omitted on the call graph, and on type groups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_kind: Option<TypeKind>,
 }
 
 /// A directed edge in [`DagReport::edges`].
@@ -294,6 +329,9 @@ pub struct BorrowedDagMember<'dag> {
     /// Whether the member is a synthetic initializer (omitted if `false`).
     #[serde(skip_serializing_if = "is_false")]
     pub is_initializer: bool,
+    /// What kind of type a member of a type group declares (omitted on the call graph).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_kind: Option<TypeKind>,
 }
 
 /// Zero-copy borrowed serialization view of [`DagNode`].
@@ -330,6 +368,10 @@ pub struct BorrowedDagNode<'dag> {
     /// Every member of a `RecursiveGroup`, located on its own (omitted when empty).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub member_spans: Vec<BorrowedDagMember<'dag>>,
+    /// What kind of type a node of the type graph (`--layer types`/`both`) declares: `struct`,
+    /// `class`, `interface`, `enum` or `alias` (omitted on the call graph, and on type groups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_kind: Option<TypeKind>,
 }
 
 /// Zero-copy borrowed serialization view of [`DagEdge`].
@@ -496,8 +538,10 @@ impl<'dag> BorrowedDag<'dag> {
                         start_line: member.start_line,
                         end_line: member.end_line,
                         is_initializer: member.is_initializer,
+                        type_kind: member.type_kind,
                     })
                     .collect(),
+                type_kind: node.type_kind,
             })
             .collect();
 

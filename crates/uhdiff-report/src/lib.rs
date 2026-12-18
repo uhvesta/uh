@@ -14,5 +14,5 @@ mod types;
 pub use self::types::{
     BorrowedDag, BorrowedDagEdge, BorrowedDagMember, BorrowedDagNode, BorrowedExternalBoundary,
     BorrowedLines, BorrowedMembers, Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats,
-    ExternalBoundary,
+    ExternalBoundary, type_kind_code, type_kind_from_code,
 };

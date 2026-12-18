@@ -1100,6 +1100,7 @@ fn build_dag_nodes(
                 members: member_names,
                 is_initializer: first_callable.is_some_and(is_initializer_callable),
                 member_spans: Vec::new(),
+                type_kind: None,
             });
             continue;
         }
@@ -1139,6 +1140,7 @@ fn recursive_group_node(
                 start_line: callable.span.start_line,
                 end_line: callable.span.end_line,
                 is_initializer: is_initializer_callable(callable),
+                type_kind: None,
             });
             all_members_test &= callable.is_test;
         }
@@ -1167,6 +1169,7 @@ fn recursive_group_node(
         members: member_names,
         is_initializer: false,
         member_spans,
+        type_kind: None,
     }
 }
 
@@ -1246,6 +1249,7 @@ fn build_borrowed_dag_nodes_chunk<'names>(
                 members: member_names,
                 is_initializer: first_callable.is_some_and(is_initializer_callable),
                 member_spans: Vec::new(),
+                type_kind: None,
             });
             continue;
         }
@@ -1281,6 +1285,7 @@ fn borrowed_recursive_group_node<'names>(
                 start_line: callable.span.start_line,
                 end_line: callable.span.end_line,
                 is_initializer: is_initializer_callable(callable),
+                type_kind: None,
             });
             all_members_test &= callable.is_test;
         }
@@ -1306,6 +1311,7 @@ fn borrowed_recursive_group_node<'names>(
         members: BorrowedMembers::Many(member_names),
         is_initializer: false,
         member_spans,
+        type_kind: None,
     }
 }
 

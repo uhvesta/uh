@@ -77,7 +77,7 @@ The text format omits edge dispatch kinds, confidence, and the full `opaque_exte
 | `types` | Type/schema graph only, same top-level shape as the call graph |
 | `both` | Call graph, with the type graph attached as `companion_types_dag` |
 
-In the type graph, nodes are types. Edges use the dispatch kinds `struct_field`, `embeds`, `implements` and `type_alias`. Type nodes have `kind: "callable"`. `stats.callables` counts types. Mutually referencing types merge into a `recursive_group` with id `type_scc::<member with the smallest qualified name>` and name `recursive_types(<n>)`; it carries `member_spans` like a call-graph group. A type that references itself (`type List struct { Next *List }`), and references between members of one group, are listed in `intra_scc_edges`.
+In the type graph, nodes are types. Edges use the dispatch kinds `struct_field`, `embeds`, `implements` and `type_alias`. Type nodes have `kind: "callable"` and a `type_kind` saying what they declare: `struct`, `class`, `interface`, `enum` or `alias`. `stats.callables` counts types. Mutually referencing types merge into a `recursive_group` with id `type_scc::<member with the smallest qualified name>` and name `recursive_types(<n>)`; it carries `member_spans` like a call-graph group. A type that references itself (`type List struct { Next *List }`), and references between members of one group, are listed in `intra_scc_edges`.
 
 ```sh
 uh graph . --layer both --json | jq '.companion_types_dag.stats'
@@ -365,7 +365,8 @@ $ uh graph crates/uhdiff-mmap --pretty-json --no-cache --progress off
 | `changed` | boolean | Touched by the diff in diff mode; always `false` otherwise |
 | `members` | array of strings | Member qualified names: one for `callable` and `declaration`, two or more for `recursive_group` |
 | `is_initializer` | boolean | `true` for a synthetic initializer node (module, package or class initialization code). Omitted when `false`. |
-| `member_spans` | array of objects | `recursive_group` only, in `members` order: each member's `id`, `kind` (`callable` or `declaration`), `file`, `start_line`, `end_line`, and `is_initializer` (omitted when `false`). Omitted for other nodes. |
+| `member_spans` | array of objects | `recursive_group` only, in `members` order: each member's `id`, `kind` (`callable` or `declaration`), `file`, `start_line`, `end_line`, `is_initializer` (omitted when `false`) and, in the type graph, `type_kind`. Omitted for other nodes. |
+| `type_kind` | string | Type graph only: `struct`, `class`, `interface`, `enum` or `alias`. Omitted on the call graph and on type `recursive_group` nodes (their members carry it). |
 
 A recursive group, from this repository:
 

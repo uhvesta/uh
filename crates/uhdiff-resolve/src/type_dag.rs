@@ -414,6 +414,7 @@ fn build_type_nodes<'idx>(
                     members: member_names,
                     is_initializer: false,
                     member_spans: Vec::new(),
+                    type_kind: first.map(|decl| decl.kind),
                 },
             ));
             continue;
@@ -432,6 +433,7 @@ fn build_type_nodes<'idx>(
                 start_line: decl.span.start_line,
                 end_line: decl.span.end_line,
                 is_initializer: false,
+                type_kind: Some(decl.kind),
             })
             .collect();
         member_spans.sort_by(|left, right| left.id.cmp(&right.id));
@@ -466,6 +468,7 @@ fn build_type_nodes<'idx>(
                 members: member_names,
                 is_initializer: false,
                 member_spans,
+                type_kind: None,
             },
         ));
     }

@@ -33,6 +33,7 @@ uhdiff-hir = { path = "crates/uhdiff-hir" }
 uhdiff-index = { path = "crates/uhdiff-index" }
 uhdiff-java = { path = "crates/uhdiff-java" }
 uhdiff-mmap = { path = "crates/uhdiff-mmap" }
+uhdiff-nav = { path = "crates/uhdiff-nav" }
 uhdiff-pipeline = { path = "crates/uhdiff-pipeline" }
 uhdiff-proto = { path = "crates/uhdiff-proto" }
 uhdiff-python = { path = "crates/uhdiff-python" }

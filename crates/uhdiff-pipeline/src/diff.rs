@@ -1318,6 +1318,7 @@ mod tests {
                     start_line: 4,
                     end_line: 7,
                     is_initializer: false,
+                    type_kind: None,
                 },
                 DagMember {
                     id: "z.py::zeta".to_owned(),
@@ -1326,6 +1327,7 @@ mod tests {
                     start_line: 12,
                     end_line: 14,
                     is_initializer: false,
+                    type_kind: None,
                 },
             ],
             ..make_node("scc::a.py::omega", "a.py")
@@ -1477,6 +1479,7 @@ mod tests {
                     start_line,
                     end_line,
                     is_initializer: false,
+                    type_kind: None,
                 })
                 .collect(),
             start_line: 30,
@@ -1657,6 +1660,7 @@ mod tests {
             topo_layer: 0,
             is_initializer: false,
             member_spans: Vec::new(),
+            type_kind: None,
         }
     }
 

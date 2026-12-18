@@ -1,0 +1,32 @@
+load("@crates//:defs.bzl", "lint_config")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "uhdiff_nav",
+    srcs = glob(["src/**/*.rs"]),
+    lint_config = lint_config(),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/uhdiff-cpp:uhdiff_cpp",
+        "//crates/uhdiff-go:uhdiff_go",
+        "//crates/uhdiff-hir:uhdiff_hir",
+        "//crates/uhdiff-java:uhdiff_java",
+        "//crates/uhdiff-pipeline:uhdiff_pipeline",
+        "//crates/uhdiff-proto:uhdiff_proto",
+        "//crates/uhdiff-python:uhdiff_python",
+        "//crates/uhdiff-report:uhdiff_report",
+        "//crates/uhdiff-rust:uhdiff_rust",
+        "//crates/uhdiff-starlark:uhdiff_starlark",
+        "//crates/uhdiff-swift:uhdiff_swift",
+        "//crates/uhdiff-ts:uhdiff_ts",
+        "//crates/uhdiff-zig:uhdiff_zig",
+    ],
+)
+
+rust_test(
+    name = "uhdiff_nav_test",
+    crate = ":uhdiff_nav",
+    lint_config = lint_config(),
+)

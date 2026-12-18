@@ -79,6 +79,17 @@ const TAG_DAG_OPAQUE: u32 = 14;
 /// `DagNodeRow::kind_flags` bit for an initializer node.
 const NODE_INITIALIZER_BIT: u32 = 1_u32 << 4_u32;
 
+/// First `kind_flags` bit of a type graph node's kind (mirrors `uhdiff_report`'s binary layout).
+const NODE_TYPE_KIND_SHIFT: u32 = 5_u32;
+
+/// First member `flags` bit of a type group member's kind (mirrors `uhdiff_report`).
+const MEMBER_TYPE_KIND_SHIFT: u32 = 3_u32;
+
+/// Decodes a type graph node's kind from the low 3 bits of `bits`.
+fn decode_dag_type_kind(bits: u32) -> Option<TypeKind> {
+    uhdiff_report::type_kind_from_code(u8::try_from(bits & 0b111).unwrap_or(0))
+}
+
 /// Section tags for declaration-skeleton `.uhdm` archives.
 const TAG_SKEL_FILES: u32 = 101;
 /// Declaration-skeleton type rows.
@@ -490,6 +501,7 @@ fn build_borrowed_nodes<'archive>(
             members,
             is_initializer: (row.kind_flags & NODE_INITIALIZER_BIT) != 0,
             member_spans: Vec::new(),
+            type_kind: decode_dag_type_kind(row.kind_flags >> NODE_TYPE_KIND_SHIFT),
         });
     }
     nodes
@@ -520,6 +532,7 @@ fn attach_borrowed_member_spans<'archive>(
                 start_line,
                 end_line,
                 is_initializer: (flags & (1_u32 << 2_u32)) != 0,
+                type_kind: decode_dag_type_kind(flags >> MEMBER_TYPE_KIND_SHIFT),
             });
         }
     }

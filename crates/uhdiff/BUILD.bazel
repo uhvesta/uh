@@ -14,6 +14,7 @@ rust_binary(
         "//crates/uhdiff-go:uhdiff_go",
         "//crates/uhdiff-hir:uhdiff_hir",
         "//crates/uhdiff-java:uhdiff_java",
+        "//crates/uhdiff-nav:uhdiff_nav",
         "//crates/uhdiff-pipeline:uhdiff_pipeline",
         "//crates/uhdiff-proto:uhdiff_proto",
         "//crates/uhdiff-python:uhdiff_python",

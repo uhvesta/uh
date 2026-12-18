@@ -492,6 +492,7 @@ dependencies = [
  "uhdiff-go",
  "uhdiff-hir",
  "uhdiff-java",
+ "uhdiff-nav",
  "uhdiff-pipeline",
  "uhdiff-proto",
  "uhdiff-python",
@@ -570,6 +571,25 @@ dependencies = [
 [[package]]
 name = "uhdiff-mmap"
 version = "0.1.0"
+
+[[package]]
+name = "uhdiff-nav"
+version = "0.1.0"
+dependencies = [
+ "uhdiff-cpp",
+ "uhdiff-go",
+ "uhdiff-hir",
+ "uhdiff-java",
+ "uhdiff-pipeline",
+ "uhdiff-proto",
+ "uhdiff-python",
+ "uhdiff-report",
+ "uhdiff-rust",
+ "uhdiff-starlark",
+ "uhdiff-swift",
+ "uhdiff-ts",
+ "uhdiff-zig",
+]
 
 [[package]]
 name = "uhdiff-pipeline"

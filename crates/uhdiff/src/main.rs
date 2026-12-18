@@ -13,24 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser as _, Subcommand, ValueEnum};
-use uhdiff_cpp::CppAdapter;
-use uhdiff_go::GoAdapter;
 use uhdiff_hir::hir;
 use uhdiff_hir::language::Registry;
 use uhdiff_hir::parse::discover::SkippedSource;
 use uhdiff_hir::progress::Phase;
-use uhdiff_java::JavaAdapter;
 use uhdiff_pipeline::BridgeFilter;
 use uhdiff_pipeline::cache::ParseCacheConfig;
 use uhdiff_pipeline::pipeline::{self, BoundaryMode, DagLayer, DagOptions, DiffInput};
-use uhdiff_proto::ProtoAdapter;
-use uhdiff_python::PythonAdapter;
 use uhdiff_review::{cli as review_cli, config, progress, queue_cli};
-use uhdiff_rust::RustAdapter;
-use uhdiff_starlark::StarlarkAdapter;
-use uhdiff_swift::SwiftAdapter;
-use uhdiff_ts::{TsAdapter, TsxAdapter};
-use uhdiff_zig::ZigAdapter;
 
 /// Global memory allocator for reduced allocation overhead across graph passes.
 #[global_allocator]
@@ -250,21 +240,7 @@ fn main() -> ExitCode {
 
 /// Builds the full multi-language [`Registry`] with all supported adapters.
 fn build_registry() -> Registry {
-    let mut registry = Registry::new();
-    registry.register(GoAdapter::default());
-    registry.register(RustAdapter::default());
-    registry.register(PythonAdapter::default());
-    registry.register(JavaAdapter::default());
-    registry.register(TsAdapter::default());
-    registry.register(TsxAdapter::default());
-    registry.register(TsAdapter::javascript());
-    registry.register(TsxAdapter::javascript());
-    registry.register(CppAdapter::default());
-    registry.register(StarlarkAdapter::default());
-    registry.register(ProtoAdapter::default());
-    registry.register(SwiftAdapter::default());
-    registry.register(ZigAdapter::default());
-    registry
+    uhdiff_nav::registry()
 }
 
 /// Builds the Tree-sitter grammar provider used by opt-in scoped structural AST diff.

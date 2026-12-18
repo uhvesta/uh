@@ -44,6 +44,19 @@ brew install uhvesta/tap/uh
 
 Prebuilt tarballs for `darwin_arm64`, `linux_amd64` and `linux_arm64` are on [GitHub Releases](https://github.com/uhvesta/uh/releases), with a `SHA256SUMS` file. `uh` needs `git` on `PATH`. GitHub PR and commit URLs also need a logged-in [`gh` CLI](https://cli.github.com/). See [Install](https://uh.uhvesta.com/docs/install/) for every method.
 
+## Use as a library
+
+`uhdiff-nav` puts uh's parsing and resolution behind a small go to definition API, for editors and review tools that want the useful part of a language server without one per language:
+
+```rust
+let index = uhdiff_nav::Index::build(repo_root)?;
+for def in index.definition("src/sync.rs", 9, "retry") {
+    println!("{} {} {}:{}", def.kind.as_str(), def.name, def.file, def.start_line);
+}
+```
+
+`Index::definition` answers with the definitions uh resolved that name on that line to (the `copy` that `self.copy()` really runs), and falls back to every definition of the name, same file first. `Index::definitions` lists every function, method, declaration and type with its kind. Depend on it with `uhdiff-nav = { git = "https://github.com/uhvesta/uh", rev = "..." }`.
+
 ## Build from source
 
 Bazel is the primary build. It uses hermetic Rust and LLVM toolchains, so you need only [Bazelisk](https://github.com/bazelbuild/bazelisk). `bazel test //...` also needs `python3` and `git` on the host.

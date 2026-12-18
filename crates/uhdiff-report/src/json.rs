@@ -15,6 +15,7 @@ use crate::{
 use uhdiff_hir::edge::{
     Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
 };
+use uhdiff_hir::hir::TypeKind;
 use uhdiff_hir::parse::discover::SkippedSource;
 
 /// Minimum slice length before spawning worker threads for an array.
@@ -466,6 +467,7 @@ fn push_owned_node(buf: &mut Vec<u8>, node: &DagNode) {
     push_node_suffix(
         buf,
         node.is_initializer,
+        node.type_kind,
         node.member_spans.iter().map(|member| {
             (
                 member.id.as_str(),
@@ -474,6 +476,7 @@ fn push_owned_node(buf: &mut Vec<u8>, node: &DagNode) {
                 member.start_line,
                 member.end_line,
                 member.is_initializer,
+                member.type_kind,
             )
         }),
     );
@@ -510,6 +513,7 @@ fn push_borrowed_node(buf: &mut Vec<u8>, node: &BorrowedDagNode<'_>) {
     push_node_suffix(
         buf,
         node.is_initializer,
+        node.type_kind,
         node.member_spans.iter().map(|member| {
             (
                 member.id,
@@ -518,17 +522,41 @@ fn push_borrowed_node(buf: &mut Vec<u8>, node: &BorrowedDagNode<'_>) {
                 member.start_line,
                 member.end_line,
                 member.is_initializer,
+                member.type_kind,
             )
         }),
     );
 }
 
-/// One `member_spans` entry: `(id, kind, file, start_line, end_line, is_initializer)`.
-type MemberSpanFields<'item> = (&'item str, DagNodeKind, &'item str, u32, u32, bool);
+/// One `member_spans` entry: `(id, kind, file, start_line, end_line, is_initializer,
+/// type_kind)`.
+type MemberSpanFields<'item> = (
+    &'item str,
+    DagNodeKind,
+    &'item str,
+    u32,
+    u32,
+    bool,
+    Option<TypeKind>,
+);
 
-/// Appends the optional `is_initializer` and `member_spans` node fields and the closing `}`.
-fn push_node_suffix<'item, I>(buf: &mut Vec<u8>, is_initializer: bool, member_spans: I)
-where
+/// Appends `,"type_kind":"..."` when `kind` is set.
+fn push_type_kind(buf: &mut Vec<u8>, kind: Option<TypeKind>) {
+    if let Some(found) = kind {
+        buf.extend_from_slice(br#","type_kind":""#);
+        buf.extend_from_slice(found.as_str().as_bytes());
+        buf.push(b'"');
+    }
+}
+
+/// Appends the optional `is_initializer`, `member_spans` and `type_kind` node fields and the
+/// closing `}`.
+fn push_node_suffix<'item, I>(
+    buf: &mut Vec<u8>,
+    is_initializer: bool,
+    type_kind: Option<TypeKind>,
+    member_spans: I,
+) where
     I: ExactSizeIterator<Item = MemberSpanFields<'item>>,
 {
     if is_initializer {
@@ -536,7 +564,9 @@ where
     }
     if member_spans.len() > 0 {
         buf.extend_from_slice(br#","member_spans":["#);
-        for (idx, (id, kind, file, start_line, end_line, member_init)) in member_spans.enumerate() {
+        for (idx, (id, kind, file, start_line, end_line, member_init, member_type)) in
+            member_spans.enumerate()
+        {
             if idx > 0 {
                 buf.push(b',');
             }
@@ -551,10 +581,12 @@ where
             if member_init {
                 buf.extend_from_slice(br#","is_initializer":true"#);
             }
+            push_type_kind(buf, member_type);
             buf.push(b'}');
         }
         buf.push(b']');
     }
+    push_type_kind(buf, type_kind);
     buf.push(b'}');
 }
 

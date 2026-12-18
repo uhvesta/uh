@@ -19,6 +19,7 @@ uhdiff-cpp.workspace = true
 uhdiff-go.workspace = true
 uhdiff-hir.workspace = true
 uhdiff-java.workspace = true
+uhdiff-nav.workspace = true
 uhdiff-pipeline.workspace = true
 uhdiff-proto.workspace = true
 uhdiff-python.workspace = true

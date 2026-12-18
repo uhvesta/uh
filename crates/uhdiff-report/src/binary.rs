@@ -11,11 +11,12 @@ use std::thread;
 
 use crate::{
     BorrowedDag, BorrowedDagEdge, BorrowedLines, BorrowedMembers, Dag, DagEdge, DagMember, DagNode,
-    DagNodeKind, DagStats, ExternalBoundary,
+    DagNodeKind, DagStats, ExternalBoundary, type_kind_code, type_kind_from_code,
 };
 use uhdiff_hir::edge::{
     Confidence, DispatchKind, ExternalKind, OpaqueChain, PossibleReason, UnresolvedCall,
 };
+use uhdiff_hir::hir::TypeKind;
 use uhdiff_mmap::rows::{DagEdgeRow, DagExtRow, DagNodeRow, DagStatsRow, DagUnresolvedRow, NO_STR};
 use uhdiff_mmap::{FlatArchive, FlatArchiveWriter, MappedFile, StringPoolBuilder, StringPoolView};
 
@@ -43,7 +44,7 @@ const TAG_STR_BYTES: u32 = 10;
 const TAG_COMPANION_DAG: u32 = 12;
 /// Section tag: recursive-group member spans (`&[u32]`): for each node that has any, the node
 /// index, the span count, then per span `id_str, file_str, start_line, end_line, flags`
-/// (`flags` = node kind bits `| is_initializer << 2`). Absent in archives without groups.
+/// (`flags` = node kind bits `| is_initializer << 2 | type kind << 3`). Absent in archives without groups.
 const TAG_DAG_MEMBER_SPANS: u32 = 13;
 
 /// Section tag: opaque external chains (`&[u32]`), [`OPAQUE_ROW_WORDS`] words per
@@ -56,6 +57,24 @@ const OPAQUE_ROW_WORDS: usize = 6;
 
 /// `kind_flags` bit for [`crate::DagNode::is_initializer`].
 const NODE_INITIALIZER_BIT: u32 = 1_u32 << 4_u32;
+
+/// First `kind_flags` bit of a type graph node's [`crate::DagNode::type_kind`]
+/// ([`encode_type_kind`], 3 bits).
+const NODE_TYPE_KIND_SHIFT: u32 = 5_u32;
+
+/// First member `flags` bit of a type group member's [`crate::DagMember::type_kind`]
+/// ([`encode_type_kind`], 3 bits).
+const MEMBER_TYPE_KIND_SHIFT: u32 = 3_u32;
+
+/// Encodes a type graph node's [`TypeKind`] into 3 bits ([`type_kind_code`]).
+fn encode_type_kind(kind: Option<TypeKind>) -> u32 {
+    u32::from(type_kind_code(kind))
+}
+
+/// Decodes a type graph node's [`TypeKind`] from the low 3 bits of `bits`.
+fn decode_type_kind(bits: u32) -> Option<TypeKind> {
+    type_kind_from_code(u8::try_from(bits & 0b111).unwrap_or(0))
+}
 
 /// Minimum edge count before spawning worker threads for parallel edge row encoding.
 const PARALLEL_EDGE_THRESHOLD: usize = 4096;
@@ -429,6 +448,7 @@ fn build_borrowed_dag_archive(dag: &BorrowedDag<'_>) -> FlatArchiveWriter {
         if node.is_initializer {
             kind_flags |= NODE_INITIALIZER_BIT;
         }
+        kind_flags |= encode_type_kind(node.type_kind) << NODE_TYPE_KIND_SHIFT;
         if !node.member_spans.is_empty() {
             member_spans.push(u32::try_from(node_idx).unwrap_or(u32::MAX));
             member_spans.push(u32::try_from(node.member_spans.len()).unwrap_or(u32::MAX));
@@ -438,7 +458,9 @@ fn build_borrowed_dag_archive(dag: &BorrowedDag<'_>) -> FlatArchiveWriter {
                 member_spans.push(member.start_line);
                 member_spans.push(member.end_line);
                 member_spans.push(
-                    encode_node_kind(member.kind) | (u32::from(member.is_initializer) << 2_u32),
+                    encode_node_kind(member.kind)
+                        | (u32::from(member.is_initializer) << 2_u32)
+                        | (encode_type_kind(member.type_kind) << MEMBER_TYPE_KIND_SHIFT),
                 );
             }
         }
@@ -583,6 +605,7 @@ fn decode_member_spans(
                 start_line,
                 end_line,
                 is_initializer: (flags & (1_u32 << 2_u32)) != 0,
+                type_kind: decode_type_kind(flags >> MEMBER_TYPE_KIND_SHIFT),
             });
         }
     }
@@ -681,6 +704,7 @@ fn decode_dag_archive(archive: &FlatArchive) -> io::Result<Dag> {
             members,
             is_initializer: (row.kind_flags & NODE_INITIALIZER_BIT) != 0,
             member_spans: Vec::new(),
+            type_kind: decode_type_kind(row.kind_flags >> NODE_TYPE_KIND_SHIFT),
         });
     }
     if let Some(spans) = archive.section_slice::<u32>(TAG_DAG_MEMBER_SPANS) {
@@ -821,6 +845,7 @@ mod tests {
                 members: vec!["pkg/a.java::pkg.A.run".to_owned()],
                 is_initializer: false,
                 member_spans: Vec::new(),
+                type_kind: None,
             },
             DagNode {
                 id: "scc::pkg/b.java::pkg.B.ping".to_owned(),
@@ -846,6 +871,7 @@ mod tests {
                         start_line: 5,
                         end_line: 9,
                         is_initializer: false,
+                        type_kind: None,
                     },
                     DagMember {
                         id: "pkg/b.java::pkg.B.pong".to_owned(),
@@ -854,8 +880,10 @@ mod tests {
                         start_line: 30,
                         end_line: 40,
                         is_initializer: true,
+                        type_kind: None,
                     },
                 ],
+                type_kind: None,
             },
             DagNode {
                 id: "pkg/i.java::pkg.I.exec".to_owned(),
@@ -871,6 +899,7 @@ mod tests {
                 members: vec!["pkg/i.java::pkg.I.exec".to_owned()],
                 is_initializer: true,
                 member_spans: Vec::new(),
+                type_kind: None,
             },
         ];
         let mut edges = Vec::with_capacity(edge_count);
@@ -923,8 +952,19 @@ mod tests {
             expression: "unknownFn()".to_owned(),
             reason: "unresolved".to_owned(),
         }];
+        // The type graph carries each type's kind, on lone nodes and on group members.
+        let mut lone_type = nodes[2].clone();
+        lone_type.type_kind = Some(TypeKind::Enum);
+        let mut type_group = nodes[1].clone();
+        for (member, kind) in type_group
+            .member_spans
+            .iter_mut()
+            .zip([TypeKind::Struct, TypeKind::Alias])
+        {
+            member.type_kind = Some(kind);
+        }
         let companion = Dag {
-            nodes: vec![nodes[2].clone()],
+            nodes: vec![lone_type, type_group],
             edges: Vec::new(),
             external_boundaries: Vec::new(),
             intra_scc_edges: Vec::new(),

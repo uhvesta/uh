@@ -106,7 +106,10 @@ use uhdiff_mmap::rows::{ParsePackEntryRow, ParsePackMetaRow};
 use uhdiff_mmap::{
     FlatArchive, FlatArchiveWriter, MappedFile, Seal, open_sealed_payload, write_sealed_atomic,
 };
-use uhdiff_report::{Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats, ExternalBoundary};
+use uhdiff_report::{
+    Dag, DagEdge, DagMember, DagNode, DagNodeKind, DagStats, ExternalBoundary, type_kind_code,
+    type_kind_from_code,
+};
 use uhdiff_resolve::calls::{ExternalHit, ResolutionOutput, ResolvedEdge};
 
 /// Binary parse-packfile schema version; bumped whenever the layout or `ExtractedFile` fields change.
@@ -3271,7 +3274,7 @@ pub(crate) fn decode_binding_source_bytes(bytes: &[u8]) -> Option<BindingSource>
 }
 
 /// Schema version for the manifest, resolved-graph, and symbol-table cache files.
-const GRAPH_CACHE_VERSION: u32 = 19_u32;
+const GRAPH_CACHE_VERSION: u32 = 20_u32;
 
 /// Maximum number of changed files eligible for incremental body-only resolution before falling
 /// back to a full rebuild from the Phase-2 parse cache.
@@ -5414,6 +5417,29 @@ where
 // Compact `types_dag.uhdg` encoding for `companion_types_dag`
 // ---------------------------------------------------------------------------
 
+/// Encodes a recursive group's `member_spans` for [`encode_dag`].
+fn encode_dag_member_spans(body: &mut Vec<u8>, st: &mut StringTableEncoder, spans: &[DagMember]) {
+    write_var_usize(body, spans.len());
+    for member in spans {
+        let m_id = st.intern(&member.id);
+        let m_file = st.intern(&member.file);
+        write_var_u32(body, m_id);
+        write_var_u32(body, m_file);
+        write_var_u32(body, member.start_line);
+        write_var_u32(body, member.end_line);
+        let m_kind = match member.kind {
+            DagNodeKind::Callable => 0_u8,
+            DagNodeKind::RecursiveGroup => 1_u8,
+            DagNodeKind::Declaration => 2_u8,
+        };
+        body.push(
+            m_kind
+                | (u8::from(member.is_initializer) << 2_u32)
+                | (type_kind_code(member.type_kind) << 3_u32),
+        );
+    }
+}
+
 /// Encodes a [`Dag`] (used for `companion_types_dag`) with a deduplicated string table.
 fn encode_dag(dag: &Dag) -> Vec<u8> {
     let mut st = StringTableEncoder::new();
@@ -5439,8 +5465,12 @@ fn encode_dag(dag: &Dag) -> Vec<u8> {
             | (u8::from(node.is_test) << 2_u32)
             | (u8::from(node.changed) << 3_u32)
             | (u8::from(node.is_initializer) << 4_u32)
-            | (u8::from(!node.member_spans.is_empty()) << 5_u32);
+            | (u8::from(!node.member_spans.is_empty()) << 5_u32)
+            | (u8::from(node.type_kind.is_some()) << 6_u32);
         body.push(flags);
+        if node.type_kind.is_some() {
+            body.push(type_kind_code(node.type_kind));
+        }
         write_var_u32(&mut body, name);
         write_var_u32(&mut body, qname);
         write_var_u32(&mut body, file);
@@ -5453,21 +5483,7 @@ fn encode_dag(dag: &Dag) -> Vec<u8> {
             write_var_u32(&mut body, m_sym);
         }
         if !node.member_spans.is_empty() {
-            write_var_usize(&mut body, node.member_spans.len());
-            for member in &node.member_spans {
-                let m_id = st.intern(&member.id);
-                let m_file = st.intern(&member.file);
-                write_var_u32(&mut body, m_id);
-                write_var_u32(&mut body, m_file);
-                write_var_u32(&mut body, member.start_line);
-                write_var_u32(&mut body, member.end_line);
-                let m_kind = match member.kind {
-                    DagNodeKind::Callable => 0_u8,
-                    DagNodeKind::RecursiveGroup => 1_u8,
-                    DagNodeKind::Declaration => 2_u8,
-                };
-                body.push(m_kind | (u8::from(member.is_initializer) << 2_u32));
-            }
+            encode_dag_member_spans(&mut body, &mut st, &node.member_spans);
         }
     }
     encode_dag_edge_list(&mut body, &mut st, &dag.edges);
@@ -5629,6 +5645,11 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
         };
         let is_test = (flags & 0x04_u8) != 0_u8;
         let changed = (flags & 0x08_u8) != 0_u8;
+        let type_kind = if (flags & 0x40_u8) != 0_u8 {
+            Some(type_kind_from_code(reader.read_u8()?)?)
+        } else {
+            None
+        };
         let name = strings
             .get(usize::try_from(reader.read_var_u32()?).ok()?)?
             .clone();
@@ -5677,6 +5698,7 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
                     start_line: m_start,
                     end_line: m_end,
                     is_initializer: (m_flags & 0x04_u8) != 0_u8,
+                    type_kind: type_kind_from_code(m_flags >> 3_u32),
                 });
             }
         }
@@ -5694,6 +5716,7 @@ fn decode_dag(bytes: &[u8]) -> Option<Dag> {
             members,
             is_initializer: (flags & 0x10_u8) != 0_u8,
             member_spans,
+            type_kind,
         });
     }
     let edges = decode_dag_edge_list(&mut reader, &strings)?;
@@ -7109,6 +7132,74 @@ mod tests {
 
     /// Monotonic counter for unique temporary test directories.
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0_u64);
+
+    /// The type graph's cache file keeps each type's kind, on lone nodes and group members.
+    #[test]
+    fn types_dag_round_trips_type_kinds() {
+        use uhdiff_report::{Dag, DagMember, DagNode, DagNodeKind, DagStats};
+
+        let node = |id: &str, kind: DagNodeKind, type_kind: Option<TypeKind>| DagNode {
+            id: id.to_owned(),
+            kind,
+            name: id.to_owned(),
+            qualified_name: id.to_owned(),
+            file: "a.rs".to_owned(),
+            start_line: 1,
+            end_line: 3,
+            topo_layer: 0,
+            is_test: false,
+            changed: false,
+            members: vec![id.to_owned()],
+            is_initializer: false,
+            member_spans: Vec::new(),
+            type_kind,
+        };
+        let member = |id: &str, type_kind: TypeKind| DagMember {
+            id: id.to_owned(),
+            kind: DagNodeKind::Callable,
+            file: "a.rs".to_owned(),
+            start_line: 4,
+            end_line: 6,
+            is_initializer: false,
+            type_kind: Some(type_kind),
+        };
+        let mut group = node("type_scc::a.rs::Tree", DagNodeKind::RecursiveGroup, None);
+        group.member_spans = vec![
+            member("a.rs::Tree", TypeKind::Interface),
+            member("a.rs::Leaf", TypeKind::Class),
+        ];
+        let dag = Dag {
+            nodes: vec![
+                node(
+                    "a.rs::Engine",
+                    DagNodeKind::Callable,
+                    Some(TypeKind::Struct),
+                ),
+                node("a.rs::Tries", DagNodeKind::Callable, Some(TypeKind::Enum)),
+                node("a.rs::Id", DagNodeKind::Callable, Some(TypeKind::Alias)),
+                node("a.rs::run", DagNodeKind::Callable, None),
+                group,
+            ],
+            edges: Vec::new(),
+            external_boundaries: Vec::new(),
+            intra_scc_edges: Vec::new(),
+            unresolved_internal: Vec::new(),
+            opaque_external_chains: Vec::new(),
+            skipped_files: Vec::new(),
+            stats: DagStats {
+                files_indexed: 1,
+                callables: 5,
+                edges: 0,
+                unresolved: 0,
+                opaque_external: 0,
+                untyped_stdlib: 0,
+                skipped_files: 0,
+            },
+            companion_types_dag: None,
+        };
+        let decoded = super::decode_dag(&super::encode_dag(&dag)).expect("decodes");
+        assert_eq!(decoded.nodes, dag.nodes);
+    }
 
     /// The TS/JS manifests a run read survive the manifest cache: the decoded meta maps a
     /// specifier as the one encoded does, and another manifest text encodes differently.

@@ -507,6 +507,7 @@ pub(crate) fn augment_dag_with_function_ref_edges<'lines>(
                                         members: vec![table_id.clone()],
                                         is_initializer: false,
                                         member_spans: Vec::new(),
+                                        type_kind: None,
                                     },
                                 ));
                             }

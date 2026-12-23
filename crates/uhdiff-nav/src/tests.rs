@@ -154,3 +154,56 @@ fn short_names_drop_paths_owners_and_nesting() {
     assert_eq!(short_name("pkg/Outer$Inner"), "Inner");
     assert_eq!(short_name("plain"), "plain");
 }
+
+#[test]
+fn a_test_is_marked_and_the_code_it_tests_is_not() {
+    let lib = "pub fn retry() {}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    use super::retry;\n\
+\n\
+    #[test]\n\
+    fn it_retries() {\n\
+        retry();\n\
+    }\n\
+}\n";
+    let tree = Tree::new(
+        "tests",
+        &[
+            ("src/lib.rs", lib),
+            ("tests/whole.rs", "#[test]\nfn the_whole_thing() {}\n"),
+        ],
+    );
+    let index = Index::build(&tree.0).expect("index");
+    let marked: Vec<(&str, bool)> = index
+        .definitions()
+        .iter()
+        .map(|def| (def.name.as_str(), def.is_test))
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            ("retry", false),
+            ("it_retries", true),
+            ("the_whole_thing", true)
+        ]
+    );
+}
+
+#[test]
+fn calls_inside_a_recursive_group_resolve_too() {
+    let lib = "fn ping(n: u32) {\n    pong(n);\n}\n\nfn pong(n: u32) {\n    ping(n);\n}\n\nfn down(n: u32) {\n    down(n - 1);\n}\n";
+    let tree = Tree::new("recursion", &[("src/lib.rs", lib)]);
+    let index = Index::build(&tree.0).expect("index");
+    for (line, name, at) in [(2, "pong", 5), (6, "ping", 1), (10, "down", 9)] {
+        let found = index.reference("src/lib.rs", line, name).expect(name);
+        let starts: Vec<u32> = found
+            .targets
+            .iter()
+            .filter_map(|&idx| index.definitions().get(idx))
+            .map(|def| def.start_line)
+            .collect();
+        assert_eq!(starts, [at], "{name} on line {line}");
+    }
+}

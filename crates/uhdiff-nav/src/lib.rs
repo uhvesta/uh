@@ -123,6 +123,9 @@ pub struct Definition {
     pub start_line: u32,
     /// 1-based last line of the definition.
     pub end_line: u32,
+    /// Whether it is a test, as `uh graph` marks one: by the language's own marker (`#[test]`,
+    /// `XCTest`, a Zig `test` block) or by the file it is in.
+    pub is_test: bool,
 }
 
 /// A name on a line that uhdiff resolved to one or more definitions.
@@ -249,7 +252,8 @@ impl Builder {
         for node in &dag.nodes {
             self.add_node(node, types);
         }
-        for edge in &dag.edges {
+        // Calls within a recursive group are kept apart from the graph's edges.
+        for edge in dag.edges.iter().chain(&dag.intra_scc_edges) {
             let from_id = edge.from_member.as_deref().unwrap_or(&edge.from);
             let to_id = edge.to_member.as_deref().unwrap_or(&edge.to);
             let (Some(&from), Some(&to)) = (
@@ -281,21 +285,27 @@ impl Builder {
         if node.is_initializer {
             return;
         }
-        if node.member_spans.is_empty() {
-            let kind = if types {
-                DefinitionKind::of_type(node.type_kind)
-            } else if node.kind == DagNodeKind::Declaration {
+        let kind_of = |kind: DagNodeKind, type_kind: Option<TypeKind>| {
+            if types {
+                DefinitionKind::of_type(type_kind)
+            } else if kind == DagNodeKind::Declaration {
                 DefinitionKind::Declaration
             } else {
                 DefinitionKind::Function
-            };
+            }
+        };
+        if node.member_spans.is_empty() {
             self.push(
                 types,
-                &node.id,
-                kind,
-                &node.file,
-                node.start_line,
-                node.end_line,
+                Definition {
+                    name: short_name(&node.id).to_owned(),
+                    qualified_name: node.id.clone(),
+                    kind: kind_of(node.kind, node.type_kind),
+                    file: node.file.clone(),
+                    start_line: node.start_line,
+                    end_line: node.end_line,
+                    is_test: node.is_test,
+                },
             );
             return;
         }
@@ -303,47 +313,30 @@ impl Builder {
             if member.is_initializer {
                 continue;
             }
-            let kind = if types {
-                DefinitionKind::of_type(member.type_kind)
-            } else if member.kind == DagNodeKind::Declaration {
-                DefinitionKind::Declaration
-            } else {
-                DefinitionKind::Function
-            };
             self.push(
                 types,
-                &member.id,
-                kind,
-                &member.file,
-                member.start_line,
-                member.end_line,
+                Definition {
+                    name: short_name(&member.id).to_owned(),
+                    qualified_name: member.id.clone(),
+                    kind: kind_of(member.kind, member.type_kind),
+                    file: member.file.clone(),
+                    start_line: member.start_line,
+                    end_line: member.end_line,
+                    // The graph marks a recursive group as a whole.
+                    is_test: node.is_test,
+                },
             );
         }
     }
 
-    /// Records one definition.
-    fn push(
-        &mut self,
-        types: bool,
-        id: &str,
-        kind: DefinitionKind,
-        file: &str,
-        start_line: u32,
-        end_line: u32,
-    ) {
-        let key = (types, id.to_owned());
+    /// Records one definition, unless its graph already has it.
+    fn push(&mut self, types: bool, definition: Definition) {
+        let key = (types, definition.qualified_name.clone());
         if self.ids.contains_key(&key) {
             return;
         }
         let _previous = self.ids.insert(key, self.definitions.len());
-        self.definitions.push(Definition {
-            name: short_name(id).to_owned(),
-            qualified_name: id.to_owned(),
-            kind,
-            file: file.to_owned(),
-            start_line,
-            end_line,
-        });
+        self.definitions.push(definition);
     }
 
     /// Sorts everything into an [`Index`].

@@ -9,6 +9,7 @@
 //! innermost enclosing type outwards, and a dotted path `Outer.Inner` becomes `Outer~Inner`.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::cell::RefCell;
 use core::mem;
 
 use uhdiff_hir::hir::{self, BindingSource};
@@ -47,6 +48,8 @@ pub(crate) struct Resolver {
     pub generic_aliases: BTreeMap<String, String>,
     /// Modules imported by the file.
     pub modules: BTreeSet<String>,
+    /// Keys of the aliases whose targets are being resolved, outermost first.
+    pub expanding: RefCell<Vec<String>>,
 }
 
 /// Associated types of `Sequence`/`Collection` that are never top-level types and inside a
@@ -191,15 +194,22 @@ impl Resolver {
     }
 
     /// Expands a same-file `typealias` key (`Outer~Word`) to its resolved target key
-    /// (`_HTable~Word`) when used as the prefix of a dotted path (`Word.wordShift`).
+    /// (`_HTable~Word`) when used as the prefix of a dotted path (`Word.wordShift`). An alias
+    /// met again while its own target is resolved (`typealias Body = Body.Content`, or
+    /// `A = B.X` beside `B = A.X`) stands for itself.
     fn expand_alias_head(&self, initial: &str) -> String {
         let mut current = initial.to_owned();
         for _ in 0..4_u8 {
             let Some(target) = self.aliases.get(&current) else {
                 break;
             };
+            if self.expanding.borrow().contains(&current) {
+                break;
+            }
             let alias_scope = current.rsplit_once(NESTED).map(|(outer, _)| outer);
+            self.expanding.borrow_mut().push(current.clone());
             let resolved = self.resolve(target, alias_scope);
+            let _done = self.expanding.borrow_mut().pop();
             if resolved.is_empty() || resolved == current || !is_key(&resolved) {
                 break;
             }
@@ -550,6 +560,17 @@ mod tests {
         }
         let _: bool = res.modules.insert("Lib".to_owned());
         res
+    }
+
+    #[test]
+    fn aliases_that_name_themselves_end() {
+        let mut res = resolver();
+        for (key, target) in [("Body", "Body.Content"), ("A", "B.X"), ("B", "A.X")] {
+            let _: bool = res.declared.insert(key.to_owned());
+            drop(res.aliases.insert(key.to_owned(), target.to_owned()));
+        }
+        assert_eq!(res.resolve("Body.Element", None), "Body~Content~Element");
+        assert!(res.resolve("A.Y", None).ends_with("~Y"));
     }
 
     #[test]

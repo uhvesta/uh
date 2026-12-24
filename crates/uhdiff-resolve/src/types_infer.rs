@@ -45,6 +45,10 @@ const MAX_NESTING: u8 = 16;
 /// index among the call's arguments.
 type LambdaKey = (FileId, u32, u32, u32);
 
+/// An argument being typed: its file, the start and end byte of the call it is passed to, and
+/// its position.
+type ArgumentKey = (FileId, u32, u32, usize);
+
 /// What the lambdas of one workspace return ([`lambda_result_text`]), per thread: a chain
 /// through `n` lambdas asks for the first one's result at every later step, and each ask
 /// would walk the chain before it again.
@@ -63,6 +67,8 @@ thread_local! {
     /// Whether the inference running on this thread met an answer that is "unknown" only
     /// because of what surrounds it ([`note_cut`]).
     static CUT: Cell<bool> = const { Cell::new(false) };
+    /// The arguments being typed on this thread, outermost first ([`typing_argument`]).
+    static OPEN_ARGUMENTS: RefCell<Vec<ArgumentKey>> = const { RefCell::new(Vec::new()) };
     /// This thread's [`LambdaResults`].
     static LAMBDA_RESULTS: RefCell<LambdaResults> = RefCell::new(LambdaResults {
         epoch: 0,
@@ -375,6 +381,37 @@ fn lambda_arg_result(text: &str) -> Option<&str> {
     .then_some(result)
 }
 
+/// Types the argument at `position` of `call` with `infer`, or gives `None` when that same
+/// argument is already being typed further out. The links of a chain are found by their text
+/// and place, so in `Stream.concat(Stream.concat(a.xs(), b), c).map(f)` the inner call reads
+/// as the outer one, whose argument it is.
+fn typing_argument(
+    call: &IndexedCall,
+    position: usize,
+    infer: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let argument = (
+        call.file_id,
+        call.span.start_byte,
+        call.span.end_byte,
+        position,
+    );
+    let entered = OPEN_ARGUMENTS.with_borrow_mut(|open| {
+        let fresh = !open.contains(&argument);
+        if fresh {
+            open.push(argument);
+        }
+        fresh
+    });
+    if !entered {
+        note_cut();
+        return None;
+    }
+    let found = infer();
+    let _left = OPEN_ARGUMENTS.with_borrow_mut(Vec::pop);
+    found
+}
+
 /// The types of the arguments of `call` as an adapter's inference reads them
 /// ([`LibraryCall`]): one entry per argument, `None` for one of unknown type. `None` when the
 /// call site does not say how many arguments it passes.
@@ -412,8 +449,11 @@ pub(super) fn call_arg_texts(
             out.push(if which == ArgTexts::Written {
                 None
             } else {
-                array_chain_text(index, registry, scope, chain)
-                    .or_else(|| chain_type_text(index, registry, scope, chain).map(|(_, ty)| ty))
+                typing_argument(call, position, || {
+                    array_chain_text(index, registry, scope, chain).or_else(|| {
+                        chain_type_text(index, registry, scope, chain).map(|(_, ty)| ty)
+                    })
+                })
             });
         } else {
             out.push(Some(text.to_owned()));

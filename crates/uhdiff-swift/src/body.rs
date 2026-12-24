@@ -6,6 +6,7 @@
 )]
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::cell::RefCell;
 use core::mem;
 
 use uhdiff_hir::hir::{Binding, BindingSource, CallSite, CallableKind, ContextualArg};
@@ -160,6 +161,17 @@ pub(crate) struct Body<'lw, 'src> {
     local_aliases: BTreeMap<String, String>,
     /// Return types of function-typed parameters and locals (`callback: (E) -> Future<V>`).
     fn_returns: BTreeMap<String, String>,
+    /// The expression types worked out by the inference in progress.
+    inferred: RefCell<Inferred>,
+}
+
+/// See [`Body::infer_type`].
+#[derive(Debug, Default)]
+struct Inferred {
+    /// How many inferences are running, one inside another.
+    depth: usize,
+    /// The types found so far, by node id.
+    known: BTreeMap<NodeId, Option<String>>,
 }
 
 impl<'lw, 'src> Body<'lw, 'src> {
@@ -196,6 +208,7 @@ impl<'lw, 'src> Body<'lw, 'src> {
             switch_scrutinee_tuple: None,
             local_aliases: BTreeMap::new(),
             fn_returns: BTreeMap::new(),
+            inferred: RefCell::default(),
         };
         if !in_static_method
             && let Some(self_ty) = owner.and_then(|own| own.self_type.as_deref())
@@ -3487,7 +3500,32 @@ impl<'lw, 'src> Body<'lw, 'src> {
     }
 
     /// Infers the canonical type of an expression from local knowledge only.
+    ///
+    /// Each rule for a call asks for its receiver's type again, so within one inference every
+    /// answer is kept: a chain of `n` calls (`Text("x").font(..).padding()..`) would otherwise
+    /// take `3^n` steps.
     fn infer_type(&self, node: AstNode<'_>) -> Option<String> {
+        let id = node.id();
+        if let Some(known) = self.inferred.borrow().known.get(&id) {
+            return known.clone();
+        }
+        let depth = self.inferred.borrow().depth;
+        self.inferred.borrow_mut().depth = depth.saturating_add(1);
+        let found = self.infer_type_anew(node);
+        let mut inferred = self.inferred.borrow_mut();
+        inferred.depth = depth;
+        if depth == 0 {
+            // What a name stands for may change before the next one.
+            inferred.known.clear();
+        } else {
+            let _known: Option<Option<String>> = inferred.known.insert(id, found.clone());
+        }
+        drop(inferred);
+        found
+    }
+
+    /// [`Self::infer_type`], worked out.
+    fn infer_type_anew(&self, node: AstNode<'_>) -> Option<String> {
         let ks = kinds();
         let fs = fields();
         let nk = node.kind_id();

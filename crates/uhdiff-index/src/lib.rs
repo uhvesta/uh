@@ -700,6 +700,10 @@ impl IndexedCall {
     }
 }
 
+/// The steps of one [`Workspace::import_module`] walk that found nothing, each with the most
+/// hops it was tried with: who looks, the module looked in, and the name looked for.
+type MissingSteps<'name> = HashMap<(FileId, (FileId, Option<Span>), &'name str), u8>;
+
 /// Source of [`Workspace::lookup_memo_epoch`].
 static LOOKUP_MEMO_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -767,6 +771,31 @@ thread_local! {
     /// this thread: a base type it resolves on the way never re-enters the same one, and no
     /// lookup made while one is open is memoized (its answer depends on the open ones).
     static INHERITED_FALLBACKS: RefCell<Vec<(FileId, String)>> = const { RefCell::new(Vec::new()) };
+    /// Per-thread [`Workspace::import_module`] results; reset when the epoch changes.
+    static IMPORT_MODULE_MEMO: RefCell<ImportModuleMemo> = RefCell::new(ImportModuleMemo::default());
+}
+
+/// The module an import names, and what finding it read.
+type ImportModuleEntry = (Option<(FileId, Option<Span>)>, Option<DepSlice>);
+
+/// Per-thread [`Workspace::import_module`] memoization table: a name looked for through a
+/// crate's globs asks for each of them again and again.
+#[derive(Default)]
+struct ImportModuleMemo {
+    /// Active [`Workspace::lookup_memo_epoch`].
+    epoch: u64,
+    /// The answers, by the importing file and the import's index in it.
+    found: HashMap<(FileId, usize), ImportModuleEntry>,
+}
+
+impl ImportModuleMemo {
+    /// Resets the memo if `epoch` changed.
+    fn reset_if_stale(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.found.clear();
+        }
+    }
 }
 
 /// Cached entry in [`TypeMemberMemo`]: resolved outer [`TypeId`] and recorded slab slice.
@@ -4873,7 +4902,35 @@ impl Workspace {
             return None;
         }
         let import = file.imports.get(import_idx)?;
-        self.walk_module_path(viewer, import_idx, &import.path, MAX_REEXPORT_HOPS)
+        let epoch = self.lookup_memo_epoch;
+        let walk = || {
+            self.walk_module_path(
+                viewer,
+                import_idx,
+                &import.path,
+                MAX_REEXPORT_HOPS,
+                &mut HashMap::default(),
+            )
+        };
+        if epoch == 0 {
+            return walk();
+        }
+        let key = (viewer, import_idx);
+        let hit = IMPORT_MODULE_MEMO.with_borrow_mut(|memo| {
+            memo.reset_if_stale(epoch);
+            let &(found, deps) = memo.found.get(&key)?;
+            (!dep::is_recording() || dep::replay_slab(epoch, deps?)).then_some(found)
+        });
+        if let Some(found) = hit {
+            return found;
+        }
+        let mark = dep::begin_memo_frame();
+        let found = walk();
+        let deps = dep::finish_memo_frame_slab(epoch, mark);
+        IMPORT_MODULE_MEMO.with_borrow_mut(|memo| {
+            let _again: Option<ImportModuleEntry> = memo.found.insert(key, (found, deps));
+        });
+        found
     }
 
     /// The innermost inline `mod` of `file_id` strictly holding `span` (its item span), or
@@ -4894,13 +4951,14 @@ impl Workspace {
     }
 
     /// Walks the module path `path`, written in the import `import_idx` of `viewer`, for
-    /// [`Self::import_module`].
-    fn walk_module_path(
-        &self,
+    /// [`Self::import_module`]. `missing` has the steps that found nothing so far.
+    fn walk_module_path<'name>(
+        &'name self,
         viewer: FileId,
         import_idx: usize,
-        path: &str,
+        path: &'name str,
         hops: u8,
+        missing: &mut MissingSteps<'name>,
     ) -> Option<(FileId, Option<Span>)> {
         let mut segs = path
             .split("::")
@@ -4919,7 +4977,7 @@ impl Workspace {
                     Some(inner) => (cur.0, self.enclosing_inline_mod(cur.0, inner)),
                     None => self.module_parent(cur.0)?,
                 },
-                _ => self.module_step_scoped(viewer, cur, seg, hops)?,
+                _ => self.module_step_scoped(viewer, cur, seg, hops, missing)?,
             };
         }
         Some(cur)
@@ -4937,12 +4995,38 @@ impl Workspace {
     /// Advances one path segment `name` from the module `(file, scope)` as `viewer` sees it,
     /// for [`Self::walk_module_path`]: a module declared there, else a visible re-export of
     /// that name, else a visible glob re-export offering it.
-    fn module_step_scoped(
-        &self,
+    ///
+    /// A step that found nothing finds nothing with as many hops or fewer. Taking it again
+    /// would walk every glob again: in a crate whose root re-exports its modules by globs,
+    /// each of which imports the root by a glob, that is the number of modules to the power
+    /// of the hops.
+    fn module_step_scoped<'name>(
+        &'name self,
+        viewer: FileId,
+        module: (FileId, Option<Span>),
+        name: &'name str,
+        hops: u8,
+        missing: &mut MissingSteps<'name>,
+    ) -> Option<(FileId, Option<Span>)> {
+        let step = (viewer, module, name);
+        if missing.get(&step).is_some_and(|&tried| tried >= hops) {
+            return None;
+        }
+        let found = self.module_step_scoped_anew(viewer, module, name, hops, missing);
+        if found.is_none() {
+            let _fewer: Option<u8> = missing.insert(step, hops);
+        }
+        found
+    }
+
+    /// [`Self::module_step_scoped`], walked.
+    fn module_step_scoped_anew<'name>(
+        &'name self,
         viewer: FileId,
         (file_id, scope): (FileId, Option<Span>),
-        name: &str,
+        name: &'name str,
         hops: u8,
+        missing: &mut MissingSteps<'name>,
     ) -> Option<(FileId, Option<Span>)> {
         if hops == 0 {
             return None;
@@ -4969,11 +5053,12 @@ impl Workspace {
             if import.is_glob || import_local_name(import) != name || !in_scope(idx, import) {
                 continue;
             }
-            let Some(base) = self.walk_module_path(file_id, idx, &import.path, next_hops) else {
+            let Some(base) = self.walk_module_path(file_id, idx, &import.path, next_hops, missing)
+            else {
                 continue;
             };
             let found = import.symbol.as_deref().map_or(Some(base), |symbol| {
-                self.module_step_scoped(file_id, base, symbol, next_hops)
+                self.module_step_scoped(file_id, base, symbol, next_hops, missing)
             });
             if found.is_some() {
                 return found;
@@ -4983,9 +5068,11 @@ impl Workspace {
             if !import.is_glob || !in_scope(idx, import) {
                 continue;
             }
-            if let Some(base) = self.walk_module_path(file_id, idx, &import.path, next_hops)
+            if let Some(base) =
+                self.walk_module_path(file_id, idx, &import.path, next_hops, missing)
                 && base != (file_id, scope)
-                && let Some(found) = self.module_step_scoped(file_id, base, name, next_hops)
+                && let Some(found) =
+                    self.module_step_scoped(file_id, base, name, next_hops, missing)
             {
                 return Some(found);
             }

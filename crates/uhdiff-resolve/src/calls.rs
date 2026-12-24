@@ -158,6 +158,9 @@ impl OverloadBfsCache {
 thread_local! {
     static IMPORT_SCOPES_MEMO: RefCell<ImportScopesMemo> =
         const { RefCell::new(ImportScopesMemo::new()) };
+    /// The stored function values being followed on this thread, outermost first: the file
+    /// each is written in and what it names, as `qualifier.callee`.
+    static FOLLOWED_VALUES: RefCell<Vec<(FileId, String)>> = const { RefCell::new(Vec::new()) };
     static OVERLOAD_BFS_CACHE: RefCell<OverloadBfsCache> =
         RefCell::new(OverloadBfsCache::new());
 }
@@ -1608,7 +1611,7 @@ fn emit_package_function_values_named(
                 via.qualifier = Some(qualifier.to_owned());
                 name.clone_into(&mut via.callee);
                 via.arg_count = None;
-                resolve_qualified_or_method(
+                follow_function_value(
                     index,
                     registry,
                     caller_id,
@@ -2043,7 +2046,7 @@ fn emit_single_function_value(
         if let Some(extra) = via.extra.as_deref_mut() {
             extra.arg_labels = None;
         }
-        resolve_qualified_or_method(
+        follow_function_value(
             index,
             registry,
             caller_id,
@@ -4122,6 +4125,46 @@ fn mark_ambiguous_overloads(index: &Workspace, out: &mut ResolutionOutput, start
             edge.possible = Some(found);
         }
     }
+}
+
+/// The most stored function values followed one through another (`a.run = b.run`,
+/// `b.run = c.run`, ..) from one call.
+const MAX_VALUE_HOPS: usize = 16;
+
+/// [`resolve_qualified_or_method`] for `call`, the call a stored function value stands for
+/// (`foo.New` for `var New = foo.New`), written in `call.file_id`. A value that leads back to
+/// itself (`f = b.f` in `a` and `f = a.f` in `b`, or an external test's `var New = foo.New`
+/// beside `foo` itself) reaches nothing new the second time and is not followed again.
+fn follow_function_value(
+    index: &Workspace,
+    registry: &Registry,
+    caller_id: CallableId,
+    call: &IndexedCall,
+    qualifier: &str,
+    package_values: &PackageValues<'_>,
+    out: &mut ResolutionOutput,
+) {
+    let value = (call.file_id, format!("{qualifier}.{}", call.callee));
+    let entered = FOLLOWED_VALUES.with_borrow_mut(|followed| {
+        let fresh = followed.len() < MAX_VALUE_HOPS && !followed.contains(&value);
+        if fresh {
+            followed.push(value);
+        }
+        fresh
+    });
+    if !entered {
+        return;
+    }
+    resolve_qualified_or_method(
+        index,
+        registry,
+        caller_id,
+        call,
+        qualifier,
+        package_values,
+        out,
+    );
+    let _left = FOLLOWED_VALUES.with_borrow_mut(Vec::pop);
 }
 
 /// Stages 1–3: external imports, workspace package-qualified calls, and receiver methods.
@@ -12813,6 +12856,35 @@ fn emit_scoped_mod_fn(
     (line, depth): (u32, u8),
     out: &mut ResolutionOutput,
 ) -> bool {
+    let mut seen = FxHashMap::default();
+    emit_scoped_mod_fn_unseen(
+        index,
+        caller_id,
+        (target, scope),
+        symbol,
+        (line, depth),
+        &mut seen,
+        out,
+    )
+}
+
+/// [`emit_scoped_mod_fn`], going into each module once: `seen` has the modules already looked
+/// into for each name and how deep. A crate root that re-exports its modules by globs, each of
+/// which imports the root by a glob, would otherwise be walked in full from every one.
+fn emit_scoped_mod_fn_unseen<'name>(
+    index: &'name Workspace,
+    caller_id: CallableId,
+    (target, scope): (FileId, Option<Span>),
+    symbol: &'name str,
+    (line, depth): (u32, u8),
+    seen: &mut FxHashMap<(FileId, Option<Span>, &'name str), u8>,
+    out: &mut ResolutionOutput,
+) -> bool {
+    let key = (target, scope, symbol);
+    if seen.get(&key).is_some_and(|&before| before <= depth) {
+        return false;
+    }
+    let _deeper: Option<u8> = seen.insert(key, depth);
     let caller_file = index
         .callables
         .get(caller_id.idx())
@@ -12865,12 +12937,13 @@ fn emit_scoped_mod_fn(
         }
         if let Some(base) = index.import_module(target, idx)
             && base != (target, scope)
-            && emit_scoped_mod_fn(
+            && emit_scoped_mod_fn_unseen(
                 index,
                 caller_id,
                 base,
                 name,
                 (line, depth.saturating_add(1)),
+                seen,
                 out,
             )
         {
@@ -13076,7 +13149,7 @@ fn emit_default_namespace_export_call(
         method.clone_into(&mut via.callee);
         let start = out.edges.len();
         let unres = out.unresolved.len();
-        resolve_qualified_or_method(index, registry, caller_id, &via, owner, package_values, out);
+        follow_function_value(index, registry, caller_id, &via, owner, package_values, out);
         out.unresolved.truncate(unres);
         if out.edges.len() > start {
             for edge in out.edges.get_mut(start..).into_iter().flatten() {
